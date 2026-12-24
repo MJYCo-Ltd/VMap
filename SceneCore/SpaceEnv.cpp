@@ -1,0 +1,310 @@
+#include "SpaceEnv.h"
+#include <ISceneCore.h>
+#include <Inner/IRender.h>
+#include <Plot/IPlot.h>
+#include <Satellite/CoorSys.h>
+#include <SceneGraph/ISceneGraph.h>
+#include <QDateTime>
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+double CurrentMjd()
+{
+    const qint64 msecs = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
+    return 40587.0 + static_cast<double>(msecs) / 86400000.0;
+}
+
+Math::CVector ApproximateSunJ2000(double mjd)
+{
+    const double n = mjd - 51544.5;
+    const double meanLong = (280.460 + 0.9856474 * n) * 0.017453292519943295;
+    const double meanAnom = (357.528 + 0.9856003 * n) * 0.017453292519943295;
+    const double lambda = meanLong + (1.915 * std::sin(meanAnom) + 0.020 * std::sin(2.0 * meanAnom)) * 0.017453292519943295;
+    const double eps = 23.439 * 0.017453292519943295;
+    const double dist = 1.495978707e11;
+    return Math::CVector(dist * std::cos(lambda),
+                         dist * std::cos(eps) * std::sin(lambda),
+                         dist * std::sin(eps) * std::sin(lambda));
+}
+}
+
+CSpaceBackGroundImpl::CSpaceBackGroundImpl(ISceneGraph* scene):
+    ISpaceBackGround(scene),
+    CPlotNodeBase(scene),
+    m_matrix(Math::CMatrix::IDENTITY_MAT)
+{
+    Init();
+}
+
+void CSpaceBackGroundImpl::SetMaxVisibleMagnitude(int nMax)
+{
+    nMax = std::clamp(nMax, 0, 20);
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_maxMagnitude == nMax)
+        {
+            return;
+        }
+        m_maxMagnitude = nMax;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::SetMilkywayVisible(bool bShow)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_milkyway == bShow)
+        {
+            return;
+        }
+        m_milkyway = bShow;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::SetStarNamesVisible(bool bShow)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_starNames == bShow)
+        {
+            return;
+        }
+        m_starNames = bShow;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::SetBoundariesVisible(bool bShow)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_boundaries == bShow)
+        {
+            return;
+        }
+        m_boundaries = bShow;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::SetConstellationLinesVisible(bool bShow)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_constellationLines == bShow)
+        {
+            return;
+        }
+        m_constellationLines = bShow;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::SetConstellationNamesVisible(bool bShow)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_constellationNames == bShow)
+        {
+            return;
+        }
+        m_constellationNames = bShow;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::UpdateMatrix(const Math::CMatrix& matrix)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        m_matrix = matrix;
+    }
+    Touch();
+}
+
+void CSpaceBackGroundImpl::UpdatePos(const std::vector<Math::CVector>& positions)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        m_planetPos = positions;
+    }
+    Touch();
+}
+
+int CSpaceBackGroundImpl::MaxVisibleMagnitude() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_maxMagnitude;
+}
+
+bool CSpaceBackGroundImpl::MilkywayVisible() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_milkyway;
+}
+
+bool CSpaceBackGroundImpl::StarNamesVisible() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_starNames;
+}
+
+bool CSpaceBackGroundImpl::BoundariesVisible() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_boundaries;
+}
+
+bool CSpaceBackGroundImpl::ConstellationLinesVisible() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_constellationLines;
+}
+
+bool CSpaceBackGroundImpl::ConstellationNamesVisible() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_constellationNames;
+}
+
+Math::CMatrix CSpaceBackGroundImpl::BackgroundMatrix() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_matrix;
+}
+
+std::vector<Math::CVector> CSpaceBackGroundImpl::PlanetPositions() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_planetPos;
+}
+
+CSpaceEnvImpl::CSpaceEnvImpl(ISceneGraph* scene):
+    ISpaceEnv(scene),
+    m_sun(1.0, 0.0, 0.0)
+{
+    Init();
+}
+
+void CSpaceEnvImpl::InitNode()
+{
+    m_pProgramNode = vsg::Group::create();
+    m_pRootNode = m_pProgramNode;
+}
+
+void CSpaceEnvImpl::RequestRender()
+{
+    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
+    {
+        m_pSceneGraph->SceneGraphRender()->RequestRender();
+    }
+}
+
+void CSpaceEnvImpl::VisibleChanged()
+{
+    RequestRender();
+}
+
+void CSpaceEnvImpl::EnsureBackground()
+{
+    if(m_background || !m_pSceneGraph || !m_pSceneGraph->GetPlot())
+    {
+        return;
+    }
+    auto* node = m_pSceneGraph->GetPlot()->CreateSceneNode("ISpaceBackGround");
+    m_background = dynamic_cast<CSpaceBackGroundImpl*>(node);
+    if(m_background)
+    {
+        AddSceneNode(m_background);
+    }
+}
+
+ISpaceBackGround* CSpaceEnvImpl::GetSpaceBackGround()
+{
+    EnsureBackground();
+    return m_background;
+}
+
+CSpaceBackGroundImpl* CSpaceEnvImpl::BackgroundImpl() const
+{
+    return m_background;
+}
+
+void CSpaceEnvImpl::RefreshSun()
+{
+    const double mjd = CurrentMjd();
+    if(std::abs(mjd - m_sunMjd) < 1e-6)
+    {
+        return;
+    }
+    m_sunMjd = mjd;
+    const Math::CVector j2000 = ApproximateSunJ2000(mjd);
+    Math::CVector ecef;
+    if(Aerospace::CCoorSys::J20002ECF(mjd, j2000, ecef) && ecef.Size() >= 3)
+    {
+        m_sun = ecef;
+    }
+    else
+    {
+        m_sun = j2000;
+    }
+}
+
+const Math::CVector& CSpaceEnvImpl::GetSunPos()
+{
+    RefreshSun();
+    return m_sun;
+}
+
+bool CSpaceEnvImpl::AddSceneNode(ISceneNode* node)
+{
+    if(node == nullptr || ContainsSceneNode(node))
+    {
+        return false;
+    }
+    if(auto* osg = node->AsOsgSceneNode())
+    {
+        osg->Init();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_children.push_back(node);
+    }
+    RequestRender();
+    return true;
+}
+
+bool CSpaceEnvImpl::ContainsSceneNode(const ISceneNode* node) const
+{
+    if(node == this)
+    {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    return std::find(m_children.begin(), m_children.end(), node) != m_children.end();
+}
+
+bool CSpaceEnvImpl::RemoveSceneNode(ISceneNode* node)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        auto it = std::find(m_children.begin(), m_children.end(), node);
+        if(it == m_children.end())
+        {
+            return false;
+        }
+        m_children.erase(it);
+    }
+    RequestRender();
+    return true;
+}
+
+std::vector<ISceneNode*> CSpaceEnvImpl::Children() const
+{
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    return m_children;
+}

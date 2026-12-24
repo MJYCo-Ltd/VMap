@@ -1,0 +1,40 @@
+#ifndef VMAP_BUSINESS_STATE_H
+#define VMAP_BUSINESS_STATE_H
+
+#include <Plot/Map/MapType.h>
+#include <SceneGraph/ViewType.h>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+class ISceneNode;
+
+struct MapLayerState
+{
+    std::string name;
+    bool visible{true};
+};
+
+struct MapBusinessState
+{
+    MapType type{MAP_3D};
+    bool selfRotate{false};
+    bool lockView{false};
+    bool atmosphere{true};
+    std::string imageryDir;
+    std::string userMapPath;
+    std::uint64_t worldRevision{0};
+    std::vector<MapLayerState> layers;
+    std::vector<ISceneNode*> children;
+};
+
+struct ViewBusinessState
+{
+    SceneViewPoint viewPoint;
+    int width{1280};
+    int height{720};
+    std::uint64_t homeRevision{0};
+};
+
+#endif

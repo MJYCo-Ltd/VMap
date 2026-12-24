@@ -1,0 +1,25 @@
+---
+description: 新框架只对齐功能，不完整支持 osgEarth 的 .earth
+alwaysApply: true
+---
+
+# 功能优先，不完整支持 earth
+
+VMap 对齐 Map 的对外能力和运行效果。`.earth` 全量解析、osgEarth 图层栈、样式表和地球文件生态不作为目标。
+
+运算统一使用 VersionMath 的 GisMath：椭球、坐标转换、求交都走这一套。Cesium Native 的 GIS 运算直接调用 VersionMath。显示组织使用本地 vcpkg 中的 Cesium Native 与 VSG，经 vsgCs 接到场景图。
+
+## 要做
+
+- 地图显示、2D/3D、视点、图层显隐、标绘、点选、HUD 等可调用功能
+- `LoadUserMap` 接受 Cesium Native / vsgCs 能组织的 tileset，以及 VSG 能直接读取的模型
+- 默认地球用 VersionMath 椭球网格，经 Cesium tileset 组织，并叠加 VMap 本地 TMS 影像
+- 依赖从本地 vcpkg 和本仓库 `Bin` 获取
+
+## 不做
+
+- 完整解析 `.earth` / `.earth.template`
+- 为兼容 osgEarth 去实现未使用的地球文件特性
+- 把 `.earth` 失败当成功能缺失；该路径直接拒绝即可
+- 用 Cesium Native 替换 VersionMath 的坐标转换和求交
+- 依赖 VMap 同级的 `E:/Code/Git/MJY/Bin`

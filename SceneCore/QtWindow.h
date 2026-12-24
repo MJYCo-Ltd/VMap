@@ -1,0 +1,85 @@
+#ifndef VMAP_QTWINDOW_H
+#define VMAP_QTWINDOW_H
+
+#include <SceneGraph/IWindow.h>
+#include <Inner/ThreadSafety/ObserverList.h>
+#include <QWindow>
+#include <QWidget>
+#include <QEvent>
+#include <vsg/app/Window.h>
+#include <vsg/app/WindowTraits.h>
+
+class QtSceneGraph;
+class QtViewPort;
+
+class VsgQtWindow : public QWindow
+{
+    Q_OBJECT
+public:
+    explicit VsgQtWindow(QtSceneGraph* scene);
+    QtSceneGraph* scene() const { return m_scene; }
+
+signals:
+    void initialized();
+
+protected:
+    void exposeEvent(QExposeEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
+
+private:
+    QtSceneGraph* m_scene{};
+};
+
+class QtWindow : public QObject, public IWindow
+{
+    Q_OBJECT
+public:
+    explicit QtWindow(QtSceneGraph* scene);
+    ~QtWindow() override;
+
+    void SetFrameRate(int fps) override;
+    int GetFrameRate() override { return m_fps; }
+    IViewPort* GetMainViewPoint() override;
+    IViewPort* CreateViewPoint() override;
+    bool DeleteViewPoint(IViewPort*& view) override;
+    QWidget* ToWidget() override;
+    QWindow* ToWindow() override;
+    bool SubMessage(IWindowMessageObserver* observer) override;
+    bool UnSubMessage(IWindowMessageObserver* observer) override;
+
+    VsgQtWindow* vsgWindow() const { return m_window; }
+    QtSceneGraph* scene() const { return m_scene; }
+    QtViewPort* mainView() const { return m_mainView; }
+    void NotifyMouse(MouseButtonMask mask, int x, int y, int kind);
+    void EnsureVsgWindow();
+    vsg::ref_ptr<vsg::Window> graphicsWindow() const { return m_graphics; }
+    bool NativePixelSize(int& width, int& height) const;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+#ifdef _WIN32
+    void HandleNativeMessage(unsigned int msg, unsigned long long wParam, long long lParam);
+    void InstallNativeHook();
+    void RemoveNativeHook();
+#endif
+
+private:
+    QtSceneGraph* m_scene{};
+    VsgQtWindow* m_window{};
+    QWidget* m_container{};
+    QtViewPort* m_mainView{};
+    vsg::ref_ptr<vsg::Window> m_graphics;
+    ObserverList<IWindowMessageObserver> m_observers;
+    int m_fps{60};
+#ifdef _WIN32
+    void* m_hwnd{};
+    void* m_oldProc{};
+#endif
+};
+
+#endif
