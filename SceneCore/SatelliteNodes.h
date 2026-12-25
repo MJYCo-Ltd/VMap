@@ -20,7 +20,6 @@ class CSatelliteImpl : public ISatellite, public CPlotNodeBase
 {
 public:
     explicit CSatelliteImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneGroup* AsSceneGroup() override { return this; }
     void SetJ2000Oribit(const std::vector<double>& times, const std::vector<Math::CVector>& samples) override;
     void SetECFOribit(const std::vector<Math::CVector>& samples) override;
@@ -64,9 +63,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ModelChanged() override { Touch(); }
     void NameChanged() override { Touch(); }
     void NowTimeChanged() override;
@@ -103,7 +100,6 @@ class COribitImpl : public IOribit, public CPlotNodeBase
 {
 public:
     explicit COribitImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void SetOribitColor(const SceneColor& color) override;
     void SetJ2000Oribit(const std::vector<Math::CVector>& samples) override;
     void SetGeoOribit(const std::vector<Math::CVector>& samples) override;

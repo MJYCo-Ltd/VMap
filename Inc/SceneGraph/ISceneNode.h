@@ -20,7 +20,6 @@ class INodeAbility;
 class ICommonSceneNode;
 
 class ISceneModel;
-class IOsgSceneNode;
 
 class IMapSceneNode;
 
@@ -90,7 +89,6 @@ public:
     virtual ISceneVisualGroup* AsSceneVisualGroup(){return(nullptr);}
     virtual ISceneAbility* AsSceneAbility(){return(nullptr);}
     virtual IMapSceneNode* AsMapSceneNode(){return(nullptr);}
-    virtual IOsgSceneNode* AsOsgSceneNode(){return(nullptr);}
     virtual ICommonSceneNode* AsCommonSceneNode(){return(nullptr);}
     virtual IHudNode* AsHudNode(){return(nullptr);}
     virtual IMap* AsIMap(){return(nullptr);}

@@ -21,7 +21,6 @@ public:
     INodeAbility* Find(ABILITY_TYPE type) const;
     IFlashAbility* Flash() const;
     IFlatAbility* Flat() const;
-    unsigned StateBits() const;
 
     static NodeAbilityStore* Of(const ICommonSceneNode* node);
 
@@ -35,5 +34,4 @@ private:
 #define VMAP_NODE_ABILITY \
     INodeAbility* GetOrCreateAbility(ABILITY_TYPE type) override { return m_nodeAbilities.GetOrCreate(type); } \
     bool RemoveAbility(ABILITY_TYPE type) override { return m_nodeAbilities.Remove(type); } \
-    unsigned NodeAbilityBits() const { return m_nodeAbilities.StateBits(); } \
     NodeAbilityStore m_nodeAbilities{this};

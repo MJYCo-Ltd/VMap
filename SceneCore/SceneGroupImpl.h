@@ -13,7 +13,6 @@ class CSceneGroupImpl : public ISceneGroup, public IOsgSceneNode
 {
 public:
     explicit CSceneGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     bool AddSceneNode(ISceneNode* node) override;
     bool ContainsSceneNode(const ISceneNode* node) const override;
     bool RemoveSceneNode(ISceneNode* node) override;
@@ -27,9 +26,7 @@ public:
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override;
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -42,7 +39,6 @@ class CCommonNodeImpl : public ICommonSceneNode, public IOsgSceneNode
 {
 public:
     explicit CCommonNodeImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { ShowTopChanged(); }
@@ -52,9 +48,7 @@ public:
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override;
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
 };

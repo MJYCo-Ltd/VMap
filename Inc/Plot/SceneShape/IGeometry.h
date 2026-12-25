@@ -3,7 +3,7 @@
 #include <vector>
 #include <list>
 #include <Plot/SceneShape/IShape.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include <memory>
 
 /**

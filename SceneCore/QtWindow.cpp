@@ -11,6 +11,7 @@
 #include <QKeyEvent>
 #include <QExposeEvent>
 #include <QResizeEvent>
+#include <QPlatformSurfaceEvent>
 #include <QCoreApplication>
 #include <algorithm>
 #include <cmath>
@@ -33,11 +34,11 @@ static vsg::ButtonMask ToVsgButtons(Qt::MouseButtons buttons)
     return static_cast<vsg::ButtonMask>(mask);
 }
 
-static void PushPointer(QtWindow* window, vsg::ref_ptr<vsg::UIEvent> event)
+static void PushPointer(QtRender* render, vsg::ref_ptr<vsg::UIEvent> event)
 {
-    if(window && window->scene() && window->scene()->render() && event)
+    if(render && event)
     {
-        window->scene()->render()->PushEvent(std::move(event));
+        render->PushEvent(std::move(event));
     }
 }
 
@@ -67,12 +68,12 @@ void VsgQtWindow::exposeEvent(QExposeEvent*)
 void VsgQtWindow::resizeEvent(QResizeEvent* event)
 {
     QWindow::resizeEvent(event);
-    if(m_scene && m_scene->render())
+    if(m_render)
     {
         const qreal ratio = devicePixelRatio();
         const int pixelWidth = std::max(1, static_cast<int>(std::lround(event->size().width() * ratio)));
         const int pixelHeight = std::max(1, static_cast<int>(std::lround(event->size().height() * ratio)));
-        m_scene->render()->RequestResize(pixelWidth, pixelHeight);
+        m_render->RequestResize(pixelWidth, pixelHeight);
     }
 }
 
@@ -85,7 +86,7 @@ void VsgQtWindow::mousePressEvent(QMouseEvent* event)
         window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 1);
         if(window->graphicsWindow())
         {
-            PushPointer(window, vsg::ButtonPressEvent::create(window->graphicsWindow(), vsg::clock::now(),
+            PushPointer(m_render, vsg::ButtonPressEvent::create(window->graphicsWindow(), vsg::clock::now(),
                 event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons()), 1));
         }
     }
@@ -103,7 +104,7 @@ void VsgQtWindow::mouseReleaseEvent(QMouseEvent* event)
         window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 2);
         if(window->graphicsWindow())
         {
-            PushPointer(window, vsg::ButtonReleaseEvent::create(window->graphicsWindow(), vsg::clock::now(),
+            PushPointer(m_render, vsg::ButtonReleaseEvent::create(window->graphicsWindow(), vsg::clock::now(),
                 event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons()), 1));
         }
     }
@@ -121,7 +122,7 @@ void VsgQtWindow::mouseMoveEvent(QMouseEvent* event)
         window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 0);
         if(window->graphicsWindow())
         {
-            PushPointer(window, vsg::MoveEvent::create(window->graphicsWindow(), vsg::clock::now(),
+            PushPointer(m_render, vsg::MoveEvent::create(window->graphicsWindow(), vsg::clock::now(),
                 event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons())));
         }
     }
@@ -149,7 +150,7 @@ void VsgQtWindow::wheelEvent(QWheelEvent* event)
     {
         const auto delta = event->angleDelta();
         const vsg::vec3 motion(0.0f, delta.y() > 0 ? 1.0f : -1.0f, 0.0f);
-        PushPointer(m_scene->mainQtWindow(),
+        PushPointer(m_render,
                     vsg::ScrollWheelEvent::create(m_scene->mainQtWindow()->graphicsWindow(), vsg::clock::now(), motion));
     }
 #else
@@ -173,6 +174,7 @@ QtWindow::QtWindow(QtSceneGraph* scene):
     m_scene(scene)
 {
     m_window = new VsgQtWindow(scene);
+    m_window->installEventFilter(this);
     m_window->resize(1280, 720);
     m_mainView = new QtViewPort(m_scene);
     m_mainView->SetSurfaceSize(1280, 720);
@@ -180,18 +182,19 @@ QtWindow::QtWindow(QtSceneGraph* scene):
 
 QtWindow::~QtWindow()
 {
-#ifdef _WIN32
-    RemoveNativeHook();
-#endif
-    delete m_container;
-    m_container = nullptr;
+    ReleaseNativeSurface();
+    if(m_window)
+    {
+        // QtSceneGraph has already deleted its renderer on this path. Do not
+        // dispatch resize/input events through the scene while Qt tears down.
+        m_window->m_scene = nullptr;
+    }
+    delete m_container.data();
     delete m_mainView;
     m_mainView = nullptr;
     if(m_window)
     {
-        m_window->destroy();
-        delete m_window;
-        m_window = nullptr;
+        delete m_window.data();
     }
 }
 
@@ -217,6 +220,10 @@ bool QtWindow::DeleteViewPoint(IViewPort*&)
 
 QWidget* QtWindow::ToWidget()
 {
+    if(!m_window)
+    {
+        return nullptr;
+    }
     if(!m_container)
     {
         m_window->create();
@@ -225,7 +232,6 @@ QWidget* QtWindow::ToWidget()
         m_container->setMouseTracking(true);
         m_container->setFocusPolicy(Qt::StrongFocus);
         m_container->installEventFilter(this);
-        m_window->installEventFilter(this);
         m_window->requestActivate();
     }
     EnsureVsgWindow();
@@ -237,6 +243,10 @@ QWidget* QtWindow::ToWidget()
 
 QWindow* QtWindow::ToWindow()
 {
+    if(!m_window)
+    {
+        return nullptr;
+    }
     m_window->create();
     EnsureVsgWindow();
 #ifdef _WIN32
@@ -257,6 +267,13 @@ bool QtWindow::UnSubMessage(IWindowMessageObserver* observer)
 
 bool QtWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    if(watched == m_window && event->type() == QEvent::PlatformSurface &&
+       static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
+    {
+        // This arrives before Qt destroys the native surface, including when a
+        // parent owns the QML child window or the widget window container.
+        ReleaseNativeSurface();
+    }
 #ifndef _WIN32
     if(watched == m_container || watched == m_window)
     {
@@ -335,6 +352,14 @@ bool QtWindow::NativePixelSize(int& width, int& height) const
 
 void QtWindow::EnsureVsgWindow()
 {
+    if(m_scene)
+    {
+        m_render = m_scene->render();
+        if(m_window)
+        {
+            m_window->m_render = m_render;
+        }
+    }
     if(m_graphics || !m_window)
     {
         return;
@@ -355,6 +380,26 @@ void QtWindow::EnsureVsgWindow()
         m_mainView = new QtViewPort(m_scene);
     }
     m_mainView->SetSurfaceSize(m_window->width(), m_window->height());
+}
+
+void QtWindow::ReleaseNativeSurface()
+{
+    // The guarded renderer may already have been deleted by QtSceneGraph.
+    // Stop joins its worker before any native handle or QWindow can disappear.
+    if(m_render)
+    {
+        m_render->Stop();
+    }
+#ifdef _WIN32
+    RemoveNativeHook();
+#endif
+    if(m_graphics)
+    {
+        // Qt owns the native window. Detach it before releasing VSG's wrapper
+        // so its destructor cannot destroy Qt's HWND a second time.
+        m_graphics->releaseWindow();
+    }
+    m_graphics = {};
 }
 
 #ifdef _WIN32
@@ -382,12 +427,14 @@ vsg::ButtonMask NativeVsgButtons(WPARAM wParam)
 
 LRESULT CALLBACK VMapWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    // Teardown handling can remove the hook and its property. Preserve Qt's
+    // procedure so this final native message still reaches the original owner.
+    WNDPROC oldProc = reinterpret_cast<WNDPROC>(GetPropW(hwnd, L"VMapOldProc"));
     auto it = g_nativeWindows.find(hwnd);
     if(it != g_nativeWindows.end() && it->second)
     {
         it->second->HandleNativeMessage(msg, static_cast<unsigned long long>(wParam), static_cast<long long>(lParam));
     }
-    WNDPROC oldProc = reinterpret_cast<WNDPROC>(GetPropW(hwnd, L"VMapOldProc"));
     if(oldProc)
     {
         return CallWindowProcW(oldProc, hwnd, msg, wParam, lParam);
@@ -421,10 +468,13 @@ void QtWindow::InstallNativeHook()
 void QtWindow::RemoveNativeHook()
 {
     HWND hwnd = reinterpret_cast<HWND>(m_hwnd);
-    if(hwnd && m_oldProc)
+    if(hwnd)
     {
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(m_oldProc));
-        RemovePropW(hwnd, L"VMapOldProc");
+        if(m_oldProc && IsWindow(hwnd))
+        {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(m_oldProc));
+            RemovePropW(hwnd, L"VMapOldProc");
+        }
         g_nativeWindows.erase(hwnd);
     }
     m_hwnd = nullptr;
@@ -440,6 +490,10 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
     int kind = -1;
     switch(msg)
     {
+    case WM_DESTROY:
+    case WM_NCDESTROY:
+        ReleaseNativeSurface();
+        return;
     case WM_MOUSEMOVE:
         kind = 0;
         break;
@@ -459,13 +513,13 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
         kind = 3;
         break;
     case WM_SIZE:
-        if(m_scene && m_scene->render())
+        if(m_render)
         {
             RECT rect{};
             HWND hwnd = reinterpret_cast<HWND>(m_hwnd);
             if(hwnd && GetClientRect(hwnd, &rect))
             {
-                m_scene->render()->RequestResize(std::max(1, static_cast<int>(rect.right - rect.left)),
+                m_render->RequestResize(std::max(1, static_cast<int>(rect.right - rect.left)),
                                                  std::max(1, static_cast<int>(rect.bottom - rect.top)));
             }
         }
@@ -483,7 +537,7 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
         if(m_graphics)
         {
             const vsg::vec3 motion(0.0f, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.0f : -1.0f, 0.0f);
-            PushPointer(this, vsg::ScrollWheelEvent::create(m_graphics.get(), vsg::clock::now(), motion));
+            PushPointer(m_render, vsg::ScrollWheelEvent::create(m_graphics.get(), vsg::clock::now(), motion));
         }
         NotifyMouse(NativeButtons(wp), x, y, 0);
         return;
@@ -499,15 +553,15 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
     }
     if(kind == 0)
     {
-        PushPointer(this, vsg::MoveEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp)));
+        PushPointer(m_render, vsg::MoveEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp)));
     }
     else if(kind == 1 || kind == 3)
     {
-        PushPointer(this, vsg::ButtonPressEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
+        PushPointer(m_render, vsg::ButtonPressEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
     }
     else if(kind == 2)
     {
-        PushPointer(this, vsg::ButtonReleaseEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
+        PushPointer(m_render, vsg::ButtonReleaseEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
     }
 }
 #endif

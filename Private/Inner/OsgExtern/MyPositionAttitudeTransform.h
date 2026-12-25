@@ -2,12 +2,11 @@
 #define H_MY_POSITION_ATTITUDE_TRANSFORM_HEADER_H
 #include <osg/PositionAttitudeTransform>
 #include <Math/Matrix.h>
-#include <Inner/OsgExtern/OsgExtern_Global.h>
 
 /**
  * @brief 自定义平移旋转节点
  */
-class OSGEXTERNSHARED_EXPORT CMyPositionAttitudeTransform:public osg::PositionAttitudeTransform
+class CMyPositionAttitudeTransform:public osg::PositionAttitudeTransform
 {
 public:
     CMyPositionAttitudeTransform();

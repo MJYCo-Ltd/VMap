@@ -30,15 +30,12 @@ class CFlashGroupImpl : public ISceneFlashGroup, public IOsgSceneNode
 {
 public:
     explicit CFlashGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneFlashGroup* AsSceneFlashGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -51,15 +48,12 @@ class CScaleGroupImpl : public ISceneScaleGroup, public IOsgSceneNode
 {
 public:
     explicit CScaleGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneScaleGroup* AsSceneScaleGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -73,15 +67,12 @@ class CLodGroupImpl : public ISceneLodGroup, public IOsgSceneNode
 {
 public:
     explicit CLodGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneLodGroup* AsSceneLodGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -93,8 +84,12 @@ class CCameraGroupImpl : public ISceneCameraGroup, public IOsgSceneNode
 {
 public:
     explicit CCameraGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneCameraGroup* AsSceneCameraGroup() override { return this; }
+    void SetRenderIndex(int nIndex)
+    {
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
+        JUDGE_EQUAL_CALL_FUNCTION(nIndex,m_nIndex,RenderIndexChanged)
+    }
     int RenderIndex() const
     {
         std::lock_guard<std::mutex> lock(m_propertyMutex);
@@ -104,28 +99,26 @@ public:
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
-    void RenderIndexChanged() override { RequestGroupRender(); }
+    void RenderIndexChanged() { RequestGroupRender(); }
+
+private:
+    int m_nIndex{};
 };
 
 class CAttitudeGroupImpl : public ISceneAttitudeGroup, public IOsgSceneNode
 {
 public:
     explicit CAttitudeGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneAttitudeGroup* AsSceneAttitudeGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -139,15 +132,12 @@ class CScreenGroupImpl : public ISceneScreenGroup, public IOsgSceneNode
 {
 public:
     explicit CScreenGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneScreenGroup* AsSceneScreenGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
@@ -158,15 +148,12 @@ class CVisualGroupImpl : public ISceneVisualGroup, public IOsgSceneNode
 {
 public:
     explicit CVisualGroupImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneVisualGroup* AsSceneVisualGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;

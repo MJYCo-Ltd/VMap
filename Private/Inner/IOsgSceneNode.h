@@ -1,6 +1,8 @@
 #ifndef INTERFACE_OSG_SCENE_NODE_H
 #define INTERFACE_OSG_SCENE_NODE_H
 #include <vsg/nodes/Group.h>
+#include <SceneGraph/INodeAbility.h>
+#include <Plot/SceneShape/ICommonSceneNode.h>
 #include <vsg/nodes/Node.h>
 #include <vsg/nodes/StateGroup.h>
 #include <atomic>
@@ -8,7 +10,7 @@
 #include <mutex>
 #include <thread>
 #include <map>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 
 class IOsgSceneNode;
 
@@ -34,6 +36,8 @@ class IOsgSceneNode
 {
 public:
     IOsgSceneNode(){}
+
+    virtual void AbilityChanged(){}
     virtual ~IOsgSceneNode()
     {
         IOsgSceneNode::PrepareForRemoval();
@@ -161,5 +165,53 @@ protected:
     std::map<vsg::Group*,std::shared_ptr<char>> m_parentNotifications;
     bool                       m_attachClosing{false};
     bool                       m_attachRemovalPrepared{false};
+};
+
+/**
+ * @brief 能力与节点的私有绑定；与业务属性共用原有能力锁。
+ */
+class VMapNodeAbilityBinding
+{
+public:
+    explicit VMapNodeAbilityBinding(std::mutex& mutex):
+        m_bindingMutex(mutex)
+    {
+    }
+
+    virtual ~VMapNodeAbilityBinding() = default;
+
+    void BoundNode(ICommonSceneNode* node)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_bindingMutex);
+            if(m_node == node || (node != nullptr && m_node != nullptr))
+            {
+                return;
+            }
+            m_node = node;
+        }
+        if(auto* internal = dynamic_cast<IOsgSceneNode*>(node))
+        {
+            internal->AbilityChanged();
+        }
+    }
+
+protected:
+    void NotifyNode()
+    {
+        ICommonSceneNode* node = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_bindingMutex);
+            node = m_node;
+        }
+        if(auto* internal = dynamic_cast<IOsgSceneNode*>(node))
+        {
+            internal->AbilityChanged();
+        }
+    }
+
+private:
+    std::mutex& m_bindingMutex;
+    ICommonSceneNode* m_node{};
 };
 #endif

@@ -1,9 +1,8 @@
-﻿#ifndef H_HEADER_MATHCOMMON_H
+#ifndef H_HEADER_MATHCOMMON_H
 #define H_HEADER_MATHCOMMON_H
 
-#include <Inner/OsgExtern/OsgExtern_Global.h>
 
-class OSGEXTERNSHARED_EXPORT CMathCommon
+class CMathCommon
 {
 public:
 

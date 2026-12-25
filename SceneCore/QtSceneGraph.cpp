@@ -84,14 +84,13 @@ ISceneGroup* QtSceneGraph::GetRoot()
     return m_map ? static_cast<ISceneGroup*>(m_map) : static_cast<ISceneGroup*>(m_userRoot);
 }
 
-ILoadResouce* QtSceneGraph::ResouceLoader() const
+void QtSceneGraph::RequestRender(ISceneGraph* scene)
 {
-    return m_loader;
-}
-
-IRender* QtSceneGraph::SceneGraphRender()
-{
-    return m_render;
+    auto* graph = dynamic_cast<QtSceneGraph*>(scene);
+    if(graph && graph->m_render)
+    {
+        graph->m_render->RequestRender();
+    }
 }
 
 bool QtSceneGraph::InitializeGraphics()

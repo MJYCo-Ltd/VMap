@@ -1,56 +1,5 @@
 #include "FlatAbility.h"
 
-#include <Inner/ILoadResource.h>
-#include <vsg/core/Value.h>
-
-void CFlatAbility::BoundNode(ICommonSceneNode* node)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_abilityMutex);
-        if(m_node == node || (node != nullptr && m_node != nullptr))
-        {
-            return;
-        }
-        m_node = node;
-    }
-    if(node)
-    {
-        node->AbilityChanged();
-    }
-}
-
-void CFlatAbility::NotifyNode()
-{
-    ICommonSceneNode* node = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(m_abilityMutex);
-        node = m_node;
-    }
-    if(node)
-    {
-        node->AbilityChanged();
-    }
-}
-
-unsigned CFlatAbility::StateBits() const
-{
-    std::lock_guard<std::mutex> lock(m_abilityMutex);
-    return m_enabled ? static_cast<unsigned>(FLAT_STATE) : 0u;
-}
-
-std::shared_ptr<const INodeAbility::FrameState> CFlatAbility::CaptureFrame()
-{
-    std::lock_guard<std::mutex> lock(m_abilityMutex);
-    auto frame = std::make_shared<INodeAbility::FrameState>();
-    if(!m_enabled)
-    {
-        return frame;
-    }
-    frame->stateBits = FLAT_STATE;
-    frame->uniforms.emplace_back(vsg::intValue::create(static_cast<int>(m_holes.size())));
-    return frame;
-}
-
 int CFlatAbility::AddHole(const FlatArea& flatArea)
 {
     int index = -1;

@@ -2,7 +2,7 @@
 #define VMAP_TOOL_H
 
 #include <Tool/ITool.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include <mutex>
 #include <string>
 #include <vector>

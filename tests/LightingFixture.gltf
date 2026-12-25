@@ -1,0 +1,37 @@
+{
+  "asset": {"version":"2.0","generator":"VMap lighting regression"},
+  "scene": 0,
+  "scenes": [{"nodes":[0,1,2,3,4,5,6,7,8,9]}],
+  "nodes": [
+    {"name":"Receiver","mesh":0,"scale":[320,1,210]},
+    {"name":"Block top","mesh":0,"translation":[0,90,0],"scale":[34,1,42]},
+    {"mesh":0,"translation":[-34,45,0],"rotation":[0,0,0.70710678,0.70710678],"scale":[45,1,42]},
+    {"mesh":0,"translation":[34,45,0],"rotation":[0,0,-0.70710678,0.70710678],"scale":[45,1,42]},
+    {"mesh":0,"translation":[0,45,-42],"rotation":[-0.70710678,0,0,0.70710678],"scale":[34,1,45]},
+    {"mesh":0,"translation":[0,45,42],"rotation":[0.70710678,0,0,0.70710678],"scale":[34,1,45]},
+    {"name":"Rough dielectric","mesh":1,"translation":[-210,3,135],"scale":[55,1,38]},
+    {"name":"Smooth metal","mesh":2,"translation":[-70,3,135],"scale":[55,1,38]},
+    {"name":"Blue","mesh":3,"translation":[70,3,135],"scale":[55,1,38]},
+    {"name":"Emissive green","mesh":4,"translation":[210,3,135],"scale":[55,1,38]}
+  ],
+  "materials": [
+    {"pbrMetallicRoughness":{"baseColorFactor":[0.55,0.55,0.55,1],"metallicFactor":0,"roughnessFactor":0.8}},
+    {"pbrMetallicRoughness":{"baseColorFactor":[0.8,0.05,0.02,1],"metallicFactor":0,"roughnessFactor":0.85}},
+    {"pbrMetallicRoughness":{"baseColorFactor":[0.8,0.05,0.02,1],"metallicFactor":1,"roughnessFactor":0.14}},
+    {"pbrMetallicRoughness":{"baseColorFactor":[0.02,0.06,0.85,1],"metallicFactor":0,"roughnessFactor":0.65}},
+    {"pbrMetallicRoughness":{"baseColorFactor":[0.01,0.02,0.01,1],"metallicFactor":0},"emissiveFactor":[0.01,0.75,0.02]}
+  ],
+  "meshes": [
+    {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":0}]},
+    {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":1}]},
+    {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":2}]},
+    {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":3}]},
+    {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1},"material":4}]}
+  ],
+  "accessors": [
+    {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[-1,0,-1],"max":[1,0,1]},
+    {"bufferView":1,"componentType":5126,"count":6,"type":"VEC3"}
+  ],
+  "bufferViews": [{"buffer":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":72}],
+  "buffers": [{"byteLength":144,"uri":"data:application/octet-stream;base64,AACAvwAAAAAAAIA/AACAPwAAAAAAAIA/AACAPwAAAAAAAIC/AACAvwAAAAAAAIA/AACAPwAAAAAAAIC/AACAvwAAAAAAAIC/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAA"}]
+}

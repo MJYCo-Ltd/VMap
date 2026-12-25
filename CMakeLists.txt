@@ -46,3 +46,31 @@ add_subdirectory(SceneCore)
 add_subdirectory(ExternShape)
 add_subdirectory(LoadMap)
 add_subdirectory(LoadQmlMap)
+
+# Compile against the same public interface as an application, without linking
+# the check into either example or adding private renderer include paths.
+add_library(VMapPublicApiCheck OBJECT tests/PublicApi.cpp)
+set_target_properties(VMapPublicApiCheck PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_link_libraries(VMapPublicApiCheck PRIVATE SceneCore)
+add_dependencies(LoadMap VMapPublicApiCheck)
+add_dependencies(LoadQmlMap VMapPublicApiCheck)
+
+# Optional, deterministic GPU regression. The examples never depend on this target.
+add_executable(VMapEarthLighting EXCLUDE_FROM_ALL
+    tests/EarthLighting.cpp
+    tests/EarthLightingFixture.cpp
+    tests/EarthLightingMetrics.cpp
+    tests/EarthLightingModelChecks.cpp
+    tests/EarthLightingEarthChecks.cpp
+)
+target_link_libraries(VMapEarthLighting PRIVATE SceneCore)
+
+# Exercise the private decoder and material ownership without exposing renderer types to clients.
+add_executable(VMapModelSupport EXCLUDE_FROM_ALL tests/ModelSupport.cpp SceneCore/ModelIbl.cpp)
+target_include_directories(VMapModelSupport PRIVATE SceneCore)
+target_link_libraries(VMapModelSupport PRIVATE Qt6::Core vsg::vsg)
+set_target_properties(VMapEarthLighting VMapModelSupport PROPERTIES
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_SOURCE_DIR}/Bin"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_SOURCE_DIR}/Bin"
+    DEBUG_POSTFIX d)

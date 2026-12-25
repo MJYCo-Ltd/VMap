@@ -3,35 +3,53 @@
 
 #include "BusinessState.h"
 #include "StarCatalog.h"
+#include "SpaceEnv.h"
 #include "VisualDepth.h"
 #include <SceneGraph/SceneType.h>
 #include <vsg/app/Camera.h>
+#include <vsg/app/View.h>
 #include <vsg/app/Viewer.h>
 #include <vsg/app/Window.h>
 #include <vsg/nodes/Group.h>
 #include <vsg/nodes/MatrixTransform.h>
-#include <vsg/text/Font.h>
+#include <vsg/nodes/Switch.h>
+#include <vsg/lighting/HardShadows.h>
 #include <vsgCs/WorldNode.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 class QtSceneGraph;
 class ISceneNode;
 class CPlotNodeBase;
+class ModelEnvironment;
+
+// Private renderer facts shared with probe extraction; the loaded instance is
+// the source, not a second registry of business models.
+namespace MapModelState
+{
+inline constexpr uint32_t kModelLoaded = 1;
+inline constexpr uint32_t kModelReflections = 2;
+inline constexpr const char* kModelFlags = "vmapSceneModelFlags";
+inline constexpr const char* kProbeVisible = "vmapProbeVisible";
+}
 
 class MapRenderer
 {
 public:
     explicit MapRenderer(QtSceneGraph* scene);
+    ~MapRenderer();
 
     bool Setup(vsg::ref_ptr<vsg::Window> window);
     void Match();
     void BindViewer(vsg::ref_ptr<vsg::Viewer> viewer);
-    bool SetupVisualDepth();
-    bool CompileVisualDepth();
+    void ConfigureLightingView(vsg::ref_ptr<vsg::View> view);
+    void PrepareLightingCompile();
+    void UpdateLightingView(double targetDistance = 0.0, bool hdrActive = false);
     void CaptureVisualDepths();
 
     vsg::ref_ptr<vsg::Camera> camera() const { return m_camera; }
@@ -42,6 +60,14 @@ public:
     vsg::ref_ptr<vsg::Group> onTopRoot() const { return m_onTopRoot; }
     vsg::ref_ptr<vsg::Group> hudRoot() const { return m_hudRoot; }
     vsg::ref_ptr<vsgCs::WorldNode> worldNode() const { return m_worldNode; }
+    vsg::dvec3 sunDirection() const { return -m_appliedSunDir; }
+    bool atmosphereEnabled() const { return m_atmosphereEnabled; }
+    bool sunVisible() const { return m_sunVisible; }
+    bool defaultEarthVisible() const { return m_defaultEarthVisible; }
+    float cloudWindPhase() const;
+    float waterWavePhase() const;
+    float reflectionWeight() const { return m_reflectionWeight; }
+    double reflectionDistance() const { return m_reflectionDistance; }
     bool TakeCompileRequest();
     bool TakeWorldInitRequest();
     void LookAt(const SceneViewPoint& point, bool map2d);
@@ -50,10 +76,13 @@ public:
     bool TrackCenter(ISceneNode* node, vsg::dvec3& center) const;
 
 private:
+    friend class ProbeScene;
+    bool EnsureVisualDepth();
+    void BindModelEnvironment(vsg::Node& instance);
     void MatchScene();
     void MatchMap(const MapBusinessState& state);
     void MatchPlots();
-    void MatchPlotNode(ISceneNode* node);
+    void MatchPlotNode(ISceneNode* node, bool ancestorsVisible = true);
     void MatchNodeAbilities(ISceneNode* node);
     void MatchVisualGroups(ISceneNode* node);
     void MatchCameraClip(ISceneNode* node, double& nearest, double& farthest);
@@ -69,7 +98,6 @@ private:
     void MatchPlanets(const MapBusinessState& map);
     void MatchLighting(const MapBusinessState& map);
     void MatchFlatRegions();
-    void MatchAtmosphereShading();
     bool ProjectSkyToHud(const vsg::dvec3& ecefDir, float& hudX, float& hudY) const;
     void RebuildHud(int width, int height);
     void ApplyHudProjection(int width, int height);
@@ -84,7 +112,7 @@ private:
     void CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels) const;
     void MatchView(const MapBusinessState& map, const ViewBusinessState& view);
     void RebuildWorld(const MapBusinessState& state, bool imagery);
-    void MatchAtmosphere(bool visible);
+    void UpdateLocalTerrain();
     void ApplyProjection(bool map2d, int width, int height);
     double MetersPerPixel(const vsg::dvec3& ecef) const;
     void SyncGroup(vsg::Group* parent, const std::vector<ISceneNode*>& children, vsg::Node* keepFirst);
@@ -97,6 +125,13 @@ private:
     vsg::ref_ptr<vsg::Viewer> m_viewer;
     vsg::ref_ptr<vsg::Group> m_sceneRoot;
     vsg::ref_ptr<vsg::Group> m_worldGroup;
+    vsg::ref_ptr<vsg::Switch> m_worldDraw;
+    vsg::ref_ptr<vsg::Switch> m_terrainSwitch;
+    std::string m_defaultImageryDir;
+    int m_terrainTileX{0};
+    int m_terrainTileY{0};
+    bool m_terrainAttempted{false};
+    std::unordered_set<int> m_failedTerrainPatches;
     vsg::ref_ptr<vsg::Group> m_hudRoot;
     vsg::ref_ptr<vsg::Group> m_labelRoot;
     vsg::ref_ptr<vsg::Group> m_skyRoot;
@@ -105,6 +140,19 @@ private:
     vsg::ref_ptr<vsg::Group> m_onTopRoot;
     vsg::ref_ptr<vsg::AmbientLight> m_ambient;
     vsg::ref_ptr<vsg::DirectionalLight> m_sunLight;
+    vsg::ref_ptr<vsg::DirectionalLight> m_skyFill;
+    vsg::ref_ptr<vsg::DirectionalLight> m_groundFill;
+    vsg::ref_ptr<vsg::Switch> m_fillDraw;
+    vsg::ref_ptr<vsg::View> m_lightingView;
+    vsg::ref_ptr<vsg::HardShadows> m_sunShadows;
+    uint32_t m_sceneModelFlags{0};
+    float m_reflectionWeight{0.0f};
+    double m_reflectionDistance{0.0};
+    bool m_reflectionsLogged{false};
+    bool m_shadowSupported{false};
+    bool m_shadowActive{false};
+    SceneColor m_lightNightColor{0.18f, 0.18f, 0.22f, 1.0f};
+    std::unique_ptr<ModelEnvironment> m_modelEnvironment;
     vsg::ref_ptr<vsg::MatrixTransform> m_skyTransform;
     vsg::ref_ptr<vsg::Camera> m_camera;
     vsg::ref_ptr<vsg::Camera> m_skyCamera;
@@ -117,8 +165,10 @@ private:
     int m_appliedHeight{0};
     bool m_worldReady{false};
     bool m_appliedImagery{true};
-    bool m_appliedAtmosphere{false};
-    vsg::ref_ptr<vsg::Node> m_atmosphere;
+    bool m_atmosphereEnabled{false};
+    bool m_sunVisible{false};
+    bool m_defaultEarthContent{false};
+    bool m_defaultEarthVisible{false};
     struct ScreenSizedNode
     {
         vsg::ref_ptr<vsg::MatrixTransform> transform;
@@ -137,12 +187,17 @@ private:
     std::unordered_map<ISceneNode*, float> m_flashStartTime;
     std::unordered_map<ISceneNode*, int> m_appliedVisualTint;
     VisualDepthPass m_visualDepth;
+    enum class VisualDepthInitialization { Pending, Prepared, Failed };
+    VisualDepthInitialization m_visualDepthInitialization{VisualDepthInitialization::Pending};
     std::unordered_map<ISceneNode*, std::vector<float>> m_visualDepthMaps;
     ISceneNode* m_visualDepthGroup{};
     std::uint64_t m_appliedHudRevision{0};
     int m_appliedHudWidth{0};
     int m_appliedHudHeight{0};
-    vsg::ref_ptr<vsg::Font> m_font;
+    class TextCache;
+    std::unique_ptr<TextCache> m_textCache;
+    bool m_hudTextDirty{false};
+    bool m_labelTextDirty{false};
     std::string m_labelSignature;
     StarCatalog m_starCatalog;
     int m_appliedSkyMagnitude{-1};
@@ -156,11 +211,9 @@ private:
     std::uint64_t m_appliedPlanetRevision{0};
     double m_appliedPlanetMjd{-1.0};
     int m_appliedPlanetLod{-1};
-    SceneColor m_appliedNightColor{0.18f, 0.18f, 0.22f, 1.0f};
-    vsg::dvec3 m_appliedSunDir{-0.4, -0.3, -0.8};
+    vsg::dvec3 m_appliedSunDir{-1.0, 0.0, 0.0};
+    CSpaceEnvImpl::SkySnapshot m_skySnapshot;
     std::string m_appliedFlatSignature;
-    vsg::ref_ptr<vsg::vec4Array> m_atmosphereColors;
-    vsg::ref_ptr<vsg::vec3Array> m_atmosphereVertices;
 };
 
 #endif

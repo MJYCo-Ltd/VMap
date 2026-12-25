@@ -15,7 +15,6 @@ class CSpaceBackGroundImpl : public ISpaceBackGround, public CPlotNodeBase
 {
 public:
     explicit CSpaceBackGroundImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void SetMaxVisibleMagnitude(int nMax) override;
     void SetMilkywayVisible(bool bShow) override;
     void SetStarNamesVisible(bool bShow) override;
@@ -54,7 +53,6 @@ class CSpaceEnvImpl : public ISpaceEnv, public IOsgSceneNode
 {
 public:
     explicit CSpaceEnvImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneGroup* AsSceneGroup() override { return this; }
     ISpaceBackGround* GetSpaceBackGround() override;
     const Math::CVector& GetSunPos() override;
@@ -70,25 +68,35 @@ public:
     void EnsureBackground();
     CSpaceBackGroundImpl* BackgroundImpl() const;
     void UpdateSky(double mjd);
+    struct SkySnapshot
+    {
+        Math::CVector sun;
+        double mjd{-1.0};
+        std::vector<Math::CVector> planets;
+        // Current simulation instant; mjd above remains the throttled ephemeris epoch.
+        double simulationMjd{-1.0};
+    };
+    SkySnapshot SnapshotSky();
 
 protected:
     void VisibleChanged() override;
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestRender(); }
-    void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
     void InitNode() override;
 
 private:
     void RequestRender();
-    void RefreshSun();
+    double RefreshSun();
+    void UpdateSkyAtTime(double mjd);
     bool EnsureJpl();
 
     CSpaceBackGroundImpl* m_background{};
     Math::CVector m_sun;
     double m_sunMjd{-1.0};
+    double m_requestedSkyMjd{-1.0};
+    std::mutex m_skyMutex;
     bool m_jplTried{false};
     bool m_jplReady{false};
     mutable std::mutex m_stateMutex;

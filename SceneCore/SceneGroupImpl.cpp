@@ -1,5 +1,6 @@
 #include "SceneGroupImpl.h"
-#include <Inner/IRender.h>
+#include "QtSceneGraph.h"
+#include <Inner/IOsgSceneNode.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <algorithm>
 
@@ -21,7 +22,7 @@ bool CSceneGroupImpl::AddSceneNode(ISceneNode* node)
     {
         return false;
     }
-    if(auto* osg = node->AsOsgSceneNode())
+    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
     {
         osg->Init();
     }
@@ -29,10 +30,7 @@ bool CSceneGroupImpl::AddSceneNode(ISceneNode* node)
         std::lock_guard<std::mutex> lock(m_stateMutex);
         m_children.push_back(node);
     }
-    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
-    {
-        m_pSceneGraph->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_pSceneGraph);
     return true;
 }
 
@@ -54,10 +52,7 @@ bool CSceneGroupImpl::RemoveSceneNode(ISceneNode* node)
         }
         m_children.erase(it);
     }
-    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
-    {
-        m_pSceneGraph->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_pSceneGraph);
     return true;
 }
 
@@ -69,10 +64,7 @@ std::vector<ISceneNode*> CSceneGroupImpl::Children() const
 
 void CSceneGroupImpl::ShowTopChanged()
 {
-    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
-    {
-        m_pSceneGraph->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_pSceneGraph);
 }
 
 CCommonNodeImpl::CCommonNodeImpl(ISceneGraph* scene):
@@ -83,8 +75,5 @@ CCommonNodeImpl::CCommonNodeImpl(ISceneGraph* scene):
 
 void CCommonNodeImpl::ShowTopChanged()
 {
-    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
-    {
-        m_pSceneGraph->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_pSceneGraph);
 }

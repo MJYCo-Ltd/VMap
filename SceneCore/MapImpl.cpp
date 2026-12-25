@@ -1,4 +1,5 @@
 #include "MapImpl.h"
+#include <Inner/IOsgSceneNode.h>
 #include "QtSceneGraph.h"
 #include "QtWindow.h"
 #include "QtViewPort.h"
@@ -144,7 +145,7 @@ MapType CMapImpl::GetMapType() const
 bool CMapImpl::AddSceneNode(ISceneNode* node)
 {
     if(node == nullptr) return false;
-    if(auto* osg = node->AsOsgSceneNode())
+    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
     {
         osg->Init();
     }

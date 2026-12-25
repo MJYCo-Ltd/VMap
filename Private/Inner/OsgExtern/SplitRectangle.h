@@ -1,7 +1,6 @@
 #ifndef SPLITRECTANGLE_HEADER_H
 #define SPLITRECTANGLE_HEADER_H
 
-#include <Inner/OsgExtern/OsgExtern_Global.h>
 
 struct RectanglePos
 {
@@ -18,7 +17,7 @@ struct Rectangle
 /**
  * @brief将矩形划分成点序列
  */
-class OSGEXTERNSHARED_EXPORT CSplitRectangle
+class CSplitRectangle
 {
 public:
     CSplitRectangle();

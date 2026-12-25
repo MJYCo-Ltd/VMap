@@ -1,5 +1,6 @@
 #include "SceneGroups.h"
-#include <Inner/IRender.h>
+#include "QtSceneGraph.h"
+#include <Inner/IOsgSceneNode.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <algorithm>
 
@@ -12,7 +13,7 @@ bool AddChild(Group* group, ISceneNode* node)
     {
         return false;
     }
-    if(auto* osg = node->AsOsgSceneNode())
+    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
     {
         osg->Init();
     }
@@ -67,7 +68,7 @@ void InitGroupNode(IOsgSceneNode* node)
 #define VMAP_GROUP_IMPL(Class, IFace) \
 Class::Class(ISceneGraph* scene): IFace(scene) { Init(); } \
 void Class::InitNode() { m_pProgramNode = vsg::Group::create(); m_pRootNode = m_pProgramNode; } \
-void Class::RequestGroupRender() { if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender()) m_pSceneGraph->SceneGraphRender()->RequestRender(); } \
+void Class::RequestGroupRender() { QtSceneGraph::RequestRender(m_pSceneGraph); } \
 bool Class::AddSceneNode(ISceneNode* node) { return AddChild(this, node); } \
 bool Class::ContainsSceneNode(const ISceneNode* node) const { return ContainsChild(this, node); } \
 bool Class::RemoveSceneNode(ISceneNode* node) { return RemoveChild(this, node); } \

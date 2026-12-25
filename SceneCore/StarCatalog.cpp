@@ -373,13 +373,19 @@ bool StarCatalog::Load(const std::string& starsDir)
 
 bool StarCatalog::LoadCat(const std::string& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if(!in)
     {
         return false;
     }
-    std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if(data.size() < 32)
+    const auto bytes = static_cast<std::streamsize>(in.tellg());
+    if(bytes < 32)
+    {
+        return false;
+    }
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(bytes));
+    in.seekg(0);
+    if(!in.read(reinterpret_cast<char*>(data.data()), bytes) || in.gcount() != bytes)
     {
         return false;
     }

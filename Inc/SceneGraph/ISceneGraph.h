@@ -3,8 +3,6 @@
 #include <Plot/IPlot.h>
 #include <Tool/ITool.h>
 class QQuickItem;
-class ILoadResouce;
-class IRender;
 class IWindow;
 class ISceneGroup;
 class IMap;
@@ -93,18 +91,6 @@ public:
      * @return
      */
     virtual ITool* GetTool(){return(m_pTool);}
-
-    /**
-     * @brief 资源加载器
-     * @return
-     */
-    virtual ILoadResouce* ResouceLoader() const =0;
-
-    /**
-     * @brief 获取渲染器
-     * @return
-     */
-    virtual IRender* SceneGraphRender()=0;
 
     /**
      * @brief 渲染

@@ -3,7 +3,6 @@
 #include <string>
 #include <unordered_map>
 #include <osg/StateSet>
-#include <Inner/OsgExtern/OsgExtern_Global.h>
 
 /**
  * @brief 字段类型
@@ -79,7 +78,7 @@ struct Field
 /**
  * @brief 负责加载glsl文件的类
  */
-class OSGEXTERNSHARED_EXPORT CLoadGLSL
+class CLoadGLSL
 {
 public:
     CLoadGLSL(const std::string& sGlslFileName, const std::string& sGlslConfigFileName);

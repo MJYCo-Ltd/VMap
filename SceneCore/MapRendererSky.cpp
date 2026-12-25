@@ -1,0 +1,630 @@
+#include "MapRendererInternal.h"
+
+namespace MapRendererDetail
+{
+vsg::dvec3 RotateJ2000(const vsg::dvec3& j2000, const Math::CMatrix& matrix)
+{
+    if(matrix.Row() < 3 || matrix.Col() < 3)
+    {
+        return j2000;
+    }
+    const Math::CVector in(j2000.x, j2000.y, j2000.z);
+    const Math::CVector out = matrix * in;
+    if(out.Size() < 3)
+    {
+        return j2000;
+    }
+    return vsg::normalize(vsg::dvec3(out.GetX(), out.GetY(), out.GetZ()));
+}
+
+vsg::ref_ptr<vsg::Node> CreateStarQuads(const std::vector<vsg::dvec3>& dirs,
+                                       const std::vector<vsg::vec4>& colors,
+                                       const std::vector<float>& sizes,
+                                       double radius)
+{
+    if(dirs.empty())
+    {
+        return {};
+    }
+    const uint32_t count = static_cast<uint32_t>(dirs.size());
+    auto vertices = vsg::vec3Array::create(count * 4);
+    auto normals = vsg::vec3Array::create(count * 4);
+    auto texcoords = vsg::vec2Array::create(count * 4);
+    auto colorsOut = vsg::vec4Array::create(count * 4);
+    auto indices = vsg::uintArray::create(count * 6);
+    for(uint32_t i = 0; i < count; ++i)
+    {
+        const auto n = vsg::normalize(dirs[i]);
+        vsg::dvec3 t = vsg::cross(n, vsg::dvec3(0.0, 0.0, 1.0));
+        if(vsg::length(t) < 1e-6)
+        {
+            t = vsg::cross(n, vsg::dvec3(1.0, 0.0, 0.0));
+        }
+        t = vsg::normalize(t);
+        const auto b = vsg::normalize(vsg::cross(n, t));
+        const double size = static_cast<double>(sizes[i]) * radius;
+        const vsg::dvec3 c = n * radius;
+        const vsg::dvec3 corners[4] = {
+            c - t * size - b * size,
+            c + t * size - b * size,
+            c + t * size + b * size,
+            c - t * size + b * size
+        };
+        const uint32_t base = i * 4;
+        for(uint32_t k = 0; k < 4; ++k)
+        {
+            (*vertices)[base + k] = vsg::vec3(static_cast<float>(corners[k].x),
+                                              static_cast<float>(corners[k].y),
+                                              static_cast<float>(corners[k].z));
+            (*normals)[base + k] = vsg::vec3(static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z));
+            (*texcoords)[base + k] = vsg::vec2(0.0f, 0.0f);
+            (*colorsOut)[base + k] = colors[i];
+        }
+        const uint32_t idx = i * 6;
+        (*indices)[idx + 0] = base + 0;
+        (*indices)[idx + 1] = base + 1;
+        (*indices)[idx + 2] = base + 2;
+        (*indices)[idx + 3] = base + 0;
+        (*indices)[idx + 4] = base + 2;
+        (*indices)[idx + 5] = base + 3;
+    }
+
+    auto draw = vsg::VertexIndexDraw::create();
+    draw->assignArrays({vertices, normals, texcoords, colorsOut});
+    draw->assignIndices(indices);
+    draw->indexCount = static_cast<uint32_t>(indices->size());
+    draw->instanceCount = 1;
+
+    auto group = CreateSkyStateGroup();
+    group->addChild(draw);
+    return group;
+}
+
+vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, vsg::dvec3>>& segments, double radius, double halfWidth, const vsg::vec4& color = vsg::vec4(0.10f, 0.18f, 0.28f, 1.0f))
+{
+    if(segments.empty())
+    {
+        return {};
+    }
+    const uint32_t count = static_cast<uint32_t>(segments.size());
+    auto vertices = vsg::vec3Array::create(count * 4);
+    auto normals = vsg::vec3Array::create(count * 4);
+    auto texcoords = vsg::vec2Array::create(count * 4);
+    auto colors = vsg::vec4Array::create(count * 4);
+    auto indices = vsg::uintArray::create(count * 6);
+    for(uint32_t i = 0; i < count; ++i)
+    {
+        const auto a = vsg::normalize(segments[i].first) * radius;
+        const auto b = vsg::normalize(segments[i].second) * radius;
+        auto dir = b - a;
+        auto side = vsg::cross(vsg::normalize(a + b), dir);
+        if(vsg::length(side) < 1e-8)
+        {
+            side = vsg::dvec3(1.0, 0.0, 0.0);
+        }
+        side = vsg::normalize(side) * halfWidth;
+        const vsg::dvec3 corners[4] = {a - side, a + side, b + side, b - side};
+        const uint32_t base = i * 4;
+        for(uint32_t k = 0; k < 4; ++k)
+        {
+            (*vertices)[base + k] = vsg::vec3(static_cast<float>(corners[k].x),
+                                              static_cast<float>(corners[k].y),
+                                              static_cast<float>(corners[k].z));
+            (*normals)[base + k] = vsg::vec3(0.0f, 0.0f, 1.0f);
+            (*texcoords)[base + k] = vsg::vec2(0.0f, 0.0f);
+            (*colors)[base + k] = color;
+        }
+        const uint32_t idx = i * 6;
+        (*indices)[idx + 0] = base + 0;
+        (*indices)[idx + 1] = base + 1;
+        (*indices)[idx + 2] = base + 2;
+        (*indices)[idx + 3] = base + 0;
+        (*indices)[idx + 4] = base + 2;
+        (*indices)[idx + 5] = base + 3;
+    }
+    auto draw = vsg::VertexIndexDraw::create();
+    draw->assignArrays({vertices, normals, texcoords, colors});
+    draw->assignIndices(indices);
+    draw->indexCount = static_cast<uint32_t>(indices->size());
+    draw->instanceCount = 1;
+    auto group = CreateSkyStateGroup();
+    group->addChild(draw);
+    return group;
+}
+
+vsg::dmat4 ToVsgMatrix(const Math::CMatrix& matrix)
+{
+    vsg::dmat4 result(1.0);
+    if(matrix.Row() < 3 || matrix.Col() < 3)
+    {
+        return result;
+    }
+    for(int row = 0; row < 3; ++row)
+    {
+        for(int col = 0; col < 3; ++col)
+        {
+            result(col, row) = matrix(static_cast<unsigned int>(row), static_cast<unsigned int>(col));
+        }
+    }
+    return result;
+}
+
+vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix& rotation)
+{
+    QImage image;
+    image.load(QString::fromStdString(GetDataPath()) + "Space/pixmaps/milkyway.png");
+    if(image.isNull())
+    {
+        return {};
+    }
+    image = image.convertToFormat(QImage::Format_RGBA8888);
+    auto tex = vsg::ubvec4Array2D::create(static_cast<uint32_t>(image.width()),
+                                         static_cast<uint32_t>(image.height()));
+    tex->properties.format = VK_FORMAT_R8G8B8A8_SRGB;
+    tex->properties.dataVariance = vsg::STATIC_DATA;
+    for(int y = 0; y < image.height(); ++y)
+    {
+        const auto* line = reinterpret_cast<const uchar*>(image.constScanLine(y));
+        for(int x = 0; x < image.width(); ++x)
+        {
+            (*tex)(x, y) = vsg::ubvec4(line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 255);
+        }
+    }
+
+    auto builder = CreatePbrBuilder();
+    builder->shaderSet = SkyShaderSet();
+    vsg::GeometryInfo geom;
+    geom.dx = vsg::vec3(2.0f, 0.0f, 0.0f);
+    geom.dy = vsg::vec3(0.0f, 2.0f, 0.0f);
+    geom.dz = vsg::vec3(0.0f, 0.0f, 2.0f);
+    geom.color = vsg::vec4(0.025f, 0.025f, 0.025f, 1.0f);
+    vsg::StateInfo state;
+    state.lighting = false;
+    state.image = tex;
+    state.two_sided = true;
+    auto sphere = builder->createSphere(geom, state);
+    if(!sphere)
+    {
+        return {};
+    }
+
+    auto rotate = vsg::MatrixTransform::create(ToVsgMatrix(rotation));
+    rotate->addChild(sphere);
+    auto scale = vsg::MatrixTransform::create(vsg::scale(radius, radius, radius));
+    scale->addChild(rotate);
+    return scale;
+}
+}
+
+using namespace MapRendererDetail;
+
+void MapRenderer::ApplyHudProjection(int width, int height)
+{
+    if(!m_hudCamera)
+    {
+        return;
+    }
+    width = std::max(1, width);
+    height = std::max(1, height);
+    m_hudCamera->projectionMatrix = vsg::Orthographic::create(0.0, static_cast<double>(width), 0.0, static_cast<double>(height), 0.1, 10.0);
+    if(m_hudCamera->viewportState)
+    {
+        m_hudCamera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+}
+
+void MapRenderer::MatchSky(const MapBusinessState& map)
+{
+    if(!m_skyRoot || !m_skyTransform || !m_scene || !m_scene->mapImpl())
+    {
+        return;
+    }
+
+    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
+    auto* background = env ? env->BackgroundImpl() : nullptr;
+    const bool visible = map.type != MAP_2D
+        && m_scene->mapImpl()->IsVisible()
+        && env && env->IsVisible()
+        && background && background->IsVisible();
+
+    m_skyTransform->matrix = vsg::dmat4(1.0);
+
+    auto hasTransform = [&]()
+    {
+        for(const auto& child : m_skyRoot->children)
+        {
+            if(child == m_skyTransform)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if(!visible)
+    {
+        if(hasTransform())
+        {
+            auto& children = m_skyRoot->children;
+            children.erase(std::remove(children.begin(), children.end(), m_skyTransform), children.end());
+            m_compileNeeded = true;
+        }
+        m_appliedSkyVisible = false;
+        return;
+    }
+
+    if(!hasTransform())
+    {
+        m_skyRoot->addChild(m_skyTransform);
+    }
+
+    if(!m_starCatalog.Loaded())
+    {
+        m_starCatalog.Load(GetDataPath() + "Space/stars");
+    }
+
+    const int maxMag = background->MaxVisibleMagnitude();
+    const bool milkyway = background->MilkywayVisible();
+    const bool constellation = background->ConstellationLinesVisible();
+    const bool starNames = background->StarNamesVisible() || background->ConstellationNamesVisible();
+    const bool boundaries = background->BoundariesVisible();
+    const double mjd = m_skySnapshot.mjd;
+    const bool rebuild = !m_appliedSkyVisible
+        || m_appliedSkyMagnitude != maxMag
+        || m_appliedSkyMilkyway != milkyway
+        || m_appliedSkyConstellation != constellation
+        || m_appliedSkyNames != starNames
+        || m_appliedSkyBoundaries != boundaries
+        || std::abs(m_appliedSkyMjd - mjd) > 1.0 / 1440.0
+        || m_appliedSkyHeight != m_appliedHeight
+        || m_skyTransform->children.empty();
+    if(rebuild)
+    {
+        RebuildSky(maxMag, milkyway, constellation, starNames, boundaries, mjd);
+        m_appliedSkyMagnitude = maxMag;
+        m_appliedSkyMilkyway = milkyway;
+        m_appliedSkyConstellation = constellation;
+        m_appliedSkyNames = starNames;
+        m_appliedSkyBoundaries = boundaries;
+        m_appliedSkyMjd = mjd;
+        m_appliedSkyHeight = m_appliedHeight;
+        m_compileNeeded = true;
+    }
+    m_appliedSkyVisible = true;
+}
+
+void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, bool starNames, bool boundaries, double mjd)
+{
+    if(!m_skyTransform)
+    {
+        return;
+    }
+    m_skyTransform->children.clear();
+    if(!m_starCatalog.Loaded())
+    {
+        return;
+    }
+
+    Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+    if(m_scene && m_scene->mapImpl())
+    {
+        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
+        {
+            if(auto* background = env->BackgroundImpl())
+            {
+                const Math::CMatrix custom = background->BackgroundMatrix();
+                if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
+                {
+                    rotation = custom;
+                }
+            }
+        }
+    }
+
+    constexpr double kSkyRadius = 4.0e8;
+    const double pixelAngle = 2.0 * 0.2679491924311228 / static_cast<double>(std::max(1, m_appliedHeight));
+    if(milkyway)
+    {
+        if(auto node = CreateMilkywaySphere(kSkyRadius * 0.995, rotation))
+        {
+            m_skyTransform->addChild(node);
+        }
+    }
+
+    std::vector<vsg::dvec3> dirs;
+    std::vector<vsg::vec4> colors;
+    std::vector<float> sizes;
+    dirs.reserve(m_starCatalog.Stars().size());
+    for(const auto& star : m_starCatalog.Stars())
+    {
+        if(star.mag > static_cast<float>(maxMagnitude))
+        {
+            continue;
+        }
+        dirs.push_back(RotateJ2000(star.j2000, rotation));
+        const float brightness = std::clamp((static_cast<float>(maxMagnitude) + 1.5f - star.mag) / (static_cast<float>(maxMagnitude) + 2.5f), 0.08f, 0.55f);
+        colors.push_back(vsg::vec4(star.color.r * brightness, star.color.g * brightness, star.color.b * brightness, 1.0f));
+        const float halfPixels = 0.40f + 0.75f * brightness;
+        sizes.push_back(static_cast<float>(static_cast<double>(halfPixels) * pixelAngle));
+    }
+    if(auto stars = CreateStarQuads(dirs, colors, sizes, kSkyRadius * 0.98))
+    {
+        m_skyTransform->addChild(stars);
+    }
+
+    if(constellationLines)
+    {
+        std::vector<std::pair<vsg::dvec3, vsg::dvec3>> segments;
+        const auto& hips = m_starCatalog.HipPositions();
+        for(const auto& line : m_starCatalog.Constellations())
+        {
+            auto a = hips.find(line.hip0);
+            auto b = hips.find(line.hip1);
+            if(a == hips.end() || b == hips.end())
+            {
+                continue;
+            }
+            segments.emplace_back(RotateJ2000(a->second, rotation), RotateJ2000(b->second, rotation));
+        }
+        const double lineHalfWidth = kSkyRadius * pixelAngle * 0.53;
+        if(auto lines = CreateSkyLines(segments, kSkyRadius * 0.985, lineHalfWidth))
+        {
+            m_skyTransform->addChild(lines);
+        }
+    }
+
+    if(boundaries)
+    {
+        std::vector<std::pair<vsg::dvec3, vsg::dvec3>> segments;
+        for(const auto& strip : m_starCatalog.Boundaries())
+        {
+            for(std::size_t i = 1; i < strip.j2000.size(); ++i)
+            {
+                segments.emplace_back(RotateJ2000(strip.j2000[i - 1], rotation), RotateJ2000(strip.j2000[i], rotation));
+            }
+        }
+        const double lineHalfWidth = kSkyRadius * pixelAngle * 0.30;
+        if(auto lines = CreateSkyLines(segments, kSkyRadius * 0.982, lineHalfWidth, vsg::vec4(0.22f, 0.07f, 0.07f, 1.0f)))
+        {
+            m_skyTransform->addChild(lines);
+        }
+    }
+    (void)starNames;
+    ApplyDepthWriteOff(m_skyTransform);
+}
+
+bool MapRenderer::ProjectSkyToHud(const vsg::dvec3& ecefDir, float& hudX, float& hudY) const
+{
+    if(!m_camera || !m_camera->viewMatrix.cast<vsg::LookAt>())
+    {
+        return false;
+    }
+    const auto eye = m_camera->viewMatrix.cast<vsg::LookAt>()->eye;
+    const auto dir = vsg::normalize(ecefDir);
+    return ProjectEcefToHud(eye + dir * 1.0e7, hudX, hudY);
+}
+
+void MapRenderer::MatchPlanets(const MapBusinessState& map)
+{
+    if(!m_planetRoot || !m_scene || !m_scene->mapImpl())
+    {
+        return;
+    }
+    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
+    auto* background = env ? env->BackgroundImpl() : nullptr;
+    const bool visible = map.type != MAP_2D && env && env->IsVisible() && background && background->IsVisible();
+    if(!visible)
+    {
+        if(!m_planetRoot->children.empty())
+        {
+            m_planetRoot->children.clear();
+            m_planetStars.clear();
+            m_appliedPlanetLod = -1;
+            m_compileNeeded = true;
+        }
+        return;
+    }
+    const double mjd = m_skySnapshot.mjd;
+    const auto& positions = m_skySnapshot.planets;
+    if(positions.size() < 11)
+    {
+        return;
+    }
+    Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+    const Math::CMatrix custom = background->BackgroundMatrix();
+    if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
+    {
+        rotation = custom;
+    }
+
+    struct PlanetDraw
+    {
+        int index;
+        const char* texture;
+        double equator;
+        double polar;
+        SceneColor color;
+    };
+    const PlanetDraw planets[] = {
+        {0, "Space/pixmaps/mercury.png", 2439700.0, 2439700.0, SceneColor(0.90f, 0.80f, 0.80f, 1.0f)},
+        {1, "Space/pixmaps/venus.png", 6051800.0, 6051800.0, SceneColor(1.00f, 1.00f, 0.80f, 1.0f)},
+        {3, "Space/pixmaps/mars.png", 3396200.0, 3376200.0, SceneColor(1.00f, 0.84f, 0.68f, 1.0f)},
+        {4, "Space/pixmaps/jupiter.png", 71492000.0, 66854000.0, SceneColor(0.80f, 0.90f, 1.00f, 1.0f)},
+        {5, "Space/pixmaps/saturn.png", 60268000.0, 54364000.0, SceneColor(1.00f, 1.00f, 0.85f, 1.0f)},
+        {6, "Space/pixmaps/uranus.png", 25559000.0, 24973000.0, SceneColor(0.75f, 0.95f, 1.00f, 1.0f)},
+        {7, "Space/pixmaps/neptune.png", 24764000.0, 24341000.0, SceneColor(0.75f, 0.75f, 1.00f, 1.0f)},
+        {8, "Space/pixmaps/pluto.png", 1195000.0, 1195000.0, SceneColor(1.00f, 1.00f, 1.00f, 1.0f)},
+        {9, "Space/pixmaps/moon.png", 1738200.0, 1737400.0, SceneColor(1.00f, 1.00f, 1.00f, 1.0f)}
+    };
+
+    vsg::dvec3 eye;
+    if(m_camera)
+    {
+        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            eye = lookAt->eye;
+        }
+    }
+    constexpr double kTanHalfFov = 0.2679491924311228;
+    const double viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
+    int lodMask = 0;
+    constexpr double kDisplayCap = 8.0e8;
+    struct PlanetView
+    {
+        vsg::dvec3 position;
+        double scale{0.0};
+        double pixels{0.0};
+    };
+    PlanetView views[9];
+    for(int i = 0; i < 9; ++i)
+    {
+        const auto& planet = planets[i];
+        const auto& j2000 = positions[static_cast<std::size_t>(planet.index)];
+        const Math::CVector ecef = j2000 * rotation;
+        vsg::dvec3 pos(ecef.GetX(), ecef.GetY(), ecef.GetZ());
+        const double distance = vsg::length(pos);
+        if(distance < 1.0)
+        {
+            continue;
+        }
+        const double display = std::min(distance, kDisplayCap);
+        const double scale = display / distance;
+        pos = vsg::normalize(pos) * display;
+        const double range = std::max(1.0, vsg::length(pos - eye));
+        const double pixels = planet.equator * scale / range * viewportHeight / kTanHalfFov;
+        views[i] = {pos, scale, pixels};
+        if(pixels >= 20.0)
+        {
+            lodMask |= (1 << i);
+        }
+        if(pixels >= 4.0)
+        {
+            // Resolved small disks retain their physical angular size without a large texture.
+            lodMask |= (1 << (i + 9));
+        }
+    }
+    if(std::abs(m_appliedPlanetMjd - mjd) < 1.0 / 1440.0 && lodMask == m_appliedPlanetLod && !m_planetRoot->children.empty())
+    {
+        return;
+    }
+
+    m_planetRoot->children.clear();
+    m_planetStars.clear();
+    vsg::ref_ptr<vsg::Builder> starBuilder;
+    vsg::StateInfo starState;
+    for(int i = 0; i < 9; ++i)
+    {
+        const auto& planet = planets[i];
+        const auto& view = views[i];
+        if(view.scale == 0.0)
+        {
+            continue;
+        }
+        const bool useTexture = (lodMask & (1 << i)) != 0;
+        const bool useBody = (lodMask & (1 << (i + 9))) != 0;
+        if(useBody)
+        {
+            auto texture = useTexture ? CreateRgbaTexture(LoadPicture(planet.texture)) : vsg::ref_ptr<vsg::Data>();
+            if(auto body = CreateTexturedEllipsoid(planet.equator * view.scale, planet.polar * view.scale, texture, planet.color))
+            {
+                auto transform = vsg::MatrixTransform::create(vsg::translate(view.position));
+                transform->addChild(body);
+                m_planetRoot->addChild(transform);
+            }
+        }
+        else
+        {
+            if(!starBuilder)
+            {
+                QImage picture = LoadPicture("Space/pixmaps/star.png").convertToFormat(QImage::Format_RGBA8888);
+                for(int y = 0; y < picture.height(); ++y)
+                {
+                    auto* line = picture.scanLine(y);
+                    for(int x = 0; x < picture.width(); ++x)
+                    {
+                        // Some star images have an opaque black border; do not emit a rectangle.
+                        const int intensity = std::max({line[x * 4], line[x * 4 + 1], line[x * 4 + 2]});
+                        line[x * 4 + 3] = static_cast<uchar>(line[x * 4 + 3] * intensity / 255);
+                    }
+                }
+                starBuilder = CreatePbrBuilder();
+                starBuilder->shaderSet = SkyShaderSet();
+                starState.lighting = false;
+                starState.blending = true;
+                starState.two_sided = true;
+                starState.image = CreateRgbaTexture(picture);
+            }
+            if(!starState.image)
+            {
+                continue;
+            }
+            vsg::GeometryInfo quad;
+            quad.dx = vsg::vec3(2.0f, 0.0f, 0.0f);
+            quad.dy = vsg::vec3(0.0f, 2.0f, 0.0f);
+            quad.color = ToColor(planet.color);
+            if(auto geom = starBuilder->createQuad(quad, starState))
+            {
+                ScreenSizedNode sized;
+                sized.transform = vsg::MatrixTransform::create();
+                sized.ecef = view.position;
+                sized.pixels = std::clamp(view.pixels * 0.5, 1.0, 1.5);
+                const double radius = sized.pixels * MetersPerPixel(sized.ecef);
+                sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
+                sized.transform->addChild(geom);
+                m_planetRoot->addChild(sized.transform);
+                m_planetStars.push_back(sized);
+            }
+        }
+    }
+
+    UpdateViewDependent(0.0);
+    ApplyDepthWriteOff(m_planetRoot);
+    m_appliedPlanetMjd = mjd;
+    m_appliedPlanetLod = lodMask;
+    m_compileNeeded = true;
+}
+
+void MapRenderer::SyncSkyCamera()
+{
+    if(!m_skyCamera || !m_camera)
+    {
+        return;
+    }
+    auto mainLook = m_camera->viewMatrix.cast<vsg::LookAt>();
+    auto skyLook = m_skyCamera->viewMatrix.cast<vsg::LookAt>();
+    if(!mainLook || !skyLook)
+    {
+        return;
+    }
+    vsg::dvec3 dir = mainLook->center - mainLook->eye;
+    if(vsg::length(dir) < 1e-9)
+    {
+        dir = vsg::dvec3(0.0, -1.0, 0.0);
+    }
+    else
+    {
+        dir = vsg::normalize(dir);
+    }
+    skyLook->eye = vsg::dvec3(0.0, 0.0, 0.0);
+    skyLook->center = dir;
+    skyLook->up = mainLook->up;
+
+    if(auto skyPersp = m_skyCamera->projectionMatrix.cast<vsg::Perspective>())
+    {
+        if(auto mainPersp = m_camera->projectionMatrix.cast<vsg::Perspective>())
+        {
+            skyPersp->fieldOfViewY = mainPersp->fieldOfViewY;
+            skyPersp->aspectRatio = mainPersp->aspectRatio;
+        }
+        else if(m_appliedHeight > 0)
+        {
+            skyPersp->aspectRatio = static_cast<double>(std::max(1, m_appliedWidth)) / static_cast<double>(m_appliedHeight);
+        }
+    }
+    if(m_skyCamera->viewportState && m_camera->viewportState)
+    {
+        const auto& vp = m_camera->viewportState->getViewport();
+        m_skyCamera->viewportState->set(static_cast<int32_t>(vp.x), static_cast<int32_t>(vp.y),
+                                        static_cast<uint32_t>(vp.width), static_cast<uint32_t>(vp.height));
+    }
+}

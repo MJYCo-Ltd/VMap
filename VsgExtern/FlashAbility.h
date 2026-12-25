@@ -1,25 +1,15 @@
 #pragma once
 
 #include <Ability/IFlashAbility.h>
-#include <Plot/SceneShape/ICommonSceneNode.h>
+#include <Inner/IOsgSceneNode.h>
 
-class CFlashAbility : public IFlashAbility
+class CFlashAbility : public IFlashAbility, public VMapNodeAbilityBinding
 {
 public:
-    void UpdateAbility() override {}
-    void BoundNode(ICommonSceneNode* node) override;
-    std::shared_ptr<const FrameState> CaptureFrame() override;
-    unsigned StateBits() const override;
+    CFlashAbility(): VMapNodeAbilityBinding(m_abilityMutex){}
 
 protected:
     void FlashStatusChanged() override;
     void FlashColorChanged() override;
     void FlashFlashChanged() override;
-
-private:
-    void NotifyNode();
-
-    ICommonSceneNode* m_node{};
-    float m_flashStartTime{};
-    bool m_startTimeSet{false};
 };

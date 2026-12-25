@@ -41,7 +41,6 @@ class CPointImpl : public IPoint, public CPlotNodeBase
 {
 public:
     explicit CPointImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void AddPoint(int index, const ScenePos& pos) override;
     void AddPoint(const ScenePos& pos) override;
     bool RemovePoint(int index) override;
@@ -64,9 +63,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void PointSizeChanged() override { Touch(); }
@@ -79,7 +76,6 @@ class CLineImpl : public ILine, public CPlotNodeBase
 {
 public:
     explicit CLineImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void AddPoint(int index, const ScenePos& pos) override;
     void AddPoint(const ScenePos& pos) override;
     bool RemovePoint(int index) override;
@@ -100,9 +96,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void LineWidthChanged() override { Touch(); }
@@ -116,7 +110,6 @@ class CPolygonImpl : public IPolygon, public CPlotNodeBase
 {
 public:
     explicit CPolygonImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void AddPoint(int index, const ScenePos& pos) override;
     void AddPoint(const ScenePos& pos) override;
     bool RemovePoint(int index) override;
@@ -137,9 +130,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DrawChanged() override { Touch(); }
@@ -151,7 +142,6 @@ class CLabelImpl : public ILabel, public CPlotNodeBase
 {
 public:
     explicit CLabelImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     bool SetAttachNode(ISceneNode* node) override;
     bool DisAttachNode(ISceneNode* node) override;
     ISceneNode* AttachNode() const;
@@ -165,9 +155,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void FontChanged() override { Touch(); }
     void InfoChanged() override { Touch(); }
     void PosChanged() override { Touch(); }
@@ -186,7 +174,6 @@ class CMapPointImpl : public IMapPoint, public CPlotNodeBase
 public:
     explicit CMapPointImpl(ISceneGraph* scene);
     ~CMapPointImpl() override;
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPointImpl* DrawPoint() const { return m_point; }
     void BindVisualOverlay(vsg::StateGroup*) override {}
@@ -204,7 +191,6 @@ class CMapLineImpl : public IMapLine, public CPlotNodeBase
 public:
     explicit CMapLineImpl(ISceneGraph* scene);
     ~CMapLineImpl() override;
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void Update() override { Touch(); }
     CLineImpl* DrawLine() const { return m_line; }
@@ -223,7 +209,6 @@ class CMapPolygonImpl : public IMapPolygon, public CPlotNodeBase
 public:
     explicit CMapPolygonImpl(ISceneGraph* scene);
     ~CMapPolygonImpl() override;
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPolygonImpl* DrawPolygon() const { return m_polygon; }
     void BindVisualOverlay(vsg::StateGroup*) override {}
@@ -240,7 +225,6 @@ class CMapLocationImpl : public IMapLocation, public CPlotNodeBase
 {
 public:
     explicit CMapLocationImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void SetSceneNode(ISceneNode* node) override;
     void BindVisualOverlay(vsg::StateGroup*) override {}

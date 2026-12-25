@@ -3,7 +3,7 @@
 
 #include <SceneGraph/IViewPort.h>
 #include <Inner/IOsgViewPoint.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include "BusinessState.h"
 #include <mutex>
 #include <vsg/app/Viewer.h>
@@ -25,7 +25,6 @@ public:
     void HomeViewPoint() override;
     bool SubMessage(IViewPortMessageObserver* observer) override;
     bool UnSubMessage(IViewPortMessageObserver* observer) override;
-    IOsgViewPoint* AsOsgViewPoint() override { return this; }
     void BeginCapture() override;
     void EndCapture() override;
     void BeginAvoidDrag() override {}

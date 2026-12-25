@@ -1,6 +1,5 @@
 #ifndef INTERFACE_OSG_MAP_SCENE_NODE_H
 #define INTERFACE_OSG_MAP_SCENE_NODE_H
-#include <Inner/OsgExtern/OsgExtern_Global.h>
 #include <Plot/Map/IMap.h>
 #include <vsg/nodes/Node.h>
 #include <memory>
@@ -33,7 +32,7 @@ inline OsgMapState ReadMapState(const IMap* map)
     return provider ? provider->CurrentMapState() : OsgMapState{};
 }
 
-class OSGEXTERNSHARED_EXPORT IOsgMapSceneNode
+class IOsgMapSceneNode
 {
 public:
     virtual void UpdateMapNode(){}

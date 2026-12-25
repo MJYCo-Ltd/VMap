@@ -1,4 +1,5 @@
 #include "NodeAbilityStore.h"
+#include <Inner/IOsgSceneNode.h>
 
 #include <Inner/OsgExtern/NodeAbilityManager.h>
 #include <Plot/SceneShape/ICommonSceneNode.h>
@@ -8,6 +9,14 @@
 
 namespace
 {
+void BindAbility(INodeAbility* ability, ICommonSceneNode* node)
+{
+    if(auto* binding = dynamic_cast<VMapNodeAbilityBinding*>(ability))
+    {
+        binding->BoundNode(node);
+    }
+}
+
 std::mutex g_registryMutex;
 std::unordered_map<const ICommonSceneNode*, NodeAbilityStore*> g_registry;
 }
@@ -33,10 +42,7 @@ NodeAbilityStore::~NodeAbilityStore()
     }
     for(auto& ability : retired)
     {
-        if(ability)
-        {
-            ability->BoundNode(nullptr);
-        }
+        BindAbility(ability.get(), nullptr);
     }
     std::lock_guard<std::mutex> lock(g_registryMutex);
     g_registry.erase(m_owner);
@@ -88,7 +94,7 @@ INodeAbility* NodeAbilityStore::GetOrCreate(ABILITY_TYPE type)
         {
             CNodeAbilityManager::GetInstance()->RemoveAbility(value);
         });
-        ability->BoundNode(m_owner);
+        BindAbility(ability.get(), m_owner);
         candidates.emplace(abilityType, std::move(ability));
     }
 
@@ -123,10 +129,7 @@ INodeAbility* NodeAbilityStore::GetOrCreate(ABILITY_TYPE type)
     }
     for(auto& one : candidates)
     {
-        if(one.second)
-        {
-            one.second->BoundNode(nullptr);
-        }
+        BindAbility(one.second.get(), nullptr);
     }
     return result;
 }
@@ -151,14 +154,14 @@ bool NodeAbilityStore::Remove(ABILITY_TYPE type)
     }
     for(auto& ability : removed)
     {
-        if(ability)
-        {
-            ability->BoundNode(nullptr);
-        }
+        BindAbility(ability.get(), nullptr);
     }
     if(!removed.empty() && m_owner)
     {
-        m_owner->AbilityChanged();
+        if(auto* internal = dynamic_cast<IOsgSceneNode*>(m_owner))
+        {
+            internal->AbilityChanged();
+        }
     }
     return !removed.empty();
 }
@@ -180,18 +183,4 @@ IFlatAbility* NodeAbilityStore::Flat() const
 {
     auto* ability = Find(FLAT_ABILITY);
     return ability ? ability->AsFlatAbility() : nullptr;
-}
-
-unsigned NodeAbilityStore::StateBits() const
-{
-    unsigned bits = 0;
-    if(auto* flash = Flash())
-    {
-        bits |= flash->StateBits();
-    }
-    if(auto* flat = Flat())
-    {
-        bits |= flat->StateBits();
-    }
-    return bits;
 }

@@ -1,6 +1,7 @@
 #include "SpaceEnv.h"
+#include "QtSceneGraph.h"
+#include <Inner/IOsgSceneNode.h>
 #include <ISceneCore.h>
-#include <Inner/IRender.h>
 #include <Plot/IPlot.h>
 #include <Satellite/CoorSys.h>
 #include <Satellite/JPLEphemeris.h>
@@ -225,9 +226,15 @@ bool CSpaceEnvImpl::EnsureJpl()
 
 void CSpaceEnvImpl::UpdateSky(double mjd)
 {
+    std::lock_guard<std::mutex> lock(m_skyMutex);
+    m_requestedSkyMjd = mjd;
+    UpdateSkyAtTime(mjd > 1.0 ? mjd : CurrentMjd());
+}
+
+void CSpaceEnvImpl::UpdateSkyAtTime(double useMjd)
+{
     EnsureBackground();
     EnsureJpl();
-    const double useMjd = mjd > 1.0 ? mjd : CurrentMjd();
     Aerospace::CTimeSys timeSys(useMjd);
     const double mjdTt = timeSys.GetTT();
     std::vector<Math::CVector> positions(11);
@@ -266,10 +273,7 @@ void CSpaceEnvImpl::UpdateSky(double mjd)
 
 void CSpaceEnvImpl::RequestRender()
 {
-    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
-    {
-        m_pSceneGraph->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_pSceneGraph);
 }
 
 void CSpaceEnvImpl::VisibleChanged()
@@ -302,20 +306,31 @@ CSpaceBackGroundImpl* CSpaceEnvImpl::BackgroundImpl() const
     return m_background;
 }
 
-void CSpaceEnvImpl::RefreshSun()
+double CSpaceEnvImpl::RefreshSun()
 {
-    const double mjd = CurrentMjd();
-    if(std::abs(mjd - m_sunMjd) < 1e-6)
+    const double mjd = m_requestedSkyMjd > 1.0 ? m_requestedSkyMjd : CurrentMjd();
+    // Explicit dates update immediately through UpdateSky; live time needs only 1 Hz.
+    if(std::abs(mjd - m_sunMjd) < 1.0 / 86400.0)
     {
-        return;
+        return mjd;
     }
-    UpdateSky(mjd);
+    UpdateSkyAtTime(mjd);
+    return mjd;
 }
 
 const Math::CVector& CSpaceEnvImpl::GetSunPos()
 {
+    std::lock_guard<std::mutex> lock(m_skyMutex);
     RefreshSun();
     return m_sun;
+}
+
+CSpaceEnvImpl::SkySnapshot CSpaceEnvImpl::SnapshotSky()
+{
+    std::lock_guard<std::mutex> lock(m_skyMutex);
+    const double instant = RefreshSun();
+    // Rendering consumes one coherent copy, never the mutable legacy reference.
+    return {m_sun, m_sunMjd, m_background ? m_background->PlanetPositions() : std::vector<Math::CVector>(), instant};
 }
 
 bool CSpaceEnvImpl::AddSceneNode(ISceneNode* node)
@@ -324,7 +339,7 @@ bool CSpaceEnvImpl::AddSceneNode(ISceneNode* node)
     {
         return false;
     }
-    if(auto* osg = node->AsOsgSceneNode())
+    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
     {
         osg->Init();
     }

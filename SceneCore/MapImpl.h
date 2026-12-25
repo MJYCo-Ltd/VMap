@@ -6,7 +6,7 @@
 #include <Plot/Map/IMapObserver.h>
 #include <Inner/OsgExtern/IOsgMapSceneNode.h>
 #include <Inner/IOsgSceneNode.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include "AlwaysOnTop.h"
 #include "NodeAbilityStore.h"
 #include "BusinessState.h"
@@ -45,7 +45,6 @@ public:
     ~CMapImpl() override;
 
     IMap* AsIMap() { return this; }
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     bool LoadUserMap(const std::string& sFileName, bool bRef, bool bRefresh) override;
     void SubMessage(IMapMessageObserver* observer) override;
     void UnSubMessage(IMapMessageObserver* observer) override;
@@ -89,9 +88,7 @@ public:
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { RequestRender(); }
-    void CullChanged() override {}
     void DateChanged() override;
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}

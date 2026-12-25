@@ -2,8 +2,7 @@
 #define CMYMATRIXTRANSFORM_H
 #include <osg/MatrixTransform>
 #include <Math/Matrix.h>
-#include <Inner/OsgExtern/OsgExtern_Global.h>
-class OSGEXTERNSHARED_EXPORT CMyMatrixTransform:public osg::MatrixTransform
+class CMyMatrixTransform:public osg::MatrixTransform
 {
 public:
     CMyMatrixTransform();

@@ -7,7 +7,7 @@
 #include <Plot/Hud/IHudImage.h>
 #include <Plot/Hud/IHudLayout.h>
 #include <Plot/Hud/IHudText.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include <list>
 #include <utility>
 #include <vector>
@@ -34,7 +34,6 @@ class CHudTextImpl : public IHudText, public CHudNodeBase
 {
 public:
     explicit CHudTextImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IHudNode* AsHudNode() override { return this; }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
@@ -54,7 +53,6 @@ class CHudImageImpl : public IHudImage, public CHudNodeBase
 {
 public:
     explicit CHudImageImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IHudNode* AsHudNode() override { return this; }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
@@ -75,7 +73,6 @@ class CHudButtonImpl : public IHudButton, public CHudNodeBase
 public:
     explicit CHudButtonImpl(ISceneGraph* scene);
     ~CHudButtonImpl() override;
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IHudNode* AsHudNode() override { return this; }
     bool SubObserver(IHudButtonObserver* observer) override;
     bool UnSubObserver(IHudButtonObserver* observer) override;
@@ -100,7 +97,6 @@ class CHudLayoutImpl : public IHudLayout, public CHudNodeBase
 {
 public:
     explicit CHudLayoutImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IHudNode* AsHudNode() override { return this; }
     bool AddHudNode(IHudNode* node) override;
     bool RemoveHudNode(IHudNode* node) override;
@@ -133,7 +129,6 @@ class CViewHud : public IViewHud, public CPlotNodeBase
 {
 public:
     explicit CViewHud(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     bool AddHudNode(IHudNode* node) override;
     bool RemoveHudNode(IHudNode* node) override;
     void Clear() override;

@@ -60,7 +60,7 @@ void QtViewPort::SetTrackNode(ISceneNode* node)
         {
             return;
         }
-        auto* osg = node->AsOsgSceneNode();
+        auto* osg = dynamic_cast<IOsgSceneNode*>(node);
         if(!osg || osg->GetLifetime().expired())
         {
             return;
@@ -85,7 +85,7 @@ ISceneNode* QtViewPort::GetTrackNode() const
     {
         return nullptr;
     }
-    auto* osg = node->AsOsgSceneNode();
+    auto* osg = dynamic_cast<IOsgSceneNode*>(node);
     if(!osg || osg->GetLifetime().expired())
     {
         return nullptr;

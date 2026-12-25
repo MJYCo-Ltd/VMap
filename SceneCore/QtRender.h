@@ -21,6 +21,7 @@
 class MapControl;
 class QtSceneGraph;
 class MapRenderer;
+class HdrPass;
 
 struct CameraSnapshot
 {
@@ -69,6 +70,7 @@ private:
 
     QtSceneGraph* m_scene{};
     std::unique_ptr<MapRenderer> m_mapRenderer;
+    std::unique_ptr<HdrPass> m_hdrPass;
     vsg::ref_ptr<vsg::Viewer> m_viewer;
     vsg::ref_ptr<vsg::RenderGraph> m_renderGraph;
     vsg::ref_ptr<vsg::RenderGraph> m_skyGraph;

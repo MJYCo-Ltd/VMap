@@ -30,7 +30,6 @@ class CImageImpl : public IImage, public CPlotNodeBase
 {
 public:
     explicit CImageImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void SetQImage(const QImage& image) override;
     QImage Image() const;
     SceneImageSize DrawSize() const { return ImageSize(); }
@@ -39,9 +38,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void ImageSizeChanged() override { Touch(); }
@@ -54,7 +51,6 @@ class CMapCoverImageImpl : public IMapCoverImage, public CPlotNodeBase
 {
 public:
     explicit CMapCoverImageImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void SetCoverInfo(const CoverInfo& info) override;
     void SetCeDian(const std::vector<CeDian>& points) override;
@@ -86,7 +82,6 @@ class CPolygon3DImpl : public IPolygon3D, public CPlotNodeBase
 {
 public:
     explicit CPolygon3DImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void AddPoint(int index, const ScenePos& pos) override;
     void AddPoint(const ScenePos& pos) override;
     bool RemovePoint(int index) override;
@@ -102,9 +97,7 @@ public:
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void HeightChanged() override { Touch(); }
@@ -116,7 +109,6 @@ class CMapPolygon3DImpl : public IMapPolygon3D, public CPlotNodeBase
 public:
     explicit CMapPolygon3DImpl(ISceneGraph* scene);
     ~CMapPolygon3DImpl() override;
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPolygon3DImpl* DrawPolygon() const { return m_polygon; }
     void BindVisualOverlay(vsg::StateGroup*) override {}
@@ -131,7 +123,6 @@ class CSceneModelImpl : public ISceneModel, public CPlotNodeBase
 {
 public:
     explicit CSceneModelImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneModel* AsSceneModel() override { return this; }
     void SetPath(const std::string& path) { m_path = path; Touch(); }
     std::string Path() const { return m_path; }
@@ -158,14 +149,11 @@ class CConeSensorImpl : public IConeSensor, public CSensorImpl
 {
 public:
     explicit CConeSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -181,14 +169,11 @@ class CBoxSensorImpl : public IBoxSensor, public CSensorImpl
 {
 public:
     explicit CBoxSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -204,14 +189,11 @@ class CSConeSensorImpl : public ISConeSensor, public CSensorImpl
 {
 public:
     explicit CSConeSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -227,14 +209,11 @@ class CEllipsoidSensorImpl : public IEllipsoidSensor, public CSensorImpl
 {
 public:
     explicit CEllipsoidSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -250,16 +229,13 @@ class CRadarSensorImpl : public IRadarSensor, public CSensorImpl
 {
 public:
     explicit CRadarSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     void SetRadarData(const std::string& path, bool relative) override;
     std::string RadarPath() const { return m_path; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -276,14 +252,11 @@ class CBeamSensorImpl : public IBeamSensor, public CSensorImpl
 {
 public:
     explicit CBeamSensorImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }
@@ -299,14 +272,11 @@ class CDonutImpl : public ISceneDonut, public CSensorImpl
 {
 public:
     explicit CDonutImpl(ISceneGraph* scene);
-    IOsgSceneNode* AsOsgSceneNode() override { return this; }
     VMAP_NODE_STUBS
 protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
-    void LightChanged() override {}
     void ShowTopChanged() override { Touch(); }
-    void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
     void DistanceChanged() override { Touch(); }

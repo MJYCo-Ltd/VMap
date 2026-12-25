@@ -1,4 +1,6 @@
 #include "PlotNodes.h"
+#include "QtSceneGraph.h"
+#include <Inner/IOsgSceneNode.h>
 #include "HudNodes.h"
 #include "SpaceEnv.h"
 #include "SatelliteNodes.h"
@@ -7,7 +9,6 @@
 #include "SceneGroups.h"
 #include <QFileInfo>
 #include <ISceneCore.h>
-#include <Inner/IRender.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <algorithm>
 #include <atomic>
@@ -94,10 +95,7 @@ void CPlotNodeBase::InitNode()
 
 void CPlotNodeBase::RequestRender()
 {
-    if(m_scene && m_scene->SceneGraphRender())
-    {
-        m_scene->SceneGraphRender()->RequestRender();
-    }
+    QtSceneGraph::RequestRender(m_scene);
 }
 
 CPointImpl::CPointImpl(ISceneGraph* scene):
@@ -489,18 +487,19 @@ CMapLocationImpl::CMapLocationImpl(ISceneGraph* scene):
 
 void CMapLocationImpl::SetSceneNode(ISceneNode* node)
 {
+    auto* internalNode = dynamic_cast<IOsgSceneNode*>(node);
     if(node && node->GetBoundSceneGraph() != m_scene)
     {
         return;
     }
     if(node)
     {
-        if(auto* osg = node->AsOsgSceneNode())
+        if(auto* osg = internalNode)
         {
             osg->Init();
         }
         m_pSceneNode = node;
-        m_sceneNodeLifetime = node->AsOsgSceneNode() ? node->AsOsgSceneNode()->GetLifetime() : std::weak_ptr<void>{};
+        m_sceneNodeLifetime = internalNode ? internalNode->GetLifetime() : std::weak_ptr<void>{};
     }
     else
     {

@@ -4,6 +4,7 @@
 #include "QtViewPort.h"
 #include "MapImpl.h"
 #include "MapRenderer.h"
+#include "HdrPass.h"
 #include "GeoMath.h"
 #include "WinCapture.h"
 
@@ -33,8 +34,55 @@
 #include <cmath>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
+class FrameWaiter
+{
+public:
+    ~FrameWaiter()
+    {
+#ifdef _WIN32
+        if(m_timer) CloseHandle(m_timer);
+#endif
+    }
+
+    void Wait(std::chrono::duration<double> remaining)
+    {
+#ifdef _WIN32
+        // Create after the first rendered frame, and never change the global
+        // timer resolution. Older Windows versions retain the sleep fallback.
+        if(!m_attempted)
+        {
+            m_attempted = true;
+            m_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
+        if(m_timer)
+        {
+            using TimerTick = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+            LARGE_INTEGER due;
+            due.QuadPart = -std::max<LONGLONG>(1, std::chrono::ceil<TimerTick>(remaining).count());
+            if(SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE)
+                && WaitForSingleObject(m_timer, INFINITE) == WAIT_OBJECT_0) return;
+        }
+#endif
+        std::this_thread::sleep_for(remaining);
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE m_timer{nullptr};
+    bool m_attempted{false};
+#endif
+};
+
 class QtViewer : public vsg::Inherit<vsg::Viewer, QtViewer>
 {
 public:
@@ -193,11 +241,17 @@ bool QtRender::SetupViewer()
 
     auto commandGraph = vsg::CommandGraph::create(window);
     m_renderGraph = vsg::RenderGraph::create(window);
-    m_renderGraph->setClearValues({{0.02f, 0.04f, 0.08f, 1.0f}});
+    m_renderGraph->setClearValues({{0.0002f, 0.0003f, 0.0006f, 1.0f}});
     m_renderGraph->windowResizeHandler = {};
     auto view = vsg::View::create(m_mapRenderer->camera(), m_mapRenderer->sceneRoot());
+    m_mapRenderer->ConfigureLightingView(view);
     m_renderGraph->addChild(view);
     commandGraph->addChild(m_renderGraph);
+    m_hdrPass = std::make_unique<HdrPass>();
+    if(!m_hdrPass->Setup(window, m_renderGraph, commandGraph))
+    {
+        m_hdrPass.reset();
+    }
     if(m_mapRenderer->hudCamera() && m_mapRenderer->hudRoot())
     {
         m_hudGraph = vsg::RenderGraph::create(window);
@@ -228,7 +282,9 @@ bool QtRender::SetupViewer()
         commandGraph->addChild(m_hudGraph);
     }
     m_viewer->assignRecordAndSubmitTaskAndPresentation({commandGraph});
-    m_mapRenderer->SetupVisualDepth();
+    // Align the native extent before Match initializes cameras and map views;
+    // the first compile below includes any HDR targets rebuilt by this call.
+    ApplyPendingResize();
     m_mapRenderer->Match();
 
     if(m_mapRenderer->TakeWorldInitRequest())
@@ -245,8 +301,8 @@ bool QtRender::SetupViewer()
             }
         }
     }
+    m_mapRenderer->PrepareLightingCompile();
     m_viewer->compile();
-    m_mapRenderer->CompileVisualDepth();
     m_mapRenderer->TakeCompileRequest();
     EnsureManipulator();
 
@@ -256,10 +312,12 @@ bool QtRender::SetupViewer()
     }
     m_mapRenderer->Match();
     SyncManipulatorToView();
-    if(m_mapRenderer->TakeCompileRequest())
+    m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
+    const bool hdrNeedsCompile = m_hdrPass && m_hdrPass->Update(*m_mapRenderer);
+    if(m_mapRenderer->TakeCompileRequest() || hdrNeedsCompile)
     {
+        m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
-        m_mapRenderer->CompileVisualDepth();
     }
     PublishCameraSnapshot();
     m_ready.store(true);
@@ -293,6 +351,7 @@ void QtRender::Stop()
     m_ready.store(false);
     m_renderThreadId = {};
     m_viewer = {};
+    m_hdrPass.reset();
     m_renderGraph = {};
     m_hudGraph = {};
     m_manipulator = {};
@@ -318,6 +377,7 @@ void QtRender::RenderLoop()
         return;
     }
 
+    FrameWaiter frameWaiter;
     while(!m_stop.load())
     {
         const auto begin = std::chrono::steady_clock::now();
@@ -329,11 +389,11 @@ void QtRender::RenderLoop()
         {
         }
         const int fps = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->GetFrameRate() : 60;
-        const auto budget = std::chrono::milliseconds(std::max(1, 1000 / std::max(1, fps)));
+        const auto budget = std::chrono::duration<double>(1.0 / std::max(1, fps));
         const auto elapsed = std::chrono::steady_clock::now() - begin;
         if(elapsed < budget)
         {
-            std::this_thread::sleep_for(budget - elapsed);
+            frameWaiter.Wait(budget - elapsed);
         }
     }
 
@@ -396,6 +456,11 @@ void QtRender::ApplyPendingResize()
     const int width = static_cast<int>(std::max(1u, extent.width));
     const int height = static_cast<int>(std::max(1u, extent.height));
     SyncRenderArea(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    if(m_hdrPass && m_hdrPass->Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height)) && m_ready.load())
+    {
+        m_mapRenderer->PrepareLightingCompile();
+        m_viewer->compile();
+    }
     const auto snapshot = view->Snapshot();
     if(snapshot.width != width || snapshot.height != height)
     {
@@ -589,6 +654,7 @@ void QtRender::Frame()
                     tilesetNode->updateViews(m_viewer);
                 }
             }
+            m_mapRenderer->PrepareLightingCompile();
             m_viewer->compile();
         }
     }
@@ -604,14 +670,20 @@ void QtRender::Frame()
     }
     if(m_mapRenderer && m_mapRenderer->TakeCompileRequest())
     {
+        m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
-        m_mapRenderer->CompileVisualDepth();
     }
     if(auto env = vsgCs::RuntimeEnvironment::get())
     {
         env->update();
     }
     m_viewer->update();
+    m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
+    if(m_hdrPass && m_mapRenderer && m_hdrPass->Update(*m_mapRenderer))
+    {
+        m_mapRenderer->PrepareLightingCompile();
+        m_viewer->compile();
+    }
     PublishCameraSnapshot();
     m_viewer->recordAndSubmit();
     m_viewer->present();

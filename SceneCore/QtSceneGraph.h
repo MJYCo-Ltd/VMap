@@ -29,9 +29,9 @@ public:
     bool IsQuickItem(QQuickItem* item) const override;
     IMap* GetMap() override;
     ISceneGroup* GetRoot() override;
-    ILoadResouce* ResouceLoader() const override;
-    IRender* SceneGraphRender() override;
     void Run() override;
+
+    static void RequestRender(ISceneGraph* scene);
 
     QtWindow* mainQtWindow() const { return m_mainWindow; }
     QtRender* render() const { return m_render; }

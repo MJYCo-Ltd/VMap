@@ -2,15 +2,17 @@
 #define VMAP_QTWINDOW_H
 
 #include <SceneGraph/IWindow.h>
-#include <Inner/ThreadSafety/ObserverList.h>
+#include <Detail/ObserverList.h>
 #include <QWindow>
 #include <QWidget>
 #include <QEvent>
+#include <QPointer>
 #include <vsg/app/Window.h>
 #include <vsg/app/WindowTraits.h>
 
 class QtSceneGraph;
 class QtViewPort;
+class QtRender;
 
 class VsgQtWindow : public QWindow
 {
@@ -34,7 +36,9 @@ protected:
     void keyReleaseEvent(QKeyEvent* event) override;
 
 private:
+    friend class QtWindow;
     QtSceneGraph* m_scene{};
+    QPointer<QtRender> m_render;
 };
 
 class QtWindow : public QObject, public IWindow
@@ -69,9 +73,11 @@ public:
 #endif
 
 private:
+    void ReleaseNativeSurface();
     QtSceneGraph* m_scene{};
-    VsgQtWindow* m_window{};
-    QWidget* m_container{};
+    QPointer<VsgQtWindow> m_window;
+    QPointer<QWidget> m_container;
+    QPointer<QtRender> m_render;
     QtViewPort* m_mainView{};
     vsg::ref_ptr<vsg::Window> m_graphics;
     ObserverList<IWindowMessageObserver> m_observers;

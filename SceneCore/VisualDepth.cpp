@@ -293,28 +293,25 @@ bool VisualDepthPass::Compile(vsg::Viewer* viewer)
 
         auto compileTraversal = vsg::CompileTraversal::create();
         compileTraversal->queueFamilyIndex = m_task->queue ? static_cast<int>(m_task->queue->queueFamilyIndex()) : 0;
-        vsg::ref_ptr<vsg::TransferTask> transfer;
         if(viewer && !viewer->recordAndSubmitTasks.empty())
         {
             auto mainTask = viewer->recordAndSubmitTasks.front();
             if(mainTask)
             {
-                transfer = mainTask->transferTask;
                 if(m_task->transferTask && mainTask->transferTask && mainTask->transferTask->transferQueue)
                 {
                     m_task->transferTask->transferQueue = mainTask->transferTask->transferQueue;
                 }
             }
         }
-        if(!transfer && m_device)
-        {
-            transfer = m_device->transferTask;
-        }
         if(!m_task->transferTask || !m_task->transferTask->transferQueue)
         {
             return false;
         }
-        compileTraversal->add(*m_framebuffer, transfer, m_view);
+        // Lazy compilation occurs after the main frame has already submitted.
+        // The depth task must upload its own geometry before its first Capture,
+        // rather than waiting for the main viewer's next transfer submission.
+        compileTraversal->add(*m_framebuffer, m_task->transferTask, m_view);
         for(auto& context : compileTraversal->contexts)
         {
             context->renderPass = m_framebuffer->getRenderPass();
