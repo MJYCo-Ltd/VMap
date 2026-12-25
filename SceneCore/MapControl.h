@@ -12,6 +12,7 @@ public:
     void ApplyViewPoint(const vsg::dvec3& center, double distance, double azimuthDeg, double elevDeg, bool map2d);
     void SetMode(bool map2d, bool locked);
     void RotateAboutEarthAxis(double radians);
+    void FollowCenter(const vsg::dvec3& center);
     vsgCs::WorldNode* World() const { return m_world.get(); }
     double Distance() const { return getDistance(); }
 

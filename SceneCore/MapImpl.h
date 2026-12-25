@@ -7,6 +7,8 @@
 #include <Inner/OsgExtern/IOsgMapSceneNode.h>
 #include <Inner/IOsgSceneNode.h>
 #include <Inner/ThreadSafety/ObserverList.h>
+#include "AlwaysOnTop.h"
+#include "NodeAbilityStore.h"
 #include "BusinessState.h"
 #include "SceneGroupImpl.h"
 #include "SpaceEnv.h"
@@ -48,7 +50,7 @@ public:
     void SubMessage(IMapMessageObserver* observer) override;
     void UnSubMessage(IMapMessageObserver* observer) override;
     bool ConvertCoord(int& x, int& y, ScenePos& pos, short type) override;
-    float GetHeight(float, float) override { return 0.f; }
+    float GetHeight(float lon, float lat) override;
     MapLayers GetMapLayers() const override;
     void SetLayerVisible(const std::string& name) override;
     void SetLayerVisible(const std::string& name, bool visible) override;
@@ -61,25 +63,21 @@ public:
     ISpaceEnv* GetSpaceEnv() override { return &m_spaceEnv; }
     void SetEarthSelfRotate(bool on) override;
     void SetShowAtmosphere(bool on) override;
-    void SetNightColor(const SceneColor&) override {}
+    void SetNightColor(const SceneColor& color) override;
     void GetXYZ(double lon, double lat, double height, double& x, double& y, double& z) override;
     void GetPOS(double x, double y, double z, double& lon, double& lat, double& height) override;
     void SetLockView(bool lock) override;
     void SetViewPos(const ScenePos& pos) override;
     double getSimulationTime() override { return m_dMJD; }
-    double getEvelation(double, double) override { return 0.0; }
+    double getEvelation(double lon, double lat) override;
     OsgMapState CurrentMapState() const override;
     MapBusinessState Snapshot() const;
 
     bool AddSceneNode(ISceneNode* node) override;
     bool RemoveSceneNode(ISceneNode* node) override;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { RequestRender(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
@@ -92,7 +90,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestRender(); }
     void CullChanged() override {}
     void DateChanged() override;
     void AddNode(vsg::Group*, vsg::Node*) override {}

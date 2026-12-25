@@ -5,6 +5,7 @@
 #include "QtRender.h"
 #include "GeoMath.h"
 #include "SatelliteNodes.h"
+#include "TerrainHeight.h"
 #include <ISceneCore.h>
 #include <Plot/Map/IMapObserver.h>
 #include <Plot/SatelliteShow/ISatellite.h>
@@ -77,6 +78,26 @@ CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
     m_state.worldRevision = 1;
     m_spaceEnv.EnsureBackground();
     AddSceneNode(&m_spaceEnv);
+    DateChanged();
+}
+
+float CMapImpl::GetHeight(float lon, float lat)
+{
+    return static_cast<float>(SampleTerrainHeight(lon, lat));
+}
+
+double CMapImpl::getEvelation(double lon, double lat)
+{
+    return SampleTerrainHeight(lon, lat);
+}
+
+void CMapImpl::SetNightColor(const SceneColor& color)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_state.nightColor = color;
+    }
+    RequestRender();
 }
 
 CMapImpl::~CMapImpl() = default;
@@ -97,6 +118,7 @@ void CMapImpl::RequestRender()
 
 void CMapImpl::DateChanged()
 {
+    m_spaceEnv.UpdateSky(m_dMJD);
     for(auto* child : m_spaceEnv.Children())
     {
         if(auto* satellite = dynamic_cast<ISatellite*>(child))

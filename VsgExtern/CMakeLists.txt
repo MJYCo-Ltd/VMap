@@ -1,5 +1,8 @@
 add_library(VsgExtern STATIC
     VsgExtern.cpp
+    FlashAbility.cpp
+    FlatAbility.cpp
+    NodeAbilityManager.cpp
 )
 target_include_directories(VsgExtern PUBLIC
     ${CMAKE_SOURCE_DIR}/Inc

@@ -16,8 +16,8 @@ class QtViewPort : public IViewPort, public IOsgViewPoint
 public:
     explicit QtViewPort(QtSceneGraph* scene);
     ~QtViewPort() override;
-    void SetTrackNode(ISceneNode*) override {}
-    ISceneNode* GetTrackNode() const override { return nullptr; }
+    void SetTrackNode(ISceneNode* node) override;
+    ISceneNode* GetTrackNode() const override;
     IViewHud* GetHud() override;
     void SetViewPoint(const SceneViewPoint& point, unsigned int) override;
     SceneViewPoint GetViewPoint() override;
@@ -26,8 +26,8 @@ public:
     bool SubMessage(IViewPortMessageObserver* observer) override;
     bool UnSubMessage(IViewPortMessageObserver* observer) override;
     IOsgViewPoint* AsOsgViewPoint() override { return this; }
-    void BeginCapture() override {}
-    void EndCapture() override {}
+    void BeginCapture() override;
+    void EndCapture() override;
     void BeginAvoidDrag() override {}
     void EndAvoidDrag() override {}
     vsg::Viewer* GetOsgView() override;
@@ -37,6 +37,7 @@ public:
     ViewBusinessState Snapshot() const;
     CViewHud* hudImpl() const { return m_hud; }
     bool HandleHudClick(int x, int y);
+    void DeliverCaptureImage(int width, int height, const unsigned char* rgba, int size);
 
 private:
     void RequestRender();

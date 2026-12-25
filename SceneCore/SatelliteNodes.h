@@ -2,6 +2,7 @@
 #define VMAP_SATELLITENODES_H
 
 #include "PlotNodes.h"
+#include "NodeAbilityStore.h"
 #include <Plot/SatelliteShow/IOribit.h>
 #include <Plot/SatelliteShow/ISatellite.h>
 #include <Plot/SceneShape/ISensor.h>
@@ -41,13 +42,9 @@ public:
     bool ContainsSceneNode(const ISceneNode* node) const override;
     bool RemoveSceneNode(ISceneNode* node) override;
     std::vector<ISceneNode*> Children() const;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { Touch(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
@@ -68,7 +65,7 @@ protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { Touch(); }
     void CullChanged() override {}
     void ModelChanged() override { Touch(); }
     void NameChanged() override { Touch(); }

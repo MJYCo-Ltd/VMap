@@ -2,6 +2,7 @@
 #define VMAP_SPACEENV_H
 
 #include "PlotNodes.h"
+#include "NodeAbilityStore.h"
 #include "SceneGroupImpl.h"
 #include <Plot/Map/SpaceEnv/ISpaceBackGround.h>
 #include <Plot/Map/SpaceEnv/ISpaceEnv.h>
@@ -61,23 +62,20 @@ public:
     bool ContainsSceneNode(const ISceneNode* node) const override;
     bool RemoveSceneNode(ISceneNode* node) override;
     std::vector<ISceneNode*> Children() const;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { RequestRender(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
     void EnsureBackground();
     CSpaceBackGroundImpl* BackgroundImpl() const;
+    void UpdateSky(double mjd);
 
 protected:
     void VisibleChanged() override;
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -86,10 +84,13 @@ protected:
 private:
     void RequestRender();
     void RefreshSun();
+    bool EnsureJpl();
 
     CSpaceBackGroundImpl* m_background{};
     Math::CVector m_sun;
     double m_sunMjd{-1.0};
+    bool m_jplTried{false};
+    bool m_jplReady{false};
     mutable std::mutex m_stateMutex;
     std::vector<ISceneNode*> m_children;
 };

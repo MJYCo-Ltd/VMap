@@ -4,6 +4,8 @@
 #include <Plot/Map/SpaceEnv/ISpaceEnv.h>
 #include <Plot/Map/SpaceEnv/ISpaceBackGround.h>
 #include <Math/VecMat.h>
+#include "AlwaysOnTop.h"
+#include "NodeAbilityStore.h"
 #include "SceneGroupImpl.h"
 
 class CSpaceBackGroundStub : public ISpaceBackGround
@@ -30,13 +32,9 @@ public:
     const Math::CVector& GetSunPos() override;
     bool AddSceneNode(ISceneNode* node) override;
     bool RemoveSceneNode(ISceneNode* node) override;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
     void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
 
 protected:
     void VisibleChanged() override {}

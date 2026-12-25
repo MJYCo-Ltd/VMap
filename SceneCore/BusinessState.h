@@ -2,6 +2,7 @@
 #define VMAP_BUSINESS_STATE_H
 
 #include <Plot/Map/MapType.h>
+#include <SceneGraph/SceneType.h>
 #include <SceneGraph/ViewType.h>
 #include <cstdint>
 #include <string>
@@ -22,6 +23,7 @@ struct MapBusinessState
     bool selfRotate{false};
     bool lockView{false};
     bool atmosphere{true};
+    SceneColor nightColor{0.18f, 0.18f, 0.22f, 1.0f};
     std::string imageryDir;
     std::string userMapPath;
     std::uint64_t worldRevision{0};
@@ -35,6 +37,8 @@ struct ViewBusinessState
     int width{1280};
     int height{720};
     std::uint64_t homeRevision{0};
+    ISceneNode* trackNode{};
+    bool capturing{false};
 };
 
 #endif

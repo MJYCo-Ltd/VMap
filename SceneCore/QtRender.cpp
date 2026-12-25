@@ -5,6 +5,7 @@
 #include "MapImpl.h"
 #include "MapRenderer.h"
 #include "GeoMath.h"
+#include "WinCapture.h"
 
 #include <vsg/all.h>
 #include <vsg/ui/ApplicationEvent.h>
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <vector>
 
 namespace
 {
@@ -226,6 +228,7 @@ bool QtRender::SetupViewer()
         commandGraph->addChild(m_hudGraph);
     }
     m_viewer->assignRecordAndSubmitTaskAndPresentation({commandGraph});
+    m_mapRenderer->SetupVisualDepth();
     m_mapRenderer->Match();
 
     if(m_mapRenderer->TakeWorldInitRequest())
@@ -243,6 +246,7 @@ bool QtRender::SetupViewer()
         }
     }
     m_viewer->compile();
+    m_mapRenderer->CompileVisualDepth();
     m_mapRenderer->TakeCompileRequest();
     EnsureManipulator();
 
@@ -255,6 +259,7 @@ bool QtRender::SetupViewer()
     if(m_mapRenderer->TakeCompileRequest())
     {
         m_viewer->compile();
+        m_mapRenderer->CompileVisualDepth();
     }
     PublishCameraSnapshot();
     m_ready.store(true);
@@ -486,6 +491,50 @@ void QtRender::MatchViewControl()
     m_rotateMjd = mjd;
 }
 
+void QtRender::ApplyTrackNode()
+{
+    if(!m_manipulator || !m_mapRenderer || !m_scene || !m_scene->mainQtWindow() || !m_scene->mainQtWindow()->mainView())
+    {
+        return;
+    }
+    auto* track = m_scene->mainQtWindow()->mainView()->GetTrackNode();
+    if(!track)
+    {
+        return;
+    }
+    vsg::dvec3 center;
+    if(m_mapRenderer->TrackCenter(track, center))
+    {
+        m_manipulator->FollowCenter(center);
+    }
+}
+
+void QtRender::CaptureFrame()
+{
+    if(!m_scene || !m_scene->mainQtWindow() || !m_scene->mainQtWindow()->mainView())
+    {
+        return;
+    }
+    auto* viewPort = m_scene->mainQtWindow()->mainView();
+    if(!viewPort->Snapshot().capturing)
+    {
+        return;
+    }
+    auto* qtWindow = m_scene->mainQtWindow()->vsgWindow();
+    if(!qtWindow)
+    {
+        return;
+    }
+    std::vector<unsigned char> rgba;
+    int width = 0;
+    int height = 0;
+    if(!CaptureWindowRgba(reinterpret_cast<void*>(qtWindow->winId()), rgba, width, height))
+    {
+        return;
+    }
+    viewPort->DeliverCaptureImage(width, height, rgba.data(), static_cast<int>(rgba.size()));
+}
+
 void QtRender::PublishCameraSnapshot()
 {
     auto camera = m_mapRenderer ? m_mapRenderer->camera() : vsg::ref_ptr<vsg::Camera>{};
@@ -548,6 +597,7 @@ void QtRender::Frame()
     m_syncRequested.store(false);
     MatchViewControl();
     m_viewer->handleEvents();
+    ApplyTrackNode();
     if(m_mapRenderer && m_manipulator)
     {
         m_mapRenderer->UpdateViewDependent(m_manipulator->Distance());
@@ -555,6 +605,7 @@ void QtRender::Frame()
     if(m_mapRenderer && m_mapRenderer->TakeCompileRequest())
     {
         m_viewer->compile();
+        m_mapRenderer->CompileVisualDepth();
     }
     if(auto env = vsgCs::RuntimeEnvironment::get())
     {
@@ -564,4 +615,13 @@ void QtRender::Frame()
     PublishCameraSnapshot();
     m_viewer->recordAndSubmit();
     m_viewer->present();
+    if(m_mapRenderer)
+    {
+        if(m_viewer)
+        {
+            m_viewer->deviceWaitIdle();
+        }
+        m_mapRenderer->CaptureVisualDepths();
+    }
+    CaptureFrame();
 }

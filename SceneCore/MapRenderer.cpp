@@ -11,12 +11,17 @@
 #include "ExtraNodes.h"
 #include "SceneGroups.h"
 #include "GeoMath.h"
+#include "NodeAbilityStore.h"
+#include "TerrainHeight.h"
+#include "VisualDepth.h"
+#include "FlatAbility.h"
 #include <ISceneCore.h>
 #include <Inner/IOsgSceneNode.h>
+#include <Plot/SceneShape/ICommonSceneNode.h>
+#include <SceneGraph/ISceneNode.h>
 #include <Math/VecMat.h>
 #include <Satellite/CoorSys.h>
 
-#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -26,6 +31,8 @@
 #include <QPainter>
 #include <QTextStream>
 #include <QDateTime>
+#include <QProcess>
+#include <QStandardPaths>
 
 #include <vsg/all.h>
 #include <vsgXchange/all.h>
@@ -38,11 +45,13 @@
 #include <CesiumGeospatial/Ellipsoid.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -75,10 +84,6 @@ vsg::ref_ptr<vsg::Builder> CreatePbrBuilder()
     auto builder = vsg::Builder::create();
     builder->options = SceneOptions();
     builder->shaderSet = ScenePbrShaderSet();
-    if(builder->options)
-    {
-        builder->sharedObjects = builder->options->sharedObjects;
-    }
     return builder;
 }
 
@@ -104,6 +109,93 @@ vsg::ref_ptr<vsg::StateGroup> CreatePbrStateGroup(vsg::Builder* builder, vsg::St
     }
     return {};
 }
+
+class DepthOriginalCommands : public vsg::Inherit<vsg::Object, DepthOriginalCommands>
+{
+public:
+    vsg::StateCommands commands;
+};
+
+vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthOffPipeline(const vsg::GraphicsPipeline* source)
+{
+    if(!source)
+    {
+        return {};
+    }
+    auto states = source->pipelineStates;
+    bool found = false;
+    for(auto& state : states)
+    {
+        if(auto* depth = state ? state->cast<vsg::DepthStencilState>() : nullptr)
+        {
+            auto cloned = vsg::DepthStencilState::create(*depth);
+            cloned->depthTestEnable = VK_TRUE;
+            cloned->depthWriteEnable = VK_FALSE;
+            cloned->depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            state = cloned;
+            found = true;
+        }
+    }
+    if(!found)
+    {
+        auto depth = vsg::DepthStencilState::create();
+        depth->depthTestEnable = VK_TRUE;
+        depth->depthWriteEnable = VK_FALSE;
+        depth->depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        states.push_back(depth);
+    }
+    return vsg::GraphicsPipeline::create(source->layout, source->stages, states, source->subpass);
+}
+
+class ApplyAlwaysOnTopVisitor : public vsg::Visitor
+{
+public:
+    explicit ApplyAlwaysOnTopVisitor(bool onTop):
+        m_onTop(onTop)
+    {
+    }
+
+    void apply(vsg::StateGroup& group) override
+    {
+        auto* original = group.getObject<DepthOriginalCommands>("vmapDepthOriginal");
+        if(m_onTop)
+        {
+            if(!original)
+            {
+                auto stored = DepthOriginalCommands::create();
+                stored->commands = group.stateCommands;
+                group.setObject("vmapDepthOriginal", stored);
+                for(auto& command : group.stateCommands)
+                {
+                    if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
+                    {
+                        command = vsg::BindGraphicsPipeline::create(CloneDepthOffPipeline(bind->pipeline));
+                        changed = true;
+                        ++pipelines;
+                    }
+                }
+            }
+        }
+        else if(original)
+        {
+            group.stateCommands = original->commands;
+            group.setObject("vmapDepthOriginal", {});
+            changed = true;
+        }
+        group.traverse(*this);
+    }
+
+    void apply(vsg::Node& node) override
+    {
+        node.traverse(*this);
+    }
+
+    bool changed{false};
+    int pipelines{0};
+
+private:
+    bool m_onTop{false};
+};
 
 vsg::ref_ptr<vsg::Node> TakeGeometry(const vsg::ref_ptr<vsg::Node>& node)
 {
@@ -196,6 +288,108 @@ void ApplyPbrMaterial(vsg::Node* node, const SceneColor& color, float metallic, 
         return;
     }
     PbrMaterialVisitor visitor(MakePbrMaterial(color, metallic, roughness, emissive));
+    node->accept(visitor);
+}
+
+bool RecolorBufferInfos(vsg::BufferInfoList& arrays, const vsg::vec4& color)
+{
+    bool replaced = false;
+    for(auto& info : arrays)
+    {
+        if(!info || !info->data)
+        {
+            continue;
+        }
+        auto* colors = info->data->cast<vsg::vec4Array>();
+        if(!colors)
+        {
+            continue;
+        }
+        vsg::ref_ptr<vsg::vec4Array> target(colors);
+        if(colors->referenceCount() > 1 || colors->properties.dataVariance < vsg::DYNAMIC_DATA)
+        {
+            target = vsg::vec4Array::create(colors->size());
+            target->properties = colors->properties;
+            target->properties.dataVariance = vsg::DYNAMIC_DATA;
+            info->data = target;
+            replaced = true;
+        }
+        bool changed = replaced;
+        for(std::size_t i = 0; i < target->size(); ++i)
+        {
+            if((*target)[i] != color)
+            {
+                (*target)[i] = color;
+                changed = true;
+            }
+        }
+        if(changed)
+        {
+            target->dirty();
+        }
+    }
+    return replaced;
+}
+
+class PlotVertexColorVisitor : public vsg::Visitor
+{
+public:
+    PlotVertexColorVisitor(const vsg::vec4& color, bool& compileNeeded):
+        m_color(color),
+        m_compileNeeded(compileNeeded)
+    {
+    }
+
+    void apply(vsg::VertexIndexDraw& draw) override
+    {
+        if(RecolorBufferInfos(draw.arrays, m_color))
+        {
+            m_compileNeeded = true;
+        }
+    }
+
+    void apply(vsg::VertexDraw& draw) override
+    {
+        if(RecolorBufferInfos(draw.arrays, m_color))
+        {
+            m_compileNeeded = true;
+        }
+    }
+
+    void apply(vsg::Geometry& geometry) override
+    {
+        if(RecolorBufferInfos(geometry.arrays, m_color))
+        {
+            m_compileNeeded = true;
+        }
+    }
+
+    void apply(vsg::BindVertexBuffers& bind) override
+    {
+        if(RecolorBufferInfos(bind.arrays, m_color))
+        {
+            m_compileNeeded = true;
+        }
+    }
+
+    void apply(vsg::Node& node) override
+    {
+        node.traverse(*this);
+    }
+
+private:
+    vsg::vec4 m_color;
+    bool& m_compileNeeded;
+};
+
+void ApplyPlotTint(vsg::Node* node, const SceneColor& color, float metallic, float roughness, bool emissive, bool& compileNeeded)
+{
+    if(!node)
+    {
+        return;
+    }
+    ApplyPbrMaterial(node, color, metallic, roughness, emissive);
+    PlotVertexColorVisitor visitor(vsg::vec4(color.fR, color.fG, color.fB, color.fA), compileNeeded);
     node->accept(visitor);
 }
 
@@ -546,6 +740,7 @@ vsg::ref_ptr<vsg::Node> CreateAtmosphereShell()
     auto normals = vsg::vec3Array::create(vertexCount);
     auto texcoords = vsg::vec2Array::create(vertexCount);
     auto colors = vsg::vec4Array::create(vertexCount);
+    colors->properties.dataVariance = vsg::DYNAMIC_DATA;
     const vsg::vec4 fill(color.fR, color.fG, color.fB, color.fA);
     for(uint32_t r = 0; r <= kRows; ++r)
     {
@@ -581,6 +776,217 @@ vsg::ref_ptr<vsg::Node> CreateAtmosphereShell()
             (*indices)[cursor++] = e;
         }
     }
+    auto draw = vsg::VertexIndexDraw::create();
+    draw->assignArrays({vertices, normals, texcoords, colors});
+    draw->assignIndices(indices);
+    draw->indexCount = static_cast<uint32_t>(indices->size());
+    draw->instanceCount = 1;
+    group->addChild(draw);
+    return group;
+}
+
+vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthWriteOffPipeline(const vsg::GraphicsPipeline* source)
+{
+    if(!source)
+    {
+        return {};
+    }
+    auto states = source->pipelineStates;
+    bool found = false;
+    for(auto& state : states)
+    {
+        if(auto* depth = state ? state->cast<vsg::DepthStencilState>() : nullptr)
+        {
+            auto cloned = vsg::DepthStencilState::create(*depth);
+            cloned->depthWriteEnable = VK_FALSE;
+            state = cloned;
+            found = true;
+        }
+    }
+    if(!found)
+    {
+        auto depth = vsg::DepthStencilState::create();
+        depth->depthTestEnable = VK_TRUE;
+        depth->depthWriteEnable = VK_FALSE;
+        states.push_back(depth);
+    }
+    return vsg::GraphicsPipeline::create(source->layout, source->stages, states, source->subpass);
+}
+
+class ApplyDepthWriteOffVisitor : public vsg::Visitor
+{
+public:
+    void apply(vsg::StateGroup& group) override
+    {
+        if(!group.getObject<DepthOriginalCommands>("vmapDepthWriteOff"))
+        {
+            auto stored = DepthOriginalCommands::create();
+            stored->commands = group.stateCommands;
+            group.setObject("vmapDepthWriteOff", stored);
+            for(auto& command : group.stateCommands)
+            {
+                if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
+                {
+                    command = vsg::BindGraphicsPipeline::create(CloneDepthWriteOffPipeline(bind->pipeline));
+                }
+            }
+        }
+        group.traverse(*this);
+    }
+    void apply(vsg::Node& node) override { node.traverse(*this); }
+};
+
+void ApplyDepthWriteOff(vsg::Node* node)
+{
+    if(!node)
+    {
+        return;
+    }
+    ApplyDepthWriteOffVisitor visitor;
+    node->accept(visitor);
+}
+
+vsg::ref_ptr<vsg::Node> CreateTexturedEllipsoid(double equator, double polar, vsg::ref_ptr<vsg::Data> texture, const SceneColor& color)
+{
+    auto builder = CreatePbrBuilder();
+    vsg::StateInfo state;
+    InitPbrState(state);
+    state.blending = color.fA < 0.999f;
+    if(texture)
+    {
+        state.image = texture;
+    }
+    auto group = CreatePbrStateGroup(builder, state);
+    if(!group)
+    {
+        return {};
+    }
+    ApplyPbrMaterial(group, texture ? SceneColor(1.0f, 1.0f, 1.0f, color.fA) : color, 0.04f, 0.62f, false);
+
+    constexpr uint32_t kColumns = 64;
+    constexpr uint32_t kRows = 32;
+    const uint32_t vertexCount = (kColumns + 1) * (kRows + 1);
+    auto vertices = vsg::vec3Array::create(vertexCount);
+    auto normals = vsg::vec3Array::create(vertexCount);
+    auto texcoords = vsg::vec2Array::create(vertexCount);
+    auto colors = vsg::vec4Array::create(vertexCount);
+    const SceneColor fillColor = texture ? SceneColor(1.0f, 1.0f, 1.0f, color.fA) : color;
+    const vsg::vec4 fill(fillColor.fR, fillColor.fG, fillColor.fB, fillColor.fA);
+    for(uint32_t r = 0; r <= kRows; ++r)
+    {
+        const double v = static_cast<double>(r) / kRows;
+        const double lat = vsg::PI * (v - 0.5);
+        for(uint32_t c = 0; c <= kColumns; ++c)
+        {
+            const double u = static_cast<double>(c) / kColumns;
+            const double lon = 2.0 * vsg::PI * u;
+            const vsg::dvec3 dir(std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat));
+            const uint32_t i = r * (kColumns + 1) + c;
+            (*vertices)[i] = vsg::vec3(static_cast<float>(dir.x * equator), static_cast<float>(dir.y * equator), static_cast<float>(dir.z * polar));
+            (*normals)[i] = vsg::vec3(static_cast<float>(dir.x), static_cast<float>(dir.y), static_cast<float>(dir.z));
+            (*texcoords)[i] = vsg::vec2(static_cast<float>(u), static_cast<float>(1.0 - v));
+            (*colors)[i] = fill;
+        }
+    }
+    auto indices = vsg::uintArray::create(kColumns * kRows * 6);
+    uint32_t cursor = 0;
+    for(uint32_t r = 0; r < kRows; ++r)
+    {
+        for(uint32_t c = 0; c < kColumns; ++c)
+        {
+            const uint32_t a = r * (kColumns + 1) + c;
+            const uint32_t b = a + 1;
+            const uint32_t d = a + kColumns + 1;
+            const uint32_t e = d + 1;
+            (*indices)[cursor++] = a;
+            (*indices)[cursor++] = b;
+            (*indices)[cursor++] = d;
+            (*indices)[cursor++] = b;
+            (*indices)[cursor++] = e;
+            (*indices)[cursor++] = d;
+        }
+    }
+    auto draw = vsg::VertexIndexDraw::create();
+    draw->assignArrays({vertices, normals, texcoords, colors});
+    draw->assignIndices(indices);
+    draw->indexCount = static_cast<uint32_t>(indices->size());
+    draw->instanceCount = 1;
+    group->addChild(draw);
+    return group;
+}
+
+vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor)
+{
+    if(info.nXNum < 2 || info.nYNum < 2 ||
+       static_cast<std::size_t>(info.nXNum) * static_cast<std::size_t>(info.nYNum) != info.vPosInfo.size())
+    {
+        return {};
+    }
+    const bool interpolate = std::isfinite(info.dMin) && std::isfinite(info.dMax) && info.dMax > info.dMin;
+    const uint32_t vertexCount = static_cast<uint32_t>(info.vPosInfo.size());
+    auto vertices = vsg::vec3Array::create(vertexCount);
+    auto normals = vsg::vec3Array::create(vertexCount);
+    auto texcoords = vsg::vec2Array::create(vertexCount);
+    auto colors = vsg::vec4Array::create(vertexCount);
+    for(uint32_t i = 0; i < vertexCount; ++i)
+    {
+        const auto& sample = info.vPosInfo[i];
+        const double height = SampleTerrainHeight(sample.dX, sample.dY);
+        const auto ecef = GeoMath::GeodeticToEcef(sample.dX, sample.dY, height);
+        (*vertices)[i] = vsg::vec3(static_cast<float>(ecef.x), static_cast<float>(ecef.y), static_cast<float>(ecef.z));
+        const auto n = vsg::normalize(ecef);
+        (*normals)[i] = vsg::vec3(static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z));
+        (*texcoords)[i] = vsg::vec2(0.0f, 0.0f);
+        SceneColor color = maxColor;
+        if(interpolate)
+        {
+            double fraction = 0.0;
+            if(sample.dValue >= info.dMax) fraction = 1.0;
+            else if(sample.dValue > info.dMin)
+            {
+                const double range = info.dMax - info.dMin;
+                fraction = std::isfinite(range) ? (sample.dValue - info.dMin) / range
+                                               : (sample.dValue * 0.5 - info.dMin * 0.5) / (info.dMax * 0.5 - info.dMin * 0.5);
+                fraction = std::clamp(fraction, 0.0, 1.0);
+            }
+            color.fR = static_cast<float>((1.0 - fraction) * minColor.fR + fraction * maxColor.fR);
+            color.fG = static_cast<float>((1.0 - fraction) * minColor.fG + fraction * maxColor.fG);
+            color.fB = static_cast<float>((1.0 - fraction) * minColor.fB + fraction * maxColor.fB);
+            color.fA = static_cast<float>((1.0 - fraction) * minColor.fA + fraction * maxColor.fA);
+        }
+        (*colors)[i] = vsg::vec4(color.fR, color.fG, color.fB, color.fA);
+    }
+    const uint32_t cols = static_cast<uint32_t>(info.nXNum);
+    const uint32_t rows = static_cast<uint32_t>(info.nYNum);
+    auto indices = vsg::uintArray::create((cols - 1) * (rows - 1) * 6);
+    uint32_t cursor = 0;
+    for(uint32_t r = 0; r + 1 < rows; ++r)
+    {
+        for(uint32_t c = 0; c + 1 < cols; ++c)
+        {
+            const uint32_t a = r * cols + c;
+            const uint32_t b = a + 1;
+            const uint32_t d = a + cols;
+            const uint32_t e = d + 1;
+            (*indices)[cursor++] = a;
+            (*indices)[cursor++] = b;
+            (*indices)[cursor++] = d;
+            (*indices)[cursor++] = b;
+            (*indices)[cursor++] = e;
+            (*indices)[cursor++] = d;
+        }
+    }
+    auto builder = CreatePbrBuilder();
+    vsg::StateInfo state;
+    InitPbrState(state);
+    state.blending = true;
+    state.two_sided = true;
+    auto group = CreatePbrStateGroup(builder, state);
+    if(!group)
+    {
+        return {};
+    }
+    ApplyPbrMaterial(group, SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.0f, 0.8f, true);
     auto draw = vsg::VertexIndexDraw::create();
     draw->assignArrays({vertices, normals, texcoords, colors});
     draw->assignIndices(indices);
@@ -675,11 +1081,11 @@ vsg::ref_ptr<vsg::Node> CreateStarQuads(const std::vector<vsg::dvec3>& dirs,
     state.two_sided = true;
     auto group = builder->createStateGroup(state);
     group->addChild(draw);
-    ApplyPbrMaterial(group, SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.0f, 1.0f, false);
+    ApplyPbrMaterial(group, SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.0f, 1.0f, true);
     return group;
 }
 
-vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, vsg::dvec3>>& segments, double radius)
+vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, vsg::dvec3>>& segments, double radius, double halfWidth, const vsg::vec4& color = vsg::vec4(0.55f, 0.78f, 1.0f, 0.85f))
 {
     if(segments.empty())
     {
@@ -691,7 +1097,6 @@ vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, v
     auto texcoords = vsg::vec2Array::create(count * 4);
     auto colors = vsg::vec4Array::create(count * 4);
     auto indices = vsg::uintArray::create(count * 6);
-    const vsg::vec4 color(0.55f, 0.78f, 1.0f, 0.85f);
     for(uint32_t i = 0; i < count; ++i)
     {
         const auto a = vsg::normalize(segments[i].first) * radius;
@@ -702,7 +1107,7 @@ vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, v
         {
             side = vsg::dvec3(1.0, 0.0, 0.0);
         }
-        side = vsg::normalize(side) * (radius * 0.0011);
+        side = vsg::normalize(side) * halfWidth;
         const vsg::dvec3 corners[4] = {a - side, a + side, b + side, b - side};
         const uint32_t base = i * 4;
         for(uint32_t k = 0; k < 4; ++k)
@@ -731,12 +1136,33 @@ vsg::ref_ptr<vsg::Node> CreateSkyLines(const std::vector<std::pair<vsg::dvec3, v
     vsg::StateInfo state;
     InitPbrState(state);
     state.two_sided = true;
-    state.blending = true;
     auto group = builder->createStateGroup(state);
     group->addChild(draw);
-    ApplyPbrMaterial(group, SceneColor(0.55f, 0.78f, 1.0f, 0.85f), 0.0f, 1.0f, false);
+    ApplyPbrMaterial(group, SceneColor(color.r, color.g, color.b, color.a), 0.0f, 1.0f, true);
     return group;
 }
+
+class EyeLockedSky : public vsg::Inherit<vsg::Group, EyeLockedSky>
+{
+public:
+    void traverse(vsg::RecordTraversal& visitor) const override
+    {
+        auto* state = visitor.getState();
+        if(!state)
+        {
+            vsg::Group::traverse(visitor);
+            return;
+        }
+        vsg::dmat4 locked = state->modelviewMatrixStack.top();
+        locked[3][0] = 0.0;
+        locked[3][1] = 0.0;
+        locked[3][2] = 0.0;
+        state->modelviewMatrixStack.push(locked);
+        vsg::Group::traverse(visitor);
+        state->modelviewMatrixStack.pop();
+    }
+    using vsg::Group::traverse;
+};
 
 vsg::dmat4 ToVsgMatrix(const Math::CMatrix& matrix)
 {
@@ -821,23 +1247,32 @@ bool MapRenderer::Setup(vsg::ref_ptr<vsg::Window> window)
     m_hudRoot = vsg::Group::create();
     m_labelRoot = vsg::Group::create();
     m_hudRoot->addChild(m_labelRoot);
-    m_skyRoot = vsg::Group::create();
+    m_skyRoot = EyeLockedSky::create();
     m_skyTransform = vsg::MatrixTransform::create();
     m_skyRoot->addChild(m_skyTransform);
     m_sceneRoot->addChild(m_skyRoot);
 
-    auto ambient = vsg::AmbientLight::create();
-    ambient->intensity = 0.35f;
-    auto sun = vsg::DirectionalLight::create();
-    sun->intensity = 0.9f;
-    sun->direction = vsg::normalize(vsg::dvec3(-0.4, -0.3, -0.8));
-    m_sceneRoot->addChild(ambient);
-    m_sceneRoot->addChild(sun);
+    m_ambient = vsg::AmbientLight::create();
+    m_ambient->intensity = 0.35f;
+    m_sunLight = vsg::DirectionalLight::create();
+    m_sunLight->intensity = 0.9f;
+    m_sunLight->direction = vsg::normalize(vsg::dvec3(-0.4, -0.3, -0.8));
+    m_sceneRoot->addChild(m_ambient);
+    m_sceneRoot->addChild(m_sunLight);
+    m_planetRoot = vsg::Group::create();
+    m_flatRoot = vsg::Group::create();
+    m_sceneRoot->addChild(m_planetRoot);
+    m_sceneRoot->addChild(m_flatRoot);
+    m_onTopRoot = vsg::Group::create();
+    m_sceneRoot->addChild(m_onTopRoot);
 
     const auto extent = m_window->extent2D();
     auto lookAt = vsg::LookAt::create(vsg::dvec3(0.0, -20000000.0, 0.0), vsg::dvec3(0.0, 0.0, 0.0), vsg::dvec3(0.0, 0.0, 1.0));
-    auto perspective = vsg::Perspective::create(30.0, 1280.0 / 720.0, 100.0, 1.0e9);
+    auto perspective = vsg::Perspective::create(30.0, 1280.0 / 720.0, 100.0, 2.0e11);
     m_camera = vsg::Camera::create(perspective, lookAt, vsg::ViewportState::create(extent));
+    auto skyLookAt = vsg::LookAt::create(vsg::dvec3(0.0, 0.0, 0.0), vsg::dvec3(0.0, -1.0, 0.0), vsg::dvec3(0.0, 0.0, 1.0));
+    auto skyPerspective = vsg::Perspective::create(30.0, 1280.0 / 720.0, 0.05, 2.0);
+    m_skyCamera = vsg::Camera::create(skyPerspective, skyLookAt, vsg::ViewportState::create(extent));
     auto hudLookAt = vsg::LookAt::create(vsg::dvec3(0.0, 0.0, 1.0), vsg::dvec3(0.0, 0.0, 0.0), vsg::dvec3(0.0, 1.0, 0.0));
     auto hudOrtho = vsg::Orthographic::create(0.0, static_cast<double>(extent.width), 0.0, static_cast<double>(extent.height), 0.1, 10.0);
     m_hudCamera = vsg::Camera::create(hudOrtho, hudLookAt, vsg::ViewportState::create(extent));
@@ -847,6 +1282,89 @@ bool MapRenderer::Setup(vsg::ref_ptr<vsg::Window> window)
 void MapRenderer::BindViewer(vsg::ref_ptr<vsg::Viewer> viewer)
 {
     m_viewer = std::move(viewer);
+}
+
+bool MapRenderer::SetupVisualDepth()
+{
+    auto scene = m_worldGroup ? vsg::ref_ptr<vsg::Node>(m_worldGroup) : vsg::ref_ptr<vsg::Node>(m_sceneRoot);
+    return m_window && scene && m_visualDepth.Setup(m_window, scene);
+}
+
+bool MapRenderer::CompileVisualDepth()
+{
+    return m_viewer && m_visualDepth.Compile(m_viewer.get());
+}
+
+void MapRenderer::CaptureVisualDepths()
+{
+    if(!m_scene)
+    {
+        return;
+    }
+    std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
+    {
+        if(!current)
+        {
+            return;
+        }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current))
+        {
+            const auto view = visual->ViewPoint();
+            const auto eye = visual->PosIsGeo()
+                ? GeoMath::GeodeticToEcef(view.stPos.dX, view.stPos.dY, view.stPos.dZ)
+                : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
+            const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
+            constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+            vsg::dvec3 look = eye;
+            vsg::dvec3 up(0.0, 0.0, 1.0);
+            auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
+            if(!polar)
+            {
+                polar = Math::CVector(0.0, 0.0, distance);
+            }
+            if(visual->PosIsGeo())
+            {
+                const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
+                const vsg::dvec3 offset(
+                    local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
+                    local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
+                    local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
+                look = eye + offset;
+                up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
+            }
+            else
+            {
+                look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
+            }
+            m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
+                                  std::max(1.0, distance * 1.0e-4),
+                                  distance + 2.0 * GeoMath::SemiMajorAxis());
+            if(m_visualDepth.Capture())
+            {
+                m_visualDepthMaps[visual] = m_visualDepth.Depth();
+            }
+        }
+        if(auto* mapNode = dynamic_cast<CMapImpl*>(current)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
+        if(auto* group = dynamic_cast<CSceneGroupImpl*>(current)) { for(auto* child : group->Children()) collect(child); }
+        if(auto* flash = dynamic_cast<CFlashGroupImpl*>(current)) { for(auto* child : flash->Children()) collect(child); }
+        if(auto* scale = dynamic_cast<CScaleGroupImpl*>(current)) { for(auto* child : scale->Children()) collect(child); }
+        if(auto* lod = dynamic_cast<CLodGroupImpl*>(current)) { for(auto* child : lod->Children()) collect(child); }
+        if(auto* camera = dynamic_cast<CCameraGroupImpl*>(current)) { for(auto* child : camera->Children()) collect(child); }
+        if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(current)) { for(auto* child : attitude->Children()) collect(child); }
+        if(auto* screen = dynamic_cast<CScreenGroupImpl*>(current)) { for(auto* child : screen->Children()) collect(child); }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current)) { for(auto* child : visual->Children()) collect(child); }
+        if(auto* satellite = dynamic_cast<CSatelliteImpl*>(current)) { for(auto* child : satellite->Children()) collect(child); }
+        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(current)) { for(auto* child : env->Children()) collect(child); }
+        if(auto* location = dynamic_cast<CMapLocationImpl*>(current)) { collect(location->SceneNode()); }
+    };
+    if(m_scene->userRoot())
+    {
+        collect(m_scene->userRoot());
+    }
+    if(m_scene->mapImpl())
+    {
+        collect(m_scene->mapImpl());
+    }
 }
 
 bool MapRenderer::TakeCompileRequest()
@@ -875,7 +1393,40 @@ void MapRenderer::Match()
             MatchView(map, m_scene->mainQtWindow()->mainView()->Snapshot());
         }
         MatchSky(map);
+        MatchPlanets(map);
+        MatchLighting(map);
+        MatchAtmosphereShading();
+        MatchFlatRegions();
         MatchPlots();
+        if(m_scene->userRoot())
+        {
+            double nearest = 1.0e30;
+            double farthest = 0.0;
+            MatchCameraClip(m_scene->userRoot(), nearest, farthest);
+            if(nearest < 1.0e29 && m_camera)
+            {
+                if(auto* perspective = dynamic_cast<vsg::Perspective*>(m_camera->projectionMatrix.get()))
+                {
+                    perspective->nearDistance = std::min(perspective->nearDistance, std::max(1.0, nearest * 0.5));
+                    perspective->farDistance = std::max(perspective->farDistance, farthest * 1.5);
+                }
+            }
+            MatchAlwaysOnTop(m_scene->userRoot(), false);
+        }
+        if(m_scene->mapImpl())
+        {
+            const bool mapOnTop = m_scene->mapImpl()->IsAlwasOnTop();
+            for(auto* child : m_scene->mapImpl()->Snapshot().children)
+            {
+                MatchAlwaysOnTop(child, mapOnTop);
+            }
+        }
+        SyncAlwaysOnTopOverlay();
+        if(m_scene->userRoot())
+        {
+            MatchNodeAbilities(m_scene->userRoot());
+            MatchVisualGroups(m_scene->userRoot());
+        }
     }
     else if(m_scene && m_scene->mainQtWindow() && m_scene->mainQtWindow()->mainView())
     {
@@ -940,6 +1491,10 @@ void MapRenderer::MatchMap(const MapBusinessState& state)
         m_appliedAtmosphere = false;
     }
     MatchAtmosphere(state.atmosphere && state.type != MAP_2D);
+    if(m_appliedAtmosphere)
+    {
+        m_appliedSunDir = vsg::dvec3(0.0, 0.0, 0.0);
+    }
 
     SyncGroup(mapGroup, state.children, m_worldGroup.get());
 }
@@ -960,11 +1515,34 @@ void MapRenderer::MatchAtmosphere(bool visible)
     if(!m_atmosphere)
     {
         m_atmosphere = CreateAtmosphereShell();
+        m_atmosphereColors = {};
+        m_atmosphereVertices = {};
+        class CaptureAtmosphere : public vsg::Visitor
+        {
+        public:
+            vsg::ref_ptr<vsg::vec4Array> colors;
+            vsg::ref_ptr<vsg::vec3Array> vertices;
+            void apply(vsg::VertexIndexDraw& draw) override
+            {
+                if(draw.arrays.size() >= 4)
+                {
+                    vertices = draw.arrays[0]->data->cast<vsg::vec3Array>();
+                    colors = draw.arrays[3]->data->cast<vsg::vec4Array>();
+                }
+            }
+        } capture;
+        if(m_atmosphere)
+        {
+            m_atmosphere->accept(capture);
+            m_atmosphereColors = capture.colors;
+            m_atmosphereVertices = capture.vertices;
+        }
     }
     if(m_atmosphere)
     {
         children.push_back(m_atmosphere);
         m_compileNeeded = true;
+        ApplyDepthWriteOff(m_atmosphere);
     }
 }
 
@@ -1041,11 +1619,19 @@ void MapRenderer::ApplyProjection(bool map2d, int width, int height)
     }
     else
     {
-        m_camera->projectionMatrix = vsg::Perspective::create(30.0, aspect, 100.0, 1.0e9);
+        m_camera->projectionMatrix = vsg::Perspective::create(30.0, aspect, 100.0, 2.0e11);
     }
     if(m_camera->viewportState)
     {
         m_camera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    }
+    if(m_skyCamera)
+    {
+        m_skyCamera->projectionMatrix = vsg::Perspective::create(30.0, aspect, 0.05, 2.0);
+        if(m_skyCamera->viewportState)
+        {
+            m_skyCamera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        }
     }
 }
 
@@ -1126,7 +1712,63 @@ void MapRenderer::UpdateViewDependent(double distance)
     for(auto& [node, sized] : m_screenSized)
     {
         const double radius = sized.pixels * MetersPerPixel(sized.ecef);
-        sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
+        vsg::dmat4 billboard;
+        if(m_camera)
+        {
+            if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+            {
+                auto zAxis = lookAt->eye - sized.ecef;
+                if(vsg::length(zAxis) < 1.0e-6)
+                {
+                    zAxis = vsg::dvec3(0.0, 0.0, 1.0);
+                }
+                zAxis = vsg::normalize(zAxis);
+                auto xAxis = vsg::cross(lookAt->up, zAxis);
+                if(vsg::length(xAxis) < 1.0e-6)
+                {
+                    xAxis = vsg::dvec3(1.0, 0.0, 0.0);
+                }
+                xAxis = vsg::normalize(xAxis);
+                const auto yAxis = vsg::normalize(vsg::cross(zAxis, xAxis));
+                billboard = vsg::dmat4(
+                    xAxis.x, xAxis.y, xAxis.z, 0.0,
+                    yAxis.x, yAxis.y, yAxis.z, 0.0,
+                    zAxis.x, zAxis.y, zAxis.z, 0.0,
+                    0.0, 0.0, 0.0, 1.0);
+            }
+        }
+        sized.transform->matrix = vsg::translate(sized.ecef) * billboard * vsg::scale(radius, radius, radius);
+    }
+    for(auto& sized : m_planetStars)
+    {
+        if(!sized.transform)
+        {
+            continue;
+        }
+        const double radius = sized.pixels * MetersPerPixel(sized.ecef);
+        vsg::dmat4 billboard;
+        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            auto zAxis = lookAt->eye - sized.ecef;
+            if(vsg::length(zAxis) < 1.0e-6)
+            {
+                zAxis = vsg::dvec3(0.0, 0.0, 1.0);
+            }
+            zAxis = vsg::normalize(zAxis);
+            auto xAxis = vsg::cross(lookAt->up, zAxis);
+            if(vsg::length(xAxis) < 1.0e-6)
+            {
+                xAxis = vsg::dvec3(1.0, 0.0, 0.0);
+            }
+            xAxis = vsg::normalize(xAxis);
+            const auto yAxis = vsg::normalize(vsg::cross(zAxis, xAxis));
+            billboard = vsg::dmat4(
+                xAxis.x, xAxis.y, xAxis.z, 0.0,
+                yAxis.x, yAxis.y, yAxis.z, 0.0,
+                zAxis.x, zAxis.y, zAxis.z, 0.0,
+                0.0, 0.0, 0.0, 1.0);
+        }
+        sized.transform->matrix = vsg::translate(sized.ecef) * billboard * vsg::scale(radius, radius, radius);
     }
 
     constexpr double kTanHalfFov = 0.2679491924311228;
@@ -1435,7 +2077,8 @@ vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
                                              const vsg::dvec3& dx,
                                              const vsg::dvec3& dy,
                                              vsg::ref_ptr<vsg::Data> texture,
-                                             const SceneColor& tint)
+                                             const SceneColor& tint,
+                                             bool emissive = false)
 {
     if(!texture)
     {
@@ -1452,7 +2095,7 @@ vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
     {
         return {};
     }
-    ApplyPbrMaterial(group, tint, 0.0f, 0.85f, false);
+    ApplyPbrMaterial(group, tint, 0.0f, 0.85f, emissive);
     vsg::GeometryInfo geom;
     geom.position = vsg::vec3(static_cast<float>(origin.x), static_cast<float>(origin.y), static_cast<float>(origin.z));
     geom.dx = vsg::vec3(static_cast<float>(dx.x), static_cast<float>(dx.y), static_cast<float>(dx.z));
@@ -1468,8 +2111,37 @@ vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
 bool UnsupportedModelExtension(const QString& path)
 {
     const QString suffix = QFileInfo(path).suffix().toLower();
-    return suffix == "osgt" || suffix == "osgb" || suffix == "osg" || suffix == "ive" ||
-           suffix == "flt" || suffix == "gltf" || suffix == "glb";
+    return suffix == "ive" || suffix == "flt";
+}
+
+QString FindOsgConv()
+{
+    const QStringList candidates{
+        QString::fromStdString(GetExePath()) + "osgconv.exe",
+        QString::fromStdString(GetExePath()) + "tools/osgconv.exe",
+        "E:/Code/Git/MJY/NewGL3/bin/osgconv.exe"
+    };
+    for(const auto& candidate : candidates)
+    {
+        if(QFileInfo::exists(candidate))
+        {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+bool ConvertModelWithOsgConv(const QString& source, const QString& dest)
+{
+    const QString tool = FindOsgConv();
+    if(tool.isEmpty() || !QFileInfo::exists(source))
+    {
+        return false;
+    }
+    QDir().mkpath(QFileInfo(dest).absolutePath());
+    QProcess process;
+    process.start(tool, {source, dest});
+    return process.waitForFinished(30000) && process.exitCode() == 0 && QFileInfo::exists(dest);
 }
 
 vsg::ref_ptr<vsg::Data> MakeTextValue(const std::string& utf8)
@@ -1524,7 +2196,17 @@ vsg::ref_ptr<vsg::Node> LoadReadableModel(const std::string& path)
     if(!loaded)
     {
         const QString stem = info.absolutePath() + "/" + info.completeBaseName();
-        const QStringList converted{stem + ".vsgt", stem + ".vsgb", stem + ".obj"};
+        QStringList converted{stem + ".vsgt", stem + ".vsgb", stem + ".gltf", stem + ".glb", stem + ".obj"};
+        const QString cacheObj = QString::fromStdString(GetExePath()) + "Cache/models/" + info.completeBaseName() + ".obj";
+        if(UnsupportedModelExtension(info.filePath()) || info.suffix().toLower() == "osg" ||
+           info.suffix().toLower() == "osgb" || info.suffix().toLower() == "osgt")
+        {
+            if(!QFileInfo::exists(cacheObj))
+            {
+                ConvertModelWithOsgConv(info.absoluteFilePath(), cacheObj);
+            }
+            converted.prepend(cacheObj);
+        }
         for(const auto& candidate : converted)
         {
             if(!QFileInfo::exists(candidate) || UnsupportedModelExtension(candidate))
@@ -1616,6 +2298,10 @@ class DistanceLod : public vsg::Inherit<vsg::Group, DistanceLod>
 public:
     vsg::dvec3 center;
     std::vector<float> levels;
+    bool screenPixel{false};
+    double boundRadius{1.0};
+    double viewportHeight{720.0};
+    double fovY{30.0};
 
     void traverse(vsg::RecordTraversal& visitor) const override
     {
@@ -1624,13 +2310,28 @@ public:
             return;
         }
         const vsg::dmat4& modelview = visitor.getState()->modelviewMatrixStack.top();
-        const double distance = vsg::length(modelview * center);
+        const double distance = std::max(1.0, vsg::length(modelview * center));
         size_t index = 0;
-        for(size_t i = 0; i < levels.size() && i + 1 < children.size(); ++i)
+        if(screenPixel)
         {
-            if(distance > levels[i])
+            const double halfFov = std::max(1.0e-4, fovY * 0.5 * 3.14159265358979323846 / 180.0);
+            const double pixels = boundRadius / distance * viewportHeight / std::tan(halfFov);
+            for(size_t i = 0; i < levels.size() && i + 1 < children.size(); ++i)
             {
-                index = i + 1;
+                if(pixels < levels[i])
+                {
+                    index = i + 1;
+                }
+            }
+        }
+        else
+        {
+            for(size_t i = 0; i < levels.size() && i + 1 < children.size(); ++i)
+            {
+                if(distance > levels[i])
+                {
+                    index = i + 1;
+                }
             }
         }
         children[std::min(index, children.size() - 1)]->accept(visitor);
@@ -1849,6 +2550,9 @@ void MapRenderer::MatchPlotNode(ISceneNode* node)
                 m_compileNeeded = true;
             }
             switcher->levels = lod->LevelsInfo();
+            switcher->screenPixel = lod->NodeChangeType() == ISceneLodGroup::NODE_SCREEN_PIXEL;
+            switcher->viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
+            switcher->fovY = 30.0;
             const bool compileBefore = m_compileNeeded;
             m_compileNeeded = false;
             SyncGroup(switcher, lod->Children(), nullptr);
@@ -1856,18 +2560,74 @@ void MapRenderer::MatchPlotNode(ISceneNode* node)
             {
                 MatchPlotNode(child);
             }
-            if(m_compileNeeded)
+            vsg::dvec3 sum;
+            int count = 0;
+            std::vector<vsg::dvec3> centers;
+            for(auto* child : lod->Children())
+            {
+                vsg::dvec3 center;
+                if(TrackCenter(child, center))
+                {
+                    centers.push_back(center);
+                    sum += center;
+                    ++count;
+                }
+            }
+            if(count > 0)
+            {
+                switcher->center = sum / static_cast<double>(count);
+                double radius = 1000.0;
+                for(const auto& center : centers)
+                {
+                    radius = std::max(radius, vsg::length(center - switcher->center));
+                }
+                switcher->boundRadius = radius;
+            }
+            else
             {
                 vsg::ComputeBounds bounds;
                 switcher->accept(bounds);
                 switcher->center = bounds.bounds.valid() ? (bounds.bounds.min + bounds.bounds.max) * 0.5 : vsg::dvec3();
+                if(bounds.bounds.valid())
+                {
+                    switcher->boundRadius = std::max(1.0, vsg::length(bounds.bounds.max - bounds.bounds.min) * 0.5);
+                }
             }
             m_compileNeeded = m_compileNeeded || compileBefore;
         }
     }
     else if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
     {
-        matchGroup(camera, camera->Children());
+        camera->Init();
+        if(auto* group = dynamic_cast<vsg::Group*>(camera->GetRealNode()))
+        {
+            vsg::Layer* layer = nullptr;
+            vsg::Group* content = nullptr;
+            if(!group->children.empty())
+            {
+                layer = group->children.front()->cast<vsg::Layer>();
+                if(layer)
+                {
+                    content = layer->child ? layer->child->cast<vsg::Group>() : nullptr;
+                }
+            }
+            if(!layer || !content || layer->binNumber != camera->RenderIndex())
+            {
+                auto contentRef = vsg::Group::create();
+                content = contentRef.get();
+                auto created = vsg::Layer::create(camera->RenderIndex(), 0.0, contentRef);
+                group->children.clear();
+                group->addChild(created);
+                layer = created.get();
+                m_compileNeeded = true;
+            }
+            SyncGroup(content, camera->Children(), nullptr);
+        }
+        for(auto* child : camera->Children())
+        {
+            MatchPlotNode(child);
+        }
+        m_appliedGroupState[camera] = camera->RenderIndex();
     }
     else if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
     {
@@ -1971,18 +2731,78 @@ void MapRenderer::MatchPlotNode(ISceneNode* node)
         visual->Init();
         if(auto* group = dynamic_cast<vsg::Group*>(visual->GetRealNode()))
         {
-            if(group->children.empty())
+            const auto view = visual->ViewPoint();
+            const int signature = static_cast<int>(view.stPos.dX * 1000.0) ^
+                                  static_cast<int>(view.stPos.dY * 1000.0) ^
+                                  static_cast<int>(view.fDistance) ^
+                                  static_cast<int>(visual->Fovy() * 10.0) ^
+                                  (visual->PosIsGeo() ? 1 : 0);
+            vsg::Node* keep = nullptr;
+            if(!group->children.empty() && m_appliedGroupState[visual] == signature)
             {
-                const auto view = visual->ViewPoint();
-                const auto ecef = visual->PosIsGeo() ? ToEcef(view.stPos) : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
-                const float distance = std::max(1000.0f, view.fDistance);
-                if(auto geom = CreateColorSphere(ecef, std::max(120000.0f, distance * 0.35f), SceneColor(1.0f, 0.85f, 0.1f, 0.55f)))
+                keep = group->children.front().get();
+            }
+            else
+            {
+                group->children.clear();
+                const bool geo = visual->PosIsGeo();
+                const auto eye = geo ? ToEcef(view.stPos) : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
+                const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
+                constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+                vsg::dvec3 look = eye;
+                vsg::dvec3 up(0.0, 0.0, 1.0);
+                auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
+                if(!polar)
                 {
-                    group->addChild(geom);
+                    polar = Math::CVector(0.0, 0.0, distance);
                 }
+                if(geo)
+                {
+                    const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
+                    const vsg::dvec3 offset(
+                        local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
+                        local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
+                        local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
+                    look = eye + offset;
+                    up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
+                }
+                else
+                {
+                    look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
+                }
+                auto forward = look - eye;
+                if(vsg::length(forward) < 1.0)
+                {
+                    forward = vsg::dvec3(0.0, 0.0, 1.0);
+                }
+                forward = vsg::normalize(forward);
+                auto right = vsg::cross(forward, up);
+                if(vsg::length(right) < 1.0e-6)
+                {
+                    right = vsg::dvec3(1.0, 0.0, 0.0);
+                }
+                right = vsg::normalize(right);
+                up = vsg::normalize(vsg::cross(right, forward));
+                const double halfH = distance * std::tan(std::max(1.0, visual->Fovy()) * 0.5 * kDeg2Rad);
+                const double halfW = halfH * std::max(0.1, visual->Aspect());
+                const vsg::dvec3 c0 = look - right * halfW + up * halfH;
+                const vsg::dvec3 c1 = look + right * halfW + up * halfH;
+                const vsg::dvec3 c2 = look + right * halfW - up * halfH;
+                const vsg::dvec3 c3 = look - right * halfW - up * halfH;
+                const SceneColor frustumColor(1.0f, 0.85f, 0.1f, 0.9f);
+                auto frustum = vsg::Group::create();
+                const float width = static_cast<float>(std::max(2000.0, distance * 0.01));
+                if(auto edge = CreateEcefRibbon({eye, c0}, width, frustumColor)) frustum->addChild(edge);
+                if(auto edge = CreateEcefRibbon({eye, c1}, width, frustumColor)) frustum->addChild(edge);
+                if(auto edge = CreateEcefRibbon({eye, c2}, width, frustumColor)) frustum->addChild(edge);
+                if(auto edge = CreateEcefRibbon({eye, c3}, width, frustumColor)) frustum->addChild(edge);
+                if(auto edge = CreateEcefRibbon({c0, c1, c2, c3, c0}, width, frustumColor)) frustum->addChild(edge);
+                group->addChild(frustum);
+                keep = frustum.get();
+                m_appliedGroupState[visual] = signature;
                 m_compileNeeded = true;
             }
-            SyncGroup(group, visual->Children(), group->children.empty() ? nullptr : group->children.front().get());
+            SyncGroup(group, visual->Children(), keep);
         }
         for(auto* child : visual->Children())
         {
@@ -2059,6 +2879,653 @@ void MapRenderer::MatchPlotNode(ISceneNode* node)
     }
 }
 
+void MapRenderer::ApplyAlwaysOnTop(vsg::Node* node, bool onTop)
+{
+    if(!node)
+    {
+        return;
+    }
+    ApplyAlwaysOnTopVisitor visitor(onTop);
+    node->accept(visitor);
+    if(visitor.changed)
+    {
+        m_compileNeeded = true;
+    }
+}
+
+void MapRenderer::MatchNodeAbilities(ISceneNode* node)
+{
+    if(!node)
+    {
+        return;
+    }
+    auto restorePlot = [this](ISceneNode* target)
+    {
+        if(auto* plot = dynamic_cast<CPlotNodeBase*>(target))
+        {
+            m_appliedPlotRevision.erase(plot);
+            RebuildPlot(plot);
+            m_appliedPlotRevision[plot] = plot->Revision();
+            m_compileNeeded = true;
+        }
+        else if(auto* osg = target ? target->AsOsgSceneNode() : nullptr)
+        {
+            ApplyPbrMaterial(osg->GetRealNode(), SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.08f, 0.55f, false);
+            m_compileNeeded = true;
+        }
+    };
+    if(auto* common = node->AsCommonSceneNode())
+    {
+        if(auto* store = NodeAbilityStore::Of(common))
+        {
+            if(auto* flash = store->Flash())
+            {
+                const bool active = flash->IsFlash();
+                const int frequency = flash->GetFlashFreq();
+                bool flashOn = false;
+                if(active)
+                {
+                    if(frequency <= 0)
+                    {
+                        flashOn = true;
+                    }
+                    else
+                    {
+                        auto start = m_flashStartTime.find(node);
+                        const float now = std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                        if(start == m_flashStartTime.end())
+                        {
+                            start = m_flashStartTime.emplace(node, now).first;
+                        }
+                        const float interval = 1.0f / static_cast<float>(std::min(60, frequency));
+                        const float duration = 0.5f * interval;
+                        flashOn = std::fmod(now - start->second, interval) < duration;
+                    }
+                }
+                const int phase = flashOn ? 1 : 0;
+                const auto applied = m_appliedFlashPhase.find(node);
+                if(applied == m_appliedFlashPhase.end() || applied->second != phase)
+                {
+                    if(flashOn)
+                    {
+                        if(auto* osg = node->AsOsgSceneNode())
+                        {
+                            ApplyPlotTint(osg->GetRealNode(), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
+                            m_compileNeeded = true;
+                        }
+                    }
+                    else if(applied != m_appliedFlashPhase.end())
+                    {
+                        restorePlot(node);
+                    }
+                    m_appliedFlashPhase[node] = phase;
+                }
+                else if(flashOn)
+                {
+                    if(auto* osg = node->AsOsgSceneNode())
+                    {
+                        ApplyPlotTint(osg->GetRealNode(), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
+                    }
+                }
+            }
+            else if(m_appliedFlashPhase.erase(node) > 0)
+            {
+                restorePlot(node);
+                m_flashStartTime.erase(node);
+            }
+        }
+    }
+    auto matchChildren = [this](const std::vector<ISceneNode*>& children)
+    {
+        for(auto* child : children)
+        {
+            MatchNodeAbilities(child);
+        }
+    };
+    if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { matchChildren(mapNode->Snapshot().children); return; }
+    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { matchChildren(group->Children()); return; }
+    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node)) { matchChildren(flash->Children()); return; }
+    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node)) { matchChildren(scale->Children()); return; }
+    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node)) { matchChildren(lod->Children()); return; }
+    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node)) { matchChildren(camera->Children()); return; }
+    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node)) { matchChildren(attitude->Children()); return; }
+    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node)) { matchChildren(screen->Children()); return; }
+    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { matchChildren(visual->Children()); return; }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node)) { matchChildren(satellite->Children()); return; }
+    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { matchChildren(env->Children()); return; }
+    if(auto* location = dynamic_cast<CMapLocationImpl*>(node)) { MatchNodeAbilities(location->SceneNode()); }
+    if(auto* point = dynamic_cast<CMapPointImpl*>(node)) { MatchNodeAbilities(point->DrawPoint()); }
+    if(auto* line = dynamic_cast<CMapLineImpl*>(node)) { MatchNodeAbilities(line->DrawLine()); }
+    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node)) { MatchNodeAbilities(polygon->DrawPolygon()); }
+    if(auto* polygon3d = dynamic_cast<CMapPolygon3DImpl*>(node)) { MatchNodeAbilities(polygon3d->DrawPolygon()); }
+}
+
+void MapRenderer::MatchVisualGroups(ISceneNode* node)
+{
+    if(!node)
+    {
+        return;
+    }
+    std::unordered_set<ISceneNode*> tinted;
+    std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
+    {
+        if(!current)
+        {
+            return;
+        }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current))
+        {
+            const auto view = visual->ViewPoint();
+            const auto eye = visual->PosIsGeo() ? ToEcef(view.stPos) : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
+            const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
+            constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+            vsg::dvec3 look = eye;
+            vsg::dvec3 up(0.0, 0.0, 1.0);
+            auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
+            if(!polar)
+            {
+                polar = Math::CVector(0.0, 0.0, distance);
+            }
+            if(visual->PosIsGeo())
+            {
+                const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
+                const vsg::dvec3 offset(
+                    local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
+                    local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
+                    local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
+                look = eye + offset;
+                up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
+            }
+            else
+            {
+                look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
+            }
+            m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
+                                  std::max(1.0, distance * 1.0e-4),
+                                  distance + 2.0 * GeoMath::SemiMajorAxis());
+            for(auto* child : visual->Children())
+            {
+                vsg::dvec3 target;
+                bool haveTarget = false;
+                if(auto* point = dynamic_cast<CMapPointImpl*>(child); point && point->DrawPoint() && point->DrawPoint()->GetCount() > 0)
+                {
+                    target = ToEcef(point->DrawPoint()->Position());
+                    haveTarget = true;
+                }
+                else if(auto* drawPoint = dynamic_cast<CPointImpl*>(child); drawPoint && drawPoint->GetCount() > 0)
+                {
+                    target = ToEcef(drawPoint->Position());
+                    haveTarget = true;
+                }
+                else if(auto* location = dynamic_cast<CMapLocationImpl*>(child))
+                {
+                    target = ToEcef(location->GeoPos());
+                    haveTarget = true;
+                }
+                else
+                {
+                    haveTarget = TrackCenter(child, target);
+                }
+                if(!haveTarget)
+                {
+                    continue;
+                }
+                const auto delta = target - eye;
+                const double range = vsg::length(delta);
+                bool visible = range > 1.0;
+                if(visible)
+                {
+                    const auto found = m_visualDepthMaps.find(visual);
+                    if(found != m_visualDepthMaps.end() && found->second.size() == VisualDepthPass::kSize * VisualDepthPass::kSize)
+                    {
+                        float depth = 0.0f;
+                        float u = 0.0f;
+                        float v = 0.0f;
+                        if(!m_visualDepth.Sample(target, depth, u, v))
+                        {
+                            visible = false;
+                        }
+                        else
+                        {
+                            const int px = std::clamp(static_cast<int>(u * VisualDepthPass::kSize), 0, static_cast<int>(VisualDepthPass::kSize) - 1);
+                            const int py = std::clamp(static_cast<int>(v * VisualDepthPass::kSize), 0, static_cast<int>(VisualDepthPass::kSize) - 1);
+                            const float sceneDepth = found->second[static_cast<std::size_t>(py) * VisualDepthPass::kSize + static_cast<std::size_t>(px)];
+                            visible = depth + std::max(1.0e-7f, sceneDepth * 0.02f) >= sceneDepth;
+                        }
+                    }
+                    else
+                    {
+                        auto hit = GeoMath::IntersectEllipsoid(eye, vsg::normalize(delta));
+                        visible = !hit || range <= vsg::length(*hit - eye) + 25.0;
+                    }
+                }
+                const SceneColor color = visible ? SceneColor(0.1f, 0.95f, 0.2f, 1.0f) : SceneColor(0.95f, 0.15f, 0.1f, 1.0f);
+                if(auto* osg = child->AsOsgSceneNode())
+                {
+                    ApplyPlotTint(osg->GetRealNode(), color, 0.05f, 0.45f, true, m_compileNeeded);
+                    tinted.insert(child);
+                }
+                if(auto* point = dynamic_cast<CMapPointImpl*>(child); point && point->DrawPoint())
+                {
+                    if(auto* osg = point->DrawPoint()->AsOsgSceneNode())
+                    {
+                        ApplyPlotTint(osg->GetRealNode(), color, 0.05f, 0.45f, true, m_compileNeeded);
+                        tinted.insert(point->DrawPoint());
+                    }
+                }
+                m_appliedVisualTint[child] = visible ? 1 : 0;
+            }
+        }
+        if(auto* mapNode = dynamic_cast<CMapImpl*>(current)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
+        if(auto* group = dynamic_cast<CSceneGroupImpl*>(current)) { for(auto* child : group->Children()) collect(child); }
+        if(auto* flash = dynamic_cast<CFlashGroupImpl*>(current)) { for(auto* child : flash->Children()) collect(child); }
+        if(auto* scale = dynamic_cast<CScaleGroupImpl*>(current)) { for(auto* child : scale->Children()) collect(child); }
+        if(auto* lod = dynamic_cast<CLodGroupImpl*>(current)) { for(auto* child : lod->Children()) collect(child); }
+        if(auto* camera = dynamic_cast<CCameraGroupImpl*>(current)) { for(auto* child : camera->Children()) collect(child); }
+        if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(current)) { for(auto* child : attitude->Children()) collect(child); }
+        if(auto* screen = dynamic_cast<CScreenGroupImpl*>(current)) { for(auto* child : screen->Children()) collect(child); }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current)) { for(auto* child : visual->Children()) collect(child); }
+        if(auto* satellite = dynamic_cast<CSatelliteImpl*>(current)) { for(auto* child : satellite->Children()) collect(child); }
+        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(current)) { for(auto* child : env->Children()) collect(child); }
+        if(auto* location = dynamic_cast<CMapLocationImpl*>(current)) { collect(location->SceneNode()); }
+    };
+    collect(node);
+    for(auto it = m_appliedVisualTint.begin(); it != m_appliedVisualTint.end();)
+    {
+        if(tinted.find(it->first) == tinted.end())
+        {
+            if(auto* point = dynamic_cast<CMapPointImpl*>(it->first); point && point->DrawPoint())
+            {
+                auto* plot = point->DrawPoint();
+                m_appliedPlotRevision.erase(plot);
+                RebuildPlot(plot);
+                m_appliedPlotRevision[plot] = plot->Revision();
+                m_compileNeeded = true;
+            }
+            else if(auto* plot = dynamic_cast<CPlotNodeBase*>(it->first))
+            {
+                m_appliedPlotRevision.erase(plot);
+                RebuildPlot(plot);
+                m_appliedPlotRevision[plot] = plot->Revision();
+                m_compileNeeded = true;
+            }
+            it = m_appliedVisualTint.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void MapRenderer::MatchCameraClip(ISceneNode* node, double& nearest, double& farthest)
+{
+    if(!node || !m_camera)
+    {
+        return;
+    }
+    if(auto* cameraGroup = dynamic_cast<CCameraGroupImpl*>(node))
+    {
+        cameraGroup->Init();
+        if(auto* real = cameraGroup->GetRealNode())
+        {
+            vsg::ComputeBounds bounds;
+            real->accept(bounds);
+            if(bounds.bounds.valid())
+            {
+                if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+                {
+                    const auto eye = lookAt->eye;
+                    const vsg::dvec3 corners[8] = {
+                        {bounds.bounds.min.x, bounds.bounds.min.y, bounds.bounds.min.z},
+                        {bounds.bounds.min.x, bounds.bounds.min.y, bounds.bounds.max.z},
+                        {bounds.bounds.min.x, bounds.bounds.max.y, bounds.bounds.min.z},
+                        {bounds.bounds.min.x, bounds.bounds.max.y, bounds.bounds.max.z},
+                        {bounds.bounds.max.x, bounds.bounds.min.y, bounds.bounds.min.z},
+                        {bounds.bounds.max.x, bounds.bounds.min.y, bounds.bounds.max.z},
+                        {bounds.bounds.max.x, bounds.bounds.max.y, bounds.bounds.min.z},
+                        {bounds.bounds.max.x, bounds.bounds.max.y, bounds.bounds.max.z}
+                    };
+                    for(const auto& corner : corners)
+                    {
+                        const double distance = vsg::length(corner - eye);
+                        nearest = std::min(nearest, distance);
+                        farthest = std::max(farthest, distance);
+                    }
+                }
+            }
+        }
+        for(auto* child : cameraGroup->Children())
+        {
+            MatchCameraClip(child, nearest, farthest);
+        }
+        return;
+    }
+    if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { for(auto* child : mapNode->Snapshot().children) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { for(auto* child : group->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node)) { for(auto* child : flash->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node)) { for(auto* child : scale->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node)) { for(auto* child : lod->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node)) { for(auto* child : attitude->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node)) { for(auto* child : screen->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { for(auto* child : visual->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node)) { for(auto* child : satellite->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { for(auto* child : env->Children()) MatchCameraClip(child, nearest, farthest); return; }
+    if(auto* location = dynamic_cast<CMapLocationImpl*>(node)) { MatchCameraClip(location->SceneNode(), nearest, farthest); }
+}
+
+void MapRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
+{
+    if(!node)
+    {
+        return;
+    }
+    bool onTop = inherited;
+    if(auto* common = node->AsCommonSceneNode())
+    {
+        onTop = onTop || common->IsAlwasOnTop();
+    }
+    if(auto* osg = node->AsOsgSceneNode())
+    {
+        osg->Init();
+        ApplyAlwaysOnTop(osg->GetRealNode(), onTop);
+    }
+    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
+    {
+        for(auto* child : group->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
+    {
+        for(auto* child : flash->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
+    {
+        for(auto* child : scale->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
+    {
+        for(auto* child : lod->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
+    {
+        for(auto* child : camera->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
+    {
+        for(auto* child : attitude->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
+    {
+        for(auto* child : screen->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
+    {
+        for(auto* child : visual->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
+    {
+        for(auto* child : satellite->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
+    {
+        for(auto* child : env->Children())
+        {
+            MatchAlwaysOnTop(child, onTop);
+        }
+        return;
+    }
+    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
+    {
+        MatchAlwaysOnTop(location->SceneNode(), onTop);
+    }
+    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
+    {
+        MatchAlwaysOnTop(point->DrawPoint(), onTop);
+    }
+    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
+    {
+        MatchAlwaysOnTop(line->DrawLine(), onTop);
+    }
+    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
+    {
+        MatchAlwaysOnTop(polygon->DrawPolygon(), onTop);
+    }
+    if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
+    {
+        MatchAlwaysOnTop(mapPolygon3d->DrawPolygon(), onTop);
+    }
+}
+
+void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
+{
+    if(!node || !m_onTopRoot)
+    {
+        return;
+    }
+    bool onTop = inherited;
+    if(auto* common = node->AsCommonSceneNode())
+    {
+        onTop = onTop || common->IsAlwasOnTop();
+    }
+    if(onTop && !inherited)
+    {
+        if(auto* osg = node->AsOsgSceneNode())
+        {
+            osg->Init();
+            if(auto* real = osg->GetRealNode())
+            {
+                m_onTopRoot->addChild(vsg::ref_ptr<vsg::Node>(real));
+            }
+        }
+        return;
+    }
+    auto collectChildren = [this, onTop](const std::vector<ISceneNode*>& children)
+    {
+        for(auto* child : children)
+        {
+            CollectAlwaysOnTop(child, onTop);
+        }
+    };
+    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
+    {
+        collectChildren(group->Children());
+        return;
+    }
+    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
+    {
+        collectChildren(flash->Children());
+        return;
+    }
+    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
+    {
+        collectChildren(scale->Children());
+        return;
+    }
+    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
+    {
+        collectChildren(lod->Children());
+        return;
+    }
+    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
+    {
+        collectChildren(camera->Children());
+        return;
+    }
+    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
+    {
+        collectChildren(attitude->Children());
+        return;
+    }
+    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
+    {
+        collectChildren(screen->Children());
+        return;
+    }
+    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
+    {
+        collectChildren(visual->Children());
+        return;
+    }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
+    {
+        collectChildren(satellite->Children());
+        return;
+    }
+    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
+    {
+        collectChildren(env->Children());
+        return;
+    }
+    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
+    {
+        CollectAlwaysOnTop(location->SceneNode(), onTop);
+    }
+    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
+    {
+        CollectAlwaysOnTop(point->DrawPoint(), onTop);
+    }
+    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
+    {
+        CollectAlwaysOnTop(line->DrawLine(), onTop);
+    }
+    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
+    {
+        CollectAlwaysOnTop(polygon->DrawPolygon(), onTop);
+    }
+    if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
+    {
+        CollectAlwaysOnTop(mapPolygon3d->DrawPolygon(), onTop);
+    }
+}
+
+void MapRenderer::SyncAlwaysOnTopOverlay()
+{
+    if(!m_sceneRoot || !m_onTopRoot)
+    {
+        return;
+    }
+    vsg::Group::Children previous = m_onTopRoot->children;
+    m_onTopRoot->children.clear();
+    if(m_scene && m_scene->mapImpl())
+    {
+        for(auto* child : m_scene->mapImpl()->Snapshot().children)
+        {
+            CollectAlwaysOnTop(child, false);
+        }
+    }
+    if(m_scene && m_scene->userRoot())
+    {
+        CollectAlwaysOnTop(m_scene->userRoot(), false);
+    }
+    auto& roots = m_sceneRoot->children;
+    if(roots.empty() || roots.back() != m_onTopRoot)
+    {
+        roots.erase(std::remove(roots.begin(), roots.end(), m_onTopRoot), roots.end());
+        roots.push_back(m_onTopRoot);
+        m_compileNeeded = true;
+    }
+    if(previous != m_onTopRoot->children)
+    {
+        m_compileNeeded = true;
+    }
+}
+
+bool MapRenderer::TrackCenter(ISceneNode* node, vsg::dvec3& center) const
+{
+    if(!node)
+    {
+        return false;
+    }
+    auto boundsOf = [](ISceneNode* target, vsg::dvec3& out) -> bool
+    {
+        auto* osg = target ? target->AsOsgSceneNode() : nullptr;
+        if(!osg)
+        {
+            return false;
+        }
+        osg->Init();
+        auto* real = osg->GetRealNode();
+        if(!real)
+        {
+            return false;
+        }
+        vsg::ComputeBounds bounds;
+        real->accept(bounds);
+        if(!bounds.bounds.valid())
+        {
+            return false;
+        }
+        out = (bounds.bounds.min + bounds.bounds.max) * 0.5;
+        return true;
+    };
+    if(boundsOf(node, center))
+    {
+        return true;
+    }
+    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
+    {
+        return boundsOf(point->DrawPoint(), center);
+    }
+    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
+    {
+        return boundsOf(line->DrawLine(), center);
+    }
+    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
+    {
+        return boundsOf(polygon->DrawPolygon(), center);
+    }
+    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
+    {
+        return TrackCenter(location->SceneNode(), center);
+    }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
+    {
+        if(satellite->HasPosition())
+        {
+            const auto pos = satellite->CurrentPosition();
+            center = vsg::dvec3(pos.x, pos.y, pos.z);
+            return true;
+        }
+    }
+    return false;
+}
+
 void MapRenderer::RebuildPlot(CPlotNodeBase* node)
 {
     auto* group = node ? dynamic_cast<vsg::Group*>(node->GetRealNode()) : nullptr;
@@ -2073,7 +3540,16 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     {
         if(point->GetCount() > 0)
         {
-            if(auto geom = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), 1.0f, point->DrawColor()))
+            vsg::ref_ptr<vsg::Node> geom;
+            if(auto texture = CreateRgbaTexture(LoadPicture(point->Image())))
+            {
+                geom = CreatePbrTexturedQuad(vsg::dvec3(-1.0, -1.0, 0.0), vsg::dvec3(2.0, 0.0, 0.0), vsg::dvec3(0.0, 2.0, 0.0), texture, point->DrawColor(), true);
+            }
+            if(!geom)
+            {
+                geom = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), 1.0f, point->DrawColor());
+            }
+            if(geom)
             {
                 ScreenSizedNode sized;
                 sized.transform = vsg::MatrixTransform::create();
@@ -2163,6 +3639,11 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
                 right.dX = std::max(right.dX, sample.dX);
                 right.dY = std::min(right.dY, sample.dY);
             }
+        }
+        if(auto mesh = CreateCoverMesh(info, cover->MinColor(), cover->MaxColor()))
+        {
+            group->addChild(mesh);
+            return;
         }
         ScenePos rightUp = right; rightUp.dX = right.dX; rightUp.dY = left.dY; rightUp.dZ = left.dZ;
         ScenePos leftDown = left; leftDown.dX = left.dX; leftDown.dY = right.dY; leftDown.dZ = right.dZ;
@@ -2277,9 +3758,16 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
         }
         else
         {
-            const float radius = dynamic_cast<CEllipsoidSensorImpl*>(node) ?
-                static_cast<float>(std::max(1.0, dynamic_cast<CEllipsoidSensorImpl*>(node)->Equator())) : distance;
-            if(auto geom = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), radius, color))
+            if(auto* ellipsoid = dynamic_cast<CEllipsoidSensorImpl*>(node))
+            {
+                const double equator = std::max(1.0, ellipsoid->Equator());
+                const double polar = std::max(1.0, ellipsoid->Polar() > 0.0 ? ellipsoid->Polar() : equator);
+                if(auto geom = CreateTexturedEllipsoid(equator, polar, CreateRgbaTexture(LoadPicture(ellipsoid->Image())), color))
+                {
+                    group->addChild(geom);
+                }
+            }
+            else if(auto geom = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), distance, color))
             {
                 group->addChild(geom);
             }
@@ -2413,28 +3901,33 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
         && env && env->IsVisible()
         && background && background->IsVisible();
 
-    vsg::dvec3 eye(0.0, 0.0, 0.0);
-    if(m_camera)
+    m_skyTransform->matrix = vsg::dmat4(1.0);
+
+    auto hasTransform = [&]()
     {
-        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        for(const auto& child : m_skyRoot->children)
         {
-            eye = lookAt->eye;
+            if(child == m_skyTransform)
+            {
+                return true;
+            }
         }
-    }
-    m_skyTransform->matrix = vsg::translate(eye);
+        return false;
+    };
 
     if(!visible)
     {
-        if(!m_skyRoot->children.empty())
+        if(hasTransform())
         {
-            m_skyRoot->children.clear();
+            auto& children = m_skyRoot->children;
+            children.erase(std::remove(children.begin(), children.end(), m_skyTransform), children.end());
             m_compileNeeded = true;
         }
         m_appliedSkyVisible = false;
         return;
     }
 
-    if(m_skyRoot->children.empty())
+    if(!hasTransform())
     {
         m_skyRoot->addChild(m_skyTransform);
     }
@@ -2447,6 +3940,8 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
     const int maxMag = background->MaxVisibleMagnitude();
     const bool milkyway = background->MilkywayVisible();
     const bool constellation = background->ConstellationLinesVisible();
+    const bool starNames = background->StarNamesVisible() || background->ConstellationNamesVisible();
+    const bool boundaries = background->BoundariesVisible();
     const double mjd = m_scene->mapImpl()->getSimulationTime() > 1.0
         ? m_scene->mapImpl()->getSimulationTime()
         : CurrentSkyMjd();
@@ -2454,21 +3949,27 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
         || m_appliedSkyMagnitude != maxMag
         || m_appliedSkyMilkyway != milkyway
         || m_appliedSkyConstellation != constellation
+        || m_appliedSkyNames != starNames
+        || m_appliedSkyBoundaries != boundaries
         || std::abs(m_appliedSkyMjd - mjd) > 1.0 / 1440.0
+        || m_appliedSkyHeight != m_appliedHeight
         || m_skyTransform->children.empty();
     if(rebuild)
     {
-        RebuildSky(maxMag, milkyway, constellation, mjd);
+        RebuildSky(maxMag, milkyway, constellation, starNames, boundaries, mjd);
         m_appliedSkyMagnitude = maxMag;
         m_appliedSkyMilkyway = milkyway;
         m_appliedSkyConstellation = constellation;
+        m_appliedSkyNames = starNames;
+        m_appliedSkyBoundaries = boundaries;
         m_appliedSkyMjd = mjd;
+        m_appliedSkyHeight = m_appliedHeight;
         m_compileNeeded = true;
     }
     m_appliedSkyVisible = true;
 }
 
-void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, double mjd)
+void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, bool starNames, bool boundaries, double mjd)
 {
     if(!m_skyTransform)
     {
@@ -2497,6 +3998,7 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
     }
 
     constexpr double kSkyRadius = 4.0e8;
+    const double pixelAngle = 2.0 * 0.2679491924311228 / static_cast<double>(std::max(1, m_appliedHeight));
     if(milkyway)
     {
         if(auto node = CreateMilkywaySphere(kSkyRadius * 0.995, rotation))
@@ -2518,7 +4020,8 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
         dirs.push_back(RotateJ2000(star.j2000, rotation));
         const float brightness = std::clamp((static_cast<float>(maxMagnitude) + 1.5f - star.mag) / (static_cast<float>(maxMagnitude) + 2.5f), 0.25f, 1.0f);
         colors.push_back(vsg::vec4(star.color.r * brightness, star.color.g * brightness, star.color.b * brightness, 1.0f));
-        sizes.push_back(0.00045f + 0.00085f * brightness);
+        const float halfPixels = 0.7f + 1.4f * brightness;
+        sizes.push_back(static_cast<float>(static_cast<double>(halfPixels) * pixelAngle));
     }
     if(auto stars = CreateStarQuads(dirs, colors, sizes, kSkyRadius * 0.98))
     {
@@ -2539,10 +4042,387 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
             }
             segments.emplace_back(RotateJ2000(a->second, rotation), RotateJ2000(b->second, rotation));
         }
-        if(auto lines = CreateSkyLines(segments, kSkyRadius * 0.985))
+        const double lineHalfWidth = kSkyRadius * 0.0016 * (757.0 / static_cast<double>(std::max(1, m_appliedHeight)));
+        if(auto lines = CreateSkyLines(segments, kSkyRadius * 0.985, lineHalfWidth))
         {
             m_skyTransform->addChild(lines);
         }
+    }
+
+    if(boundaries)
+    {
+        std::vector<std::pair<vsg::dvec3, vsg::dvec3>> segments;
+        for(const auto& strip : m_starCatalog.Boundaries())
+        {
+            for(std::size_t i = 1; i < strip.j2000.size(); ++i)
+            {
+                segments.emplace_back(RotateJ2000(strip.j2000[i - 1], rotation), RotateJ2000(strip.j2000[i], rotation));
+            }
+        }
+        const double lineHalfWidth = kSkyRadius * 0.0011 * (757.0 / static_cast<double>(std::max(1, m_appliedHeight)));
+        if(auto lines = CreateSkyLines(segments, kSkyRadius * 0.982, lineHalfWidth, vsg::vec4(0.8f, 0.3f, 0.3f, 0.8f)))
+        {
+            m_skyTransform->addChild(lines);
+        }
+    }
+    (void)starNames;
+    ApplyDepthWriteOff(m_skyTransform);
+}
+
+bool MapRenderer::ProjectSkyToHud(const vsg::dvec3& ecefDir, float& hudX, float& hudY) const
+{
+    if(!m_camera || !m_camera->viewMatrix.cast<vsg::LookAt>())
+    {
+        return false;
+    }
+    const auto eye = m_camera->viewMatrix.cast<vsg::LookAt>()->eye;
+    const auto dir = vsg::normalize(ecefDir);
+    return ProjectEcefToHud(eye + dir * 1.0e7, hudX, hudY);
+}
+
+void MapRenderer::MatchLighting(const MapBusinessState& map)
+{
+    if(!m_sunLight || !m_ambient || !m_scene || !m_scene->mapImpl())
+    {
+        return;
+    }
+    const auto sun = m_scene->mapImpl()->GetSpaceEnv()->GetSunPos();
+    vsg::dvec3 sunEcef(sun.GetX(), sun.GetY(), sun.GetZ());
+    if(vsg::length(sunEcef) < 1.0)
+    {
+        sunEcef = vsg::dvec3(-0.4, -0.3, -0.8);
+    }
+    const auto dir = vsg::normalize(-sunEcef);
+    if(vsg::length(dir - m_appliedSunDir) > 1.0e-4)
+    {
+        m_sunLight->direction = dir;
+        m_appliedSunDir = dir;
+    }
+    const auto night = map.nightColor;
+    if(night.fR != m_appliedNightColor.fR || night.fG != m_appliedNightColor.fG ||
+       night.fB != m_appliedNightColor.fB || night.fA != m_appliedNightColor.fA)
+    {
+        m_ambient->intensity = std::clamp(0.15f + 0.55f * (night.fR + night.fG + night.fB) / 3.0f, 0.08f, 0.85f);
+        m_appliedNightColor = night;
+    }
+}
+
+void MapRenderer::MatchAtmosphereShading()
+{
+    if(!m_appliedAtmosphere || !m_atmosphereColors || !m_atmosphereVertices || !m_scene || !m_scene->mapImpl())
+    {
+        return;
+    }
+    const auto sun = m_scene->mapImpl()->GetSpaceEnv()->GetSunPos();
+    const auto light = vsg::normalize(vsg::dvec3(sun.GetX(), sun.GetY(), sun.GetZ()));
+    vsg::dvec3 eye(0.0, -2.0e7, 0.0);
+    if(m_camera)
+    {
+        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            eye = lookAt->eye;
+        }
+    }
+    const uint32_t count = std::min(m_atmosphereColors->size(), m_atmosphereVertices->size());
+    for(uint32_t i = 0; i < count; ++i)
+    {
+        const auto pos = vsg::dvec3((*m_atmosphereVertices)[i].x, (*m_atmosphereVertices)[i].y, (*m_atmosphereVertices)[i].z);
+        const auto normal = vsg::normalize(pos);
+        const auto view = vsg::normalize(pos - eye);
+        const double mu = std::clamp(vsg::dot(normal, light), -1.0, 1.0);
+        const double limb = std::pow(1.0 - std::abs(vsg::dot(view, normal)), 1.6);
+        const double day = std::clamp(0.18 + 0.82 * std::max(0.0, mu), 0.0, 1.0);
+        const double sunset = std::clamp(1.0 - std::abs(mu) * 2.2, 0.0, 1.0);
+        const float r = static_cast<float>(std::clamp(0.18 * day + 0.55 * limb + 0.45 * sunset, 0.0, 1.0));
+        const float g = static_cast<float>(std::clamp(0.38 * day + 0.62 * limb + 0.22 * sunset, 0.0, 1.0));
+        const float b = static_cast<float>(std::clamp(0.85 * day + 0.95 * limb + 0.12 * sunset, 0.0, 1.0));
+        const float a = static_cast<float>(std::clamp(0.10 + 0.42 * limb + 0.18 * day, 0.08, 0.72));
+        (*m_atmosphereColors)[i] = vsg::vec4(r, g, b, a);
+    }
+    m_atmosphereColors->dirty();
+}
+
+void MapRenderer::MatchPlanets(const MapBusinessState& map)
+{
+    if(!m_planetRoot || !m_scene || !m_scene->mapImpl())
+    {
+        return;
+    }
+    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
+    auto* background = env ? env->BackgroundImpl() : nullptr;
+    const bool visible = map.type != MAP_2D && env && env->IsVisible() && background && background->IsVisible();
+    if(!visible)
+    {
+        if(!m_planetRoot->children.empty())
+        {
+            m_planetRoot->children.clear();
+            m_planetStars.clear();
+            m_appliedPlanetLod = -1;
+            m_compileNeeded = true;
+        }
+        return;
+    }
+    const double mjd = m_scene->mapImpl()->getSimulationTime() > 1.0
+        ? m_scene->mapImpl()->getSimulationTime()
+        : CurrentSkyMjd();
+    const auto positions = background->PlanetPositions();
+    if(positions.size() < 11)
+    {
+        return;
+    }
+    Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+    const Math::CMatrix custom = background->BackgroundMatrix();
+    if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
+    {
+        rotation = custom;
+    }
+
+    struct PlanetDraw
+    {
+        int index;
+        const char* texture;
+        double equator;
+        double polar;
+        SceneColor color;
+    };
+    const PlanetDraw planets[] = {
+        {0, "Space/pixmaps/mercury.png", 2439700.0, 2439700.0, SceneColor(0.90f, 0.80f, 0.80f, 1.0f)},
+        {1, "Space/pixmaps/venus.png", 6051800.0, 6051800.0, SceneColor(1.00f, 1.00f, 0.80f, 1.0f)},
+        {3, "Space/pixmaps/mars.png", 3396200.0, 3376200.0, SceneColor(1.00f, 0.84f, 0.68f, 1.0f)},
+        {4, "Space/pixmaps/jupiter.png", 71492000.0, 66854000.0, SceneColor(0.80f, 0.90f, 1.00f, 1.0f)},
+        {5, "Space/pixmaps/saturn.png", 60268000.0, 54364000.0, SceneColor(1.00f, 1.00f, 0.85f, 1.0f)},
+        {6, "Space/pixmaps/uranus.png", 25559000.0, 24973000.0, SceneColor(0.75f, 0.95f, 1.00f, 1.0f)},
+        {7, "Space/pixmaps/neptune.png", 24764000.0, 24341000.0, SceneColor(0.75f, 0.75f, 1.00f, 1.0f)},
+        {8, "Space/pixmaps/pluto.png", 1195000.0, 1195000.0, SceneColor(1.00f, 1.00f, 1.00f, 1.0f)},
+        {9, "Space/pixmaps/moon.png", 1738200.0, 1737400.0, SceneColor(1.00f, 1.00f, 1.00f, 1.0f)}
+    };
+
+    vsg::dvec3 eye;
+    if(m_camera)
+    {
+        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            eye = lookAt->eye;
+        }
+    }
+    constexpr double kTanHalfFov = 0.2679491924311228;
+    const double viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
+    int lodMask = 0;
+    constexpr double kDisplayCap = 8.0e8;
+    for(int i = 0; i < 9; ++i)
+    {
+        const auto& planet = planets[i];
+        const auto& j2000 = positions[static_cast<std::size_t>(planet.index)];
+        const Math::CVector ecef = j2000 * rotation;
+        vsg::dvec3 pos(ecef.GetX(), ecef.GetY(), ecef.GetZ());
+        const double distance = vsg::length(pos);
+        if(distance < 1.0)
+        {
+            continue;
+        }
+        const double display = std::min(distance, kDisplayCap);
+        const double scale = display / distance;
+        pos = vsg::normalize(pos) * display;
+        const double range = std::max(1.0, vsg::length(pos - eye));
+        const double pixels = planet.equator * scale / range * viewportHeight / kTanHalfFov;
+        if(pixels >= 20.0)
+        {
+            lodMask |= (1 << i);
+        }
+    }
+    if(std::abs(m_appliedPlanetMjd - mjd) < 1.0 / 1440.0 && lodMask == m_appliedPlanetLod && !m_planetRoot->children.empty())
+    {
+        return;
+    }
+
+    m_planetRoot->children.clear();
+    m_planetStars.clear();
+    auto starTexture = CreateRgbaTexture(LoadPicture("Space/pixmaps/star.png"));
+    for(int i = 0; i < 9; ++i)
+    {
+        const auto& planet = planets[i];
+        const auto& j2000 = positions[static_cast<std::size_t>(planet.index)];
+        const Math::CVector ecef = j2000 * rotation;
+        vsg::dvec3 pos(ecef.GetX(), ecef.GetY(), ecef.GetZ());
+        const double distance = vsg::length(pos);
+        if(distance < 1.0)
+        {
+            continue;
+        }
+        const double display = std::min(distance, kDisplayCap);
+        const double scale = display / distance;
+        pos = vsg::normalize(pos) * display;
+        auto transform = vsg::MatrixTransform::create();
+        transform->matrix = vsg::translate(pos);
+        const bool useBody = (lodMask & (1 << i)) != 0;
+        auto texture = CreateRgbaTexture(LoadPicture(planet.texture));
+        if(useBody)
+        {
+            if(auto body = CreateTexturedEllipsoid(planet.equator * scale, planet.polar * scale, texture, planet.color))
+            {
+                transform->addChild(body);
+            }
+        }
+        else if(starTexture)
+        {
+            if(auto geom = CreatePbrTexturedQuad(vsg::dvec3(-1.0, -1.0, 0.0), vsg::dvec3(2.0, 0.0, 0.0), vsg::dvec3(0.0, 2.0, 0.0), starTexture, planet.color, true))
+            {
+                ScreenSizedNode sized;
+                sized.transform = vsg::MatrixTransform::create();
+                sized.ecef = pos;
+                sized.pixels = 20.0;
+                const double radius = sized.pixels * MetersPerPixel(sized.ecef);
+                sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
+                sized.transform->addChild(geom);
+                m_planetRoot->addChild(sized.transform);
+                m_planetStars.push_back(sized);
+                continue;
+            }
+        }
+        if(transform->children.empty())
+        {
+            if(auto body = CreateTexturedEllipsoid(planet.equator * scale, planet.polar * scale, texture, planet.color))
+            {
+                transform->addChild(body);
+            }
+        }
+        m_planetRoot->addChild(transform);
+    }
+
+    const auto& sunJ2000 = positions[10];
+    const Math::CVector sunEcef = sunJ2000 * rotation;
+    vsg::dvec3 sunPos(sunEcef.GetX(), sunEcef.GetY(), sunEcef.GetZ());
+    const double sunDistance = vsg::length(sunPos);
+    if(sunDistance > 1.0)
+    {
+        const double display = std::min(sunDistance, kDisplayCap);
+        const double scale = display / sunDistance;
+        sunPos = vsg::normalize(sunPos) * display;
+        auto transform = vsg::MatrixTransform::create();
+        transform->matrix = vsg::translate(sunPos);
+        if(auto body = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), static_cast<float>(6.96e8 * scale), SceneColor(1.0f, 0.92f, 0.55f, 1.0f)))
+        {
+            transform->addChild(body);
+        }
+        if(auto corona = CreateColorSphere(vsg::dvec3(0.0, 0.0, 0.0), static_cast<float>(6.96e8 * 8.0 * scale), SceneColor(1.0f, 0.75f, 0.25f, 0.22f)))
+        {
+            transform->addChild(corona);
+        }
+        m_planetRoot->addChild(transform);
+    }
+    ApplyDepthWriteOff(m_planetRoot);
+    m_appliedPlanetMjd = mjd;
+    m_appliedPlanetLod = lodMask;
+    m_compileNeeded = true;
+}
+
+void MapRenderer::MatchFlatRegions()
+{
+    if(!m_flatRoot || !m_scene)
+    {
+        return;
+    }
+    std::string signature;
+    std::vector<FlatArea> holes;
+    std::function<void(ISceneNode*)> collect = [&](ISceneNode* node)
+    {
+        if(!node)
+        {
+            return;
+        }
+        if(auto* common = node->AsCommonSceneNode())
+        {
+            if(auto* store = NodeAbilityStore::Of(common))
+            {
+                if(auto* flat = dynamic_cast<CFlatAbility*>(store->Flat()))
+                {
+                    for(const auto& item : flat->Holes())
+                    {
+                        holes.push_back(item.second);
+                        signature += std::to_string(item.first) + ":" +
+                                     std::to_string(item.second.stLeftUp.dX) + "," +
+                                     std::to_string(item.second.stLeftUp.dY) + ";";
+                    }
+                }
+            }
+        }
+        if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
+        if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { for(auto* child : group->Children()) collect(child); }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { for(auto* child : visual->Children()) collect(child); }
+        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { for(auto* child : env->Children()) collect(child); }
+    };
+    if(m_scene->mapImpl())
+    {
+        collect(m_scene->mapImpl());
+    }
+    if(m_scene->userRoot())
+    {
+        collect(m_scene->userRoot());
+    }
+    if(signature == m_appliedFlatSignature)
+    {
+        return;
+    }
+    m_appliedFlatSignature = signature;
+    m_flatRoot->children.clear();
+    for(const auto& hole : holes)
+    {
+        const double height = 0.25 * (hole.stLeftUp.dZ + hole.stRightUp.dZ + hole.stRightDown.dZ + hole.stLeftDown.dZ);
+        ScenePos lu = hole.stLeftUp; lu.dZ = height;
+        ScenePos ru = hole.stRightUp; ru.dZ = height;
+        ScenePos rd = hole.stRightDown; rd.dZ = height;
+        ScenePos ld = hole.stLeftDown; ld.dZ = height;
+        std::vector<ScenePos> quadPos{lu, ru, rd, ld};
+        if(auto fill = CreateFill(quadPos, SceneColor(0.42f, 0.46f, 0.38f, 0.92f)))
+        {
+            m_flatRoot->addChild(fill);
+        }
+    }
+    m_compileNeeded = true;
+}
+
+void MapRenderer::SyncSkyCamera()
+{
+    if(!m_skyCamera || !m_camera)
+    {
+        return;
+    }
+    auto mainLook = m_camera->viewMatrix.cast<vsg::LookAt>();
+    auto skyLook = m_skyCamera->viewMatrix.cast<vsg::LookAt>();
+    if(!mainLook || !skyLook)
+    {
+        return;
+    }
+    vsg::dvec3 dir = mainLook->center - mainLook->eye;
+    if(vsg::length(dir) < 1e-9)
+    {
+        dir = vsg::dvec3(0.0, -1.0, 0.0);
+    }
+    else
+    {
+        dir = vsg::normalize(dir);
+    }
+    skyLook->eye = vsg::dvec3(0.0, 0.0, 0.0);
+    skyLook->center = dir;
+    skyLook->up = mainLook->up;
+
+    if(auto skyPersp = m_skyCamera->projectionMatrix.cast<vsg::Perspective>())
+    {
+        if(auto mainPersp = m_camera->projectionMatrix.cast<vsg::Perspective>())
+        {
+            skyPersp->fieldOfViewY = mainPersp->fieldOfViewY;
+            skyPersp->aspectRatio = mainPersp->aspectRatio;
+        }
+        else if(m_appliedHeight > 0)
+        {
+            skyPersp->aspectRatio = static_cast<double>(std::max(1, m_appliedWidth)) / static_cast<double>(m_appliedHeight);
+        }
+    }
+    if(m_skyCamera->viewportState && m_camera->viewportState)
+    {
+        const auto& vp = m_camera->viewportState->getViewport();
+        m_skyCamera->viewportState->set(static_cast<int32_t>(vp.x), static_cast<int32_t>(vp.y),
+                                        static_cast<uint32_t>(vp.width), static_cast<uint32_t>(vp.height));
     }
 }
 
@@ -2852,7 +4732,7 @@ void MapRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
     {
         if(!label->Text().empty())
         {
-            labels.push_back({ToEcef(label->Pos()), label->Text(), label->FontFillColor(),
+            labels.push_back({ToEcef(label->DrawPos()), label->Text(), label->FontFillColor(),
                               static_cast<int>(std::max(12.0f, label->FontSize()))});
         }
         return;
@@ -2987,6 +4867,37 @@ void MapRenderer::MatchScreenLabels()
     if(m_scene->userRoot())
     {
         CollectScreenLabels(m_scene->userRoot(), labels);
+    }
+    if(m_appliedSkyVisible && m_appliedSkyNames && m_camera)
+    {
+        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            const double mjd = m_appliedSkyMjd > 1.0 ? m_appliedSkyMjd : CurrentSkyMjd();
+            Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+            if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
+            {
+                if(auto* background = env->BackgroundImpl())
+                {
+                    const Math::CMatrix custom = background->BackgroundMatrix();
+                    if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
+                    {
+                        rotation = custom;
+                    }
+                }
+            }
+            const auto& hips = m_starCatalog.HipPositions();
+            for(const auto& starName : m_starCatalog.Names())
+            {
+                auto found = hips.find(starName.hip);
+                if(found == hips.end() || starName.name.empty())
+                {
+                    continue;
+                }
+                const auto dir = RotateJ2000(found->second, rotation);
+                labels.push_back({lookAt->eye + vsg::normalize(dir) * 1.0e7, starName.name,
+                                  SceneColor(0.85f, 0.9f, 1.0f, 1.0f), 14});
+            }
+        }
     }
     std::string signature;
     for(const auto& label : labels)

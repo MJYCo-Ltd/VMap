@@ -5,6 +5,7 @@ add_library(SceneCore SHARED
     QtWindow.cpp
     QtViewPort.cpp
     QtRender.cpp
+    WinCapture.cpp
     MapControl.cpp
     MapRenderer.cpp
     MapImpl.cpp
@@ -14,10 +15,13 @@ add_library(SceneCore SHARED
     ResourceLod.cpp
     SpaceEnv.cpp
     StarCatalog.cpp
+    TerrainHeight.cpp
+    VisualDepth.cpp
     SatelliteNodes.cpp
     SceneGroupImpl.cpp
     ExtraNodes.cpp
     SceneGroups.cpp
+    NodeAbilityStore.cpp
     QtOsgItem.cpp
     ${CMAKE_SOURCE_DIR}/Inc/Qml/QtOsgItem.h
     GeoMath.cpp
@@ -33,7 +37,7 @@ target_include_directories(SceneCore
         ${VMAP_VSGCS_ROOT}/include
 )
 
-target_compile_definitions(SceneCore PRIVATE SCENECORE_LIBRARY)
+target_compile_definitions(SceneCore PRIVATE SCENECORE_LIBRARY OSGEXTERN_LIBRARY)
 
 target_link_libraries(SceneCore
     PUBLIC
@@ -49,6 +53,8 @@ target_link_libraries(SceneCore
         vsgCs
         CsApp
         Vulkan::Vulkan
+        gdi32
+        user32
         ${VMAP_VERSIONMATH_ROOT}/Lib/Math.lib
         ${VMAP_VERSIONMATH_ROOT}/Lib/GisMath.lib
         ${VMAP_VERSIONMATH_ROOT}/Lib/Satellite.lib

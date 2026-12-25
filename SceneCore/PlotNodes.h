@@ -1,6 +1,8 @@
 #ifndef VMAP_PLOTNODES_H
 #define VMAP_PLOTNODES_H
 
+#include "AlwaysOnTop.h"
+#include "NodeAbilityStore.h"
 #include <Plot/IPlot.h>
 #include <Plot/Map/IMapPoint.h>
 #include <Plot/Map/IMapLine.h>
@@ -50,13 +52,9 @@ public:
     ScenePos GetPoint(int index) const override;
     void Clear() override;
     void NeedUpdate() override;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { Touch(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
     ScenePos Position() const;
@@ -67,7 +65,7 @@ protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { Touch(); }
     void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
@@ -92,13 +90,9 @@ public:
     ScenePos GetPoint(int index) const override;
     void Clear() override;
     void NeedUpdate() override;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { Touch(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
     SceneColor DrawColor() const { return Color(); }
@@ -107,7 +101,7 @@ protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { Touch(); }
     void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
@@ -133,13 +127,9 @@ public:
     ScenePos GetPoint(int index) const override;
     void Clear() override;
     void NeedUpdate() override;
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { Touch(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
     SceneColor DrawColor() const { return Color(); }
@@ -148,7 +138,7 @@ protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { Touch(); }
     void CullChanged() override {}
     void ColorChanged() override { Touch(); }
     void ShapeChanged() override { Touch(); }
@@ -162,15 +152,13 @@ class CLabelImpl : public ILabel, public CPlotNodeBase
 public:
     explicit CLabelImpl(ISceneGraph* scene);
     IOsgSceneNode* AsOsgSceneNode() override { return this; }
-    bool SetAttachNode(ISceneNode*) override { return false; }
-    bool DisAttachNode(ISceneNode*) override { return false; }
-    void AlwasOnTop(bool) override {}
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; }
-    bool RemoveAbility(ABILITY_TYPE) override { return false; }
-    void AbilityChanged() override {}
-    void MergeStateSet(unsigned) override {}
-    void RemoveStateSet(unsigned) override {}
-    unsigned StateSet() override { return 0; }
+    bool SetAttachNode(ISceneNode* node) override;
+    bool DisAttachNode(ISceneNode* node) override;
+    ISceneNode* AttachNode() const;
+    ScenePos DrawPos() const;
+    VMAP_ALWAYS_ON_TOP
+    VMAP_NODE_ABILITY
+    void AbilityChanged() override { Touch(); }
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
@@ -178,7 +166,7 @@ protected:
     void VisibleChanged() override { Touch(); }
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { Touch(); }
     void CullChanged() override {}
     void FontChanged() override { Touch(); }
     void InfoChanged() override { Touch(); }
@@ -189,6 +177,8 @@ protected:
     void OutColorChanged() override { Touch(); }
     void BoundingBoxColorChanged() override { Touch(); }
     void PixelOffChanged() override { Touch(); }
+
+    ISceneNode* m_attachNode{};
 };
 
 class CMapPointImpl : public IMapPoint, public CPlotNodeBase

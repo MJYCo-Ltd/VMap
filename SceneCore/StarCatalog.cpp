@@ -353,6 +353,8 @@ bool StarCatalog::Load(const std::string& starsDir)
 {
     m_stars.clear();
     m_constellations.clear();
+    m_names.clear();
+    m_boundaries.clear();
     m_hipPos.clear();
     m_loaded = false;
 
@@ -363,6 +365,8 @@ bool StarCatalog::Load(const std::string& starsDir)
         LoadCat(file.absoluteFilePath().toStdString());
     }
     LoadConstellations((dir.filePath("constellations")).toStdString());
+    LoadNames((dir.filePath("names")).toStdString());
+    LoadBoundaries((dir.filePath("boundaries")).toStdString());
     m_loaded = !m_stars.empty();
     return m_loaded;
 }
@@ -498,4 +502,76 @@ bool StarCatalog::LoadConstellations(const std::string& path)
         }
     }
     return !m_constellations.empty();
+}
+
+bool StarCatalog::LoadNames(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if(!in)
+    {
+        return false;
+    }
+    m_names.clear();
+    while(in)
+    {
+        std::int32_t hip = 0;
+        in.read(reinterpret_cast<char*>(&hip), sizeof(hip));
+        if(!in)
+        {
+            break;
+        }
+        std::string name;
+        char ch = 0;
+        while(in.read(&ch, 1))
+        {
+            if(ch == '>')
+            {
+                break;
+            }
+            name.push_back(ch);
+        }
+        if(!name.empty())
+        {
+            m_names.push_back({static_cast<int>(hip), name});
+        }
+    }
+    return !m_names.empty();
+}
+
+bool StarCatalog::LoadBoundaries(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if(!in)
+    {
+        return false;
+    }
+    m_boundaries.clear();
+    while(in)
+    {
+        std::int32_t count = 0;
+        in.read(reinterpret_cast<char*>(&count), sizeof(count));
+        if(!in || count <= 0)
+        {
+            break;
+        }
+        std::vector<double> data(static_cast<std::size_t>(count) * 2);
+        in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size() * sizeof(double)));
+        if(!in)
+        {
+            break;
+        }
+        BoundaryStrip strip;
+        strip.j2000.reserve(static_cast<std::size_t>(count));
+        for(int i = 0; i < count; ++i)
+        {
+            const double ra = data[static_cast<std::size_t>(i) * 2] * 3.14159265358979323846 / 12.0;
+            const double dec = data[static_cast<std::size_t>(i) * 2 + 1] * 3.14159265358979323846 / 180.0;
+            strip.j2000.emplace_back(std::cos(ra) * std::cos(dec), std::sin(ra) * std::cos(dec), std::sin(dec));
+        }
+        if(strip.j2000.size() >= 2)
+        {
+            m_boundaries.push_back(std::move(strip));
+        }
+    }
+    return !m_boundaries.empty();
 }

@@ -380,6 +380,64 @@ CLabelImpl::CLabelImpl(ISceneGraph* scene):
     Init();
 }
 
+bool CLabelImpl::SetAttachNode(ISceneNode* node)
+{
+    if(node == nullptr || node == this)
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_attachNode == node)
+        {
+            return true;
+        }
+        m_attachNode = node;
+    }
+    Touch();
+    return true;
+}
+
+bool CLabelImpl::DisAttachNode(ISceneNode* node)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_attachNode != node)
+        {
+            return false;
+        }
+        m_attachNode = nullptr;
+    }
+    Touch();
+    return true;
+}
+
+ISceneNode* CLabelImpl::AttachNode() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_attachNode;
+}
+
+ScenePos CLabelImpl::DrawPos() const
+{
+    if(auto* host = AttachNode())
+    {
+        if(auto* point = dynamic_cast<CPointImpl*>(host); point && point->GetCount() > 0)
+        {
+            return point->Position();
+        }
+        if(auto* mapPoint = dynamic_cast<CMapPointImpl*>(host); mapPoint && mapPoint->DrawPoint() && mapPoint->DrawPoint()->GetCount() > 0)
+        {
+            return mapPoint->DrawPoint()->Position();
+        }
+        if(auto* location = dynamic_cast<CMapLocationImpl*>(host))
+        {
+            return location->GeoPos();
+        }
+    }
+    return Pos();
+}
+
 CMapPointImpl::CMapPointImpl(ISceneGraph* scene):
     IMapPoint(scene),
     CPlotNodeBase(scene)

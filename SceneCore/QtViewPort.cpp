@@ -2,6 +2,10 @@
 #include "QtSceneGraph.h"
 #include "QtRender.h"
 #include "HudNodes.h"
+#include <Inner/IOsgSceneNode.h>
+#include <SceneGraph/ISceneNode.h>
+#include <SceneGraph/SceneType.h>
+#include <cstring>
 
 QtViewPort::QtViewPort(QtSceneGraph* scene):
     m_scene(scene)
@@ -46,6 +50,88 @@ void QtViewPort::RequestRender()
     {
         m_scene->render()->RequestRender();
     }
+}
+
+void QtViewPort::SetTrackNode(ISceneNode* node)
+{
+    if(node)
+    {
+        if(node->GetBoundSceneGraph() != m_scene)
+        {
+            return;
+        }
+        auto* osg = node->AsOsgSceneNode();
+        if(!osg || osg->GetLifetime().expired())
+        {
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(m_state.trackNode == node)
+        {
+            return;
+        }
+        m_state.trackNode = node;
+    }
+    RequestRender();
+}
+
+ISceneNode* QtViewPort::GetTrackNode() const
+{
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    auto* node = m_state.trackNode;
+    if(!node)
+    {
+        return nullptr;
+    }
+    auto* osg = node->AsOsgSceneNode();
+    if(!osg || osg->GetLifetime().expired())
+    {
+        return nullptr;
+    }
+    return node;
+}
+
+void QtViewPort::BeginCapture()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_state.capturing = true;
+    }
+    RequestRender();
+}
+
+void QtViewPort::EndCapture()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        m_state.capturing = false;
+    }
+    RequestRender();
+}
+
+void QtViewPort::DeliverCaptureImage(int width, int height, const unsigned char* rgba, int size)
+{
+    if(!rgba || width <= 0 || height <= 0 || width > 65535 || height > 65535)
+    {
+        return;
+    }
+    const int expected = width * height * 4;
+    if(size != expected)
+    {
+        return;
+    }
+    RGBAData data;
+    data.unWidth = static_cast<unsigned short>(width);
+    data.unHeight = static_cast<unsigned short>(height);
+    data.unDataSize = static_cast<unsigned int>(size);
+    data.pRGBAData = new unsigned char[static_cast<size_t>(size)];
+    memcpy(data.pRGBAData, rgba, static_cast<size_t>(size));
+    m_observers.Notify([&data](IViewPortMessageObserver* observer)
+    {
+        observer->CaptureImage(&data);
+    });
 }
 
 void QtViewPort::SetViewPoint(const SceneViewPoint& point, unsigned int)

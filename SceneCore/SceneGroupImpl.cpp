@@ -67,8 +67,24 @@ std::vector<ISceneNode*> CSceneGroupImpl::Children() const
     return m_children;
 }
 
+void CSceneGroupImpl::ShowTopChanged()
+{
+    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
+    {
+        m_pSceneGraph->SceneGraphRender()->RequestRender();
+    }
+}
+
 CCommonNodeImpl::CCommonNodeImpl(ISceneGraph* scene):
     ICommonSceneNode(scene)
 {
     Init();
+}
+
+void CCommonNodeImpl::ShowTopChanged()
+{
+    if(m_pSceneGraph && m_pSceneGraph->SceneGraphRender())
+    {
+        m_pSceneGraph->SceneGraphRender()->RequestRender();
+    }
 }

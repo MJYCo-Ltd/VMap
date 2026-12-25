@@ -63,12 +63,15 @@ private:
     void SyncManipulatorToView();
     void EnsureManipulator();
     void MatchViewControl();
+    void ApplyTrackNode();
+    void CaptureFrame();
     void PublishCameraSnapshot();
 
     QtSceneGraph* m_scene{};
     std::unique_ptr<MapRenderer> m_mapRenderer;
     vsg::ref_ptr<vsg::Viewer> m_viewer;
     vsg::ref_ptr<vsg::RenderGraph> m_renderGraph;
+    vsg::ref_ptr<vsg::RenderGraph> m_skyGraph;
     vsg::ref_ptr<vsg::RenderGraph> m_hudGraph;
     vsg::ref_ptr<MapControl> m_manipulator;
     vsg::ref_ptr<vsg::Visitor> m_fallbackControl;

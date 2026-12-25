@@ -1,6 +1,8 @@
 #ifndef VMAP_SCENEGROUPS_H
 #define VMAP_SCENEGROUPS_H
 
+#include "AlwaysOnTop.h"
+#include "NodeAbilityStore.h"
 #include "SceneGroupImpl.h"
 #include <Plot/Common/ISceneAttitudeGroup.h>
 #include <Plot/Common/ISceneCameraGroup.h>
@@ -11,13 +13,9 @@
 #include <Plot/Common/ISceneVisualGroup.h>
 
 #define VMAP_GROUP_STUBS \
-    void AlwasOnTop(bool) override {} \
-    INodeAbility* GetOrCreateAbility(ABILITY_TYPE) override { return nullptr; } \
-    bool RemoveAbility(ABILITY_TYPE) override { return false; } \
-    void AbilityChanged() override {} \
-    void MergeStateSet(unsigned) override {} \
-    void RemoveStateSet(unsigned) override {} \
-    unsigned StateSet() override { return 0; } \
+    VMAP_ALWAYS_ON_TOP \
+    VMAP_NODE_ABILITY \
+    void AbilityChanged() override { RequestGroupRender(); } \
     void BindVisualOverlay(vsg::StateGroup*) override {} \
     void UnbindVisualOverlay(vsg::StateGroup*) override {} \
     bool AddSceneNode(ISceneNode* node) override; \
@@ -39,7 +37,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -60,7 +58,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -82,7 +80,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -97,12 +95,17 @@ public:
     explicit CCameraGroupImpl(ISceneGraph* scene);
     IOsgSceneNode* AsOsgSceneNode() override { return this; }
     ISceneCameraGroup* AsSceneCameraGroup() override { return this; }
+    int RenderIndex() const
+    {
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
+        return m_nIndex;
+    }
     VMAP_GROUP_STUBS
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -121,7 +124,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -143,7 +146,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}
@@ -162,7 +165,7 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void LightChanged() override {}
-    void ShowTopChanged() override {}
+    void ShowTopChanged() override { RequestGroupRender(); }
     void CullChanged() override {}
     void AddNode(vsg::Group*, vsg::Node*) override {}
     void DelNode(vsg::Group*, vsg::Node*) override {}

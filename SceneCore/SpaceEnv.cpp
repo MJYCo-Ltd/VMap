@@ -3,6 +3,8 @@
 #include <Inner/IRender.h>
 #include <Plot/IPlot.h>
 #include <Satellite/CoorSys.h>
+#include <Satellite/JPLEphemeris.h>
+#include <Satellite/TimeSys.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <QDateTime>
 #include <algorithm>
@@ -194,6 +196,72 @@ void CSpaceEnvImpl::InitNode()
 {
     m_pProgramNode = vsg::Group::create();
     m_pRootNode = m_pProgramNode;
+    EnsureJpl();
+}
+
+bool CSpaceEnvImpl::EnsureJpl()
+{
+    if(m_jplTried)
+    {
+        return m_jplReady;
+    }
+    m_jplTried = true;
+    auto* ephemeris = Aerospace::CJPLEphemeris::GetInstance();
+    if(!ephemeris)
+    {
+        return false;
+    }
+    if(!ephemeris->IsInit())
+    {
+        const std::string path = GetDataPath() + "STKData/ephem";
+        m_jplReady = ephemeris->Init(path);
+    }
+    else
+    {
+        m_jplReady = true;
+    }
+    return m_jplReady;
+}
+
+void CSpaceEnvImpl::UpdateSky(double mjd)
+{
+    EnsureBackground();
+    EnsureJpl();
+    const double useMjd = mjd > 1.0 ? mjd : CurrentMjd();
+    Aerospace::CTimeSys timeSys(useMjd);
+    const double mjdTt = timeSys.GetTT();
+    std::vector<Math::CVector> positions(11);
+    Math::CVector sunJ2000 = ApproximateSunJ2000(useMjd);
+    auto* ephemeris = Aerospace::CJPLEphemeris::GetInstance();
+    if(m_jplReady && ephemeris)
+    {
+        sunJ2000 = ephemeris->GetPos(mjdTt, Aerospace::Sun, Aerospace::Earth);
+        for(int index = Aerospace::Mercury; index < Aerospace::Sun; ++index)
+        {
+            if(index == Aerospace::Earth)
+            {
+                continue;
+            }
+            positions[static_cast<std::size_t>(index - 1)] =
+                ephemeris->GetPos(mjdTt, static_cast<Aerospace::PLANET_TYPE>(index), Aerospace::Earth);
+        }
+    }
+    positions[10] = sunJ2000;
+    if(m_background)
+    {
+        m_background->UpdatePos(positions);
+    }
+
+    Math::CVector ecef;
+    if(Aerospace::CCoorSys::J20002ECF(useMjd, sunJ2000, ecef) && ecef.Size() >= 3)
+    {
+        m_sun = ecef;
+    }
+    else
+    {
+        m_sun = sunJ2000;
+    }
+    m_sunMjd = useMjd;
 }
 
 void CSpaceEnvImpl::RequestRender()
@@ -241,17 +309,7 @@ void CSpaceEnvImpl::RefreshSun()
     {
         return;
     }
-    m_sunMjd = mjd;
-    const Math::CVector j2000 = ApproximateSunJ2000(mjd);
-    Math::CVector ecef;
-    if(Aerospace::CCoorSys::J20002ECF(mjd, j2000, ecef) && ecef.Size() >= 3)
-    {
-        m_sun = ecef;
-    }
-    else
-    {
-        m_sun = j2000;
-    }
+    UpdateSky(mjd);
 }
 
 const Math::CVector& CSpaceEnvImpl::GetSunPos()

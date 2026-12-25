@@ -37,6 +37,11 @@ void MapControl::SetMode(bool map2d, bool locked)
     m_locked = locked;
 }
 
+void MapControl::FollowCenter(const vsg::dvec3& center)
+{
+    setCenter(center);
+}
+
 void MapControl::RotateAboutEarthAxis(double radians)
 {
     if(radians == 0.0)
