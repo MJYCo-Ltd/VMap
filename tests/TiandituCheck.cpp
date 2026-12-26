@@ -482,6 +482,45 @@ int main(int argc, char** argv)
         auto same = TiandituGround::Request(service, 170.001, -10, true, 4, 4);
         check(waitGround(same) && same->TerrainRevision() == ground->TerrainRevision(),
               "small imagery movement retains stable identity of unchanged terrain");
+        const TiandituView forward{100, 10, -170, -10, 3};
+        auto separated=TiandituGround::Request(service,170,-10,true,4,4,forward);
+        if(check(waitGround(separated),"separate view imagery completes from real cached ancestors")) {
+            const auto snapshot=separated->Snapshot();
+            check(snapshot && snapshot==separated->Snapshot() && separated->Owns(snapshot) && !ground->Owns(snapshot),
+                  "immutable snapshot identity is stable and scoped to its request");
+            check(snapshot && snapshot->Longitude()==170 && snapshot->Latitude()==-10 &&
+                  snapshot->View().fineLon==100 && snapshot->View().coarseLon==-170 &&
+                  snapshot->TerrainRevision()==ground->TerrainRevision(),
+                  "moving imagery centres leaves eye terrain and its geometry identity unchanged");
+            check(snapshot && snapshot->EffectiveImageLevel()==3 && snapshot->ImageCoordinates(100,10,u,v) &&
+                  !snapshot->ImageCoordinates(170,-10,u,v) && snapshot->ImageCoordinates(-170,-10,u,v,true),
+                  "fine and overview imagery use independent centres and source levels");
+            auto wrapped=forward;wrapped.coarseLon+=360;
+            check(separated->Covers(170,-10,forward) && separated->Covers(170,-10,wrapped),
+                  "independent image coverage handles equivalent date-line centres");
+            auto rotated=forward;rotated.fineLon=-100;
+            check(!separated->Covers(170,-10,rotated),
+                  "rotation can invalidate visible imagery without moving the eye");
+            auto rotatedGround=TiandituGround::Request(service,170,-10,true,4,4,rotated);
+            check(waitGround(rotatedGround) && rotatedGround->TerrainRevision()==separated->TerrainRevision() &&
+                  !rotatedGround->Owns(snapshot),
+                  "rotation replaces request ownership while retaining eye geometry identity");
+            auto overview=forward;overview.overviewTerrainLevel=3;
+            auto visibleTerrain=TiandituGround::Request(service,170,-10,true,4,4,overview);
+            check(waitGround(visibleTerrain) && visibleTerrain->TerrainBounds()==ground->TerrainBounds() &&
+                  visibleTerrain->TerrainBounds(true)[0] < -180 && visibleTerrain->EffectiveTerrainLevel(true)==3,
+                  "view terrain uses its own centre and level while fine eye terrain stays fixed");
+            check(std::abs(visibleTerrain->Height(170,-10,0)-ground->Height(170,-10,0))<0.01 &&
+                  std::abs(visibleTerrain->Height(-170,-10,0)-visibleTerrain->Height(190,-10,0))<0.01,
+                  "separate terrain centre preserves fine eye height and wraps outer samples");
+            auto turnedOverview=overview;turnedOverview.coarseLon=40;
+            check(!visibleTerrain->Covers(170,-10,turnedOverview),
+                  "turning invalidates outer terrain coverage with an unchanged eye");
+            std::weak_ptr<TiandituGround> lifetime=separated;
+            separated.reset();
+            check(lifetime.expired() && snapshot && snapshot->ImageCoordinates(100,10,u,v),
+                  "retained snapshot stays usable without retaining its cancelled request");
+        }
         auto changedSlope = slope;
         qToLittleEndian<qint16>(999, reinterpret_cast<uchar*>(changedSlope.data()));
         check(cache(temporary.path(), true, 7, 2, qCompress(changedSlope).mid(4), 3),
@@ -495,6 +534,33 @@ int main(int argc, char** argv)
         check(coarse->Image(true).size() == QSize(1024, 1024), "coarse imagery remains four by four tiles");
         check(ground->Image(true).isNull() && ground->TerrainBounds(true) == std::array<double,4>{},
               "wide mid-altitude footprint avoids redundant coarse batch");
+        // The fine L17 footprint is tiny compared with the visible L10
+        // overview. Real L14 cache tiles must fill the gap outside fine UVs.
+        for(int level: {14,10}) {
+            const int count=1<<level;
+            const int left=int(std::floor((170.0+180.0)/360.0*count+0.5))-2;
+            const int top=int(std::floor(centerY*(count/16.0)+0.5))-2;
+            for(int y=0;y<4;++y)
+                for(int x=0;x<4;++x)
+                    check(cache(temporary.path(),false,left+x,top+y,parentPng,level),
+                          "cache independent middle and overview image fixtures");
+        }
+        auto horizon=TiandituGround::Request(service,170,-10,true,17,4,{170,-10,170,-10,10});
+        if(check(waitGround(horizon),"large visible imagery gap completes through shared tile channel")) {
+            const auto snapshot=horizon->Snapshot();
+            int middleSource=0,coarseSource=0;
+            check(snapshot && snapshot->ImageLevel(2)==14 && snapshot->Image(2).size()==QSize(1024,1024) &&
+                  !snapshot->ImageCoordinates(170.02,-10,u,v) &&
+                  snapshot->ImageCoordinates(170.02,-10,u,v,2,&middleSource) && middleSource==14 &&
+                  snapshot->ImageCoordinates(170.02,-10,u,v,true,&coarseSource) && coarseSource==10,
+                  "middle imagery retains true L14 detail between L17 fine and L10 overview footprints");
+            check(snapshot && snapshot->TerrainRevision()==horizon->TerrainRevision() && horizon->Owns(snapshot),
+                  "middle imagery shares immutable publication and leaves terrain identity intact");
+        }
+        auto smallGap=TiandituGround::Request(service,170,-10,true,17,4,{170,-10,170,-10,13});
+        check(waitGround(smallGap) && smallGap->ImageLevel(2)==0 && smallGap->Image(2).isNull() &&
+              smallGap->TerrainRevision()==horizon->TerrainRevision(),
+              "four-level imagery gap keeps the original two-layer behavior");
     }
     auto cancelledConsumer = std::make_shared<Results>(2);
     service->Request(true, 6, 52, 10, [cancelledConsumer](QByteArray bytes) {

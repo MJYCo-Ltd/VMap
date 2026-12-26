@@ -2,20 +2,19 @@
 #include "TerrainMath.h"
 #include "SceneConstants.h"
 #include "TiandituTiles.h"
+#include "TerrainViewMath.h"
 #include <QPainter>
 #include <QHashFunctions>
 #include <QtEndian>
+#include <QTimer>
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace
 {
-constexpr double kPi = VMapConstants::Pi;
-double MercatorY(double latitude)
-{
-    return (1.0 - std::asinh(std::tan(std::clamp(latitude, -85.05112878, 85.05112878) * kPi / 180.0)) / kPi) * 0.5;
-}
+constexpr double kPi = TerrainViewMath::Pi;
+using TerrainViewMath::MercatorY;
 using TerrainMath::Wrap;
 double TileOffset(double longitude, int level, int origin)
 {
@@ -46,6 +45,15 @@ std::pair<int, int> TiandituGround::Levels(double clearanceMeters, double latitu
 std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<TiandituTiles>& tiles,
     double longitude, double latitude, bool imagery, int imageLevel, int terrainLevel)
 {
+    const int coarse = imageLevel >= 14 || terrainLevel >= 10 ? std::max(1, imageLevel - 3) : 0;
+    return Request(tiles, longitude, latitude, imagery, imageLevel, terrainLevel,
+        {longitude, latitude, longitude, latitude, coarse});
+}
+
+std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<TiandituTiles>& tiles,
+    double longitude, double latitude, bool imagery, int imageLevel, int terrainLevel,
+    const TiandituView& view)
+{
     auto patch = std::shared_ptr<TiandituGround>(new TiandituGround);
     patch->m_tiles = tiles;
     patch->m_longitude = std::remainder(longitude, 360.0);
@@ -53,32 +61,50 @@ std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<Ti
     patch->m_imageLevel = std::clamp(imageLevel, 1, TiandituTiles::MaximumImageLevel);
     patch->m_terrainLevel = std::clamp(terrainLevel, 1, 12);
     patch->m_imagery = imagery;
+    patch->m_view = view;
+    patch->m_view.fineLon = std::remainder(view.fineLon, 360.0);
+    patch->m_view.coarseLon = std::remainder(view.coarseLon, 360.0);
+    patch->m_view.coarseLevel = view.coarseLevel > 0 ? std::clamp(view.coarseLevel, 1, patch->m_imageLevel) : 0;
+    patch->m_view.overviewTerrainLevel = view.overviewTerrainLevel > 0
+        ? std::clamp(view.overviewTerrainLevel, 1, patch->m_terrainLevel) : 0;
     // Broad mid/high-altitude footprints do not need a second request batch.
     // Near the ground, separate small atlases retain a wide horizon cheaply.
-    patch->m_coarse = patch->m_imageLevel >= 14 || patch->m_terrainLevel >= 10;
+    patch->m_coarse = patch->m_view.overviewTerrainLevel || patch->m_imageLevel >= 14 || patch->m_terrainLevel >= 10;
     const int layers = patch->m_coarse ? 2 : 1;
-    patch->m_pending = layers * 9 + (imagery ? FineImageCount + (patch->m_coarse ? CoarseImageSide * CoarseImageSide : 0) : 0);
+    patch->m_pending = layers * 9;
+    if(imagery)
+        for(int layer = 0; layer < ImageLayerCount; ++layer)
+            if(patch->ImageLevel(layer)) patch->m_pending += ImageSide(layer) * ImageSide(layer);
     struct Request { bool terrain; int index, level, x, y, priority; };
     std::vector<Request> requests;
     for(int layer = 0; layer < layers; ++layer)
     {
-        const int terrain = std::max(1, patch->m_terrainLevel - layer * 2);
-        const int image = std::max(1, patch->m_imageLevel - layer * 3);
-        const int terrainTiles = 1 << terrain, imageTiles = 1 << image;
-        const int imageSide = layer ? CoarseImageSide : FineImageSide;
-        const int imageOffset = layer ? FineImageCount : 0;
-        const double imageX = (patch->m_longitude + 180.0) / 360.0 * imageTiles;
-        const double imageY = MercatorY(latitude) * imageTiles;
-        patch->m_terrainX[layer] = int(std::floor((patch->m_longitude + 180.0) / 360.0 * terrainTiles)) - 1;
-        patch->m_terrainY[layer] = int(std::floor((90.0 - latitude) / 360.0 * terrainTiles)) - 1;
-        patch->m_imageX[layer] = int(std::floor(imageX + 0.5)) - imageSide / 2;
-        patch->m_imageY[layer] = int(std::floor(imageY + 0.5)) - imageSide / 2;
+        const int terrain = layer && patch->m_view.overviewTerrainLevel ? patch->m_view.overviewTerrainLevel
+            : std::max(1, patch->m_terrainLevel - layer * 2);
+        const int terrainTiles = 1 << terrain;
+        const double terrainLon = layer && patch->m_view.overviewTerrainLevel ? patch->m_view.coarseLon : patch->m_longitude;
+        const double terrainLat = layer && patch->m_view.overviewTerrainLevel ? patch->m_view.coarseLat : latitude;
+        patch->m_terrainX[layer] = int(std::floor((terrainLon + 180.0) / 360.0 * terrainTiles)) - 1;
+        patch->m_terrainY[layer] = int(std::floor((90.0 - terrainLat) / 360.0 * terrainTiles)) - 1;
         for(int y = 0; y < 3; ++y)
             for(int x = 0; x < 3; ++x)
                 requests.push_back({true, layer * 9 + y * 3 + x, terrain,
                     Wrap(patch->m_terrainX[layer] + x, terrainTiles), patch->m_terrainY[layer] + y,
-                    layer * 20 + (x - 1) * (x - 1) + (y - 1) * (y - 1)});
-        if(imagery)
+                    x == 1 && y == 1 ? (layer ? 5 : -100)
+                        : 12 + layer * 4 + (x - 1) * (x - 1) + (y - 1) * (y - 1)});
+    }
+    if(imagery)
+        for(int layer = 0; layer < ImageLayerCount; ++layer)
+        {
+            const int image = patch->ImageLevel(layer);
+            if(!image) continue;
+            const int imageTiles = 1 << image;
+            const int imageSide = ImageSide(layer);
+            const int imageOffset = ImageOffset(layer);
+            const double imageX = ((layer == 1 ? patch->m_view.coarseLon : patch->m_view.fineLon) + 180.0) / 360.0 * imageTiles;
+            const double imageY = MercatorY(layer == 1 ? view.coarseLat : view.fineLat) * imageTiles;
+            patch->m_imageX[layer] = int(std::floor(imageX + 0.5)) - imageSide / 2;
+            patch->m_imageY[layer] = int(std::floor(imageY + 0.5)) - imageSide / 2;
             for(int y = 0; y < imageSide; ++y)
                 for(int x = 0; x < imageSide; ++x)
                 {
@@ -86,9 +112,9 @@ std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<Ti
                     const int dy = patch->m_imageY[layer] + y - int(std::floor(imageY));
                     requests.push_back({false, imageOffset + y * imageSide + x, image,
                         Wrap(patch->m_imageX[layer] + x, imageTiles), patch->m_imageY[layer] + y,
-                        layer * 20 + dx * dx + dy * dy});
+                        (layer == 2 ? 2 : layer * 3) + dx * dx + dy * dy});
                 }
-    }
+        }
     std::stable_sort(requests.begin(), requests.end(), [](const auto& a, const auto& b) { return a.priority < b.priority; });
     for(const auto& request : requests)
         patch->RequestTile(request.terrain, request.index, request.level, request.x, request.y);
@@ -115,7 +141,7 @@ void TiandituGround::RequestTile(bool terrain, int index, int level, int x, int 
                     current->Complete(terrain, index, source, std::move(bytes));
                 }
             }
-        }, [weak] { return weak.expired(); });
+        }, [weak] { return weak.expired(); }, TiandituTiles::Priority::Foreground);
 }
 
 void TiandituGround::Complete(bool terrain, int index, int level, QByteArray bytes)
@@ -135,10 +161,10 @@ void TiandituGround::Complete(bool terrain, int index, int level, QByteArray byt
         QImage decoded = QImage::fromData(bytes);
         if(decoded.size() == QSize(256, 256))
         {
-            const int layer = index >= FineImageCount ? 1 : 0;
-            const int local = index - (layer ? FineImageCount : 0);
-            const int side = layer ? CoarseImageSide : FineImageSide;
-            const int requested = std::max(1, m_imageLevel - layer * 3);
+            const int layer = ImageLayer(index);
+            const int local = index - ImageOffset(layer);
+            const int side = ImageSide(layer);
+            const int requested = ImageLevel(layer);
             const int factor = 1 << (requested - level);
             const int column = Wrap(m_imageX[layer] + local % side, 1 << requested);
             const int row = m_imageY[layer] + local / side;
@@ -157,16 +183,76 @@ void TiandituGround::Complete(bool terrain, int index, int level, QByteArray byt
             ++m_imageryCount;
         }
     }
-    if(--m_pending != 0) return;
+    --m_pending;
+    ++m_completed;
+    // Coalesce a hot-cache batch into one version. With a cold cache, bounded
+    // milestones publish useful centre/outer coverage without awaiting the
+    // slowest tile (or uploading a new atlas for every callback).
+    constexpr int milestones[] = {1, 4, 12, 24, 40, 56};
+    for(unsigned i = 0; i < std::size(milestones); ++i)
+        if(m_completed >= milestones[i]) m_publishMilestones |= 1u << i;
+    if(terrain && index == 4) m_publishMilestones |= 1u << 6;
+    if(terrain && index == 13) m_publishMilestones |= 1u << 11;
+    if(m_completed >= 72) m_publishMilestones |= 1u << 10;
+    if(!terrain)
+    {
+        const int layer = ImageLayer(index);
+        const int imageLevel = ImageLevel(layer);
+        const int side = ImageSide(layer);
+        const double lon = layer == 1 ? m_view.coarseLon : m_view.fineLon;
+        const double lat = layer == 1 ? m_view.coarseLat : m_view.fineLat;
+        const int x = int(TileOffset(lon, imageLevel, m_imageX[layer]));
+        const int y = int(MercatorY(lat) * (1 << imageLevel) - m_imageY[layer]);
+        if(index == ImageOffset(layer) + y * side + x)
+            m_publishMilestones |= 1u << (7 + layer);
+    }
+    if(m_publishQueued || (m_pending && m_publishMilestones == m_publishedMilestones
+        && (m_snapshot || (!m_terrainCount && !m_imageryCount)))) return;
+    m_publishQueued = true;
+    const std::weak_ptr<TiandituGround> weak = shared_from_this();
+    QTimer::singleShot(60, [weak] { if(auto patch = weak.lock()) patch->Publish(); });
+}
+
+void TiandituGround::Publish()
+{
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_publishQueued = false;
+    m_publishedMilestones = m_publishMilestones;
+    const bool complete = m_pending == 0;
+    if(!m_terrainCount && !m_imageryCount)
+    {
+        if(complete) m_ready.store(true, std::memory_order_release);
+        return;
+    }
+    if(m_snapshot && m_snapshot->m_terrainCount == m_terrainCount
+        && m_snapshot->m_imageryCount == m_imageryCount)
+    {
+        if(complete) m_ready.store(true, std::memory_order_release);
+        return;
+    }
+    auto snapshot = std::shared_ptr<TiandituGround>(new TiandituGround);
+    snapshot->m_snapshotData = true;
+    snapshot->m_owner = m_owner;
+    snapshot->m_imageLevel = m_imageLevel; snapshot->m_terrainLevel = m_terrainLevel;
+    snapshot->m_imagery = m_imagery; snapshot->m_coarse = m_coarse;
+    snapshot->m_view = m_view;
+    snapshot->m_longitude = m_longitude; snapshot->m_latitude = m_latitude;
+    snapshot->m_terrainX = m_terrainX; snapshot->m_terrainY = m_terrainY;
+    snapshot->m_imageX = m_imageX; snapshot->m_imageY = m_imageY;
+    snapshot->m_heights = m_heights; snapshot->m_heightLevels = m_heightLevels;
+    snapshot->m_images = m_images; snapshot->m_imageLevels = m_imageLevels;
+    snapshot->m_terrainCount = m_terrainCount; snapshot->m_imageryCount = m_imageryCount;
+    lock.unlock();
+    snapshot->m_ready.store(complete, std::memory_order_release);
+    snapshot->m_terrainRevision = 14695981039346656037ULL;
     // Independent of request/completion order and camera coordinates inside
     // the same terrain footprint; lets the renderer reuse unchanged geometry.
-    m_terrainRevision = 14695981039346656037ULL;
-    const auto mix = [this](std::uint64_t value)
+    const auto mix = [&snapshot](std::uint64_t value)
     {
-        m_terrainRevision = (m_terrainRevision ^ value) * 1099511628211ULL;
+        snapshot->m_terrainRevision = (snapshot->m_terrainRevision ^ value) * 1099511628211ULL;
     };
     mix(m_terrainLevel);
-    mix(m_coarse);
+    mix(m_coarse); mix(m_view.overviewTerrainLevel);
     for(int layer = 0; layer < (m_coarse ? 2 : 1); ++layer)
     {
         mix(m_terrainX[layer]); mix(m_terrainY[layer]);
@@ -175,62 +261,123 @@ void TiandituGround::Complete(bool terrain, int index, int level, QByteArray byt
             mix(m_heightLevels[i]); mix(qHash(m_heights[i]));
         }
     }
-    for(int layer = 0; layer < (m_coarse ? 2 : 1); ++layer)
+    for(int layer = 0; layer < ImageLayerCount; ++layer)
     {
-        if(!m_imagery) continue;
-        const int side = layer ? CoarseImageSide : FineImageSide;
-        const int offset = layer ? FineImageCount : 0;
+        if(!m_imagery || !ImageLevel(layer)) continue;
+        const int side = ImageSide(layer);
+        const int offset = ImageOffset(layer);
         if(std::none_of(m_images.begin() + offset, m_images.begin() + offset + side * side,
                         [](const QImage& image) { return !image.isNull(); })) continue;
-        m_atlases[layer] = QImage(side * 256, side * 256, QImage::Format_RGBA8888);
-        m_atlases[layer].fill(Qt::transparent);
-        QPainter painter(&m_atlases[layer]);
+        // QImage sharing keeps an unchanged layer's GPU identity stable.
+        bool unchanged = false;
+        if(m_snapshot)
+        {
+            unchanged = true;
+            for(int i = offset; i < offset + side * side; ++i)
+                if(m_images[i].cacheKey() != m_snapshot->m_images[i].cacheKey()) unchanged = false;
+        }
+        if(unchanged) { snapshot->m_atlases[layer] = m_snapshot->m_atlases[layer]; continue; }
+        snapshot->m_atlases[layer] = QImage(side * 256, side * 256, QImage::Format_RGBA8888);
+        snapshot->m_atlases[layer].fill(Qt::transparent);
+        QPainter painter(&snapshot->m_atlases[layer]);
         for(int i = 0; i < side * side; ++i)
             if(!m_images[offset + i].isNull())
                 painter.drawImage((i % side) * 256, (i / side) * 256, m_images[offset + i]);
     }
-    m_ready.store(true, std::memory_order_release);
+    lock.lock();
+    m_snapshot = snapshot;
+    m_atlases = snapshot->m_atlases;
+    m_terrainRevision = snapshot->m_terrainRevision;
+    if(complete) m_ready.store(true, std::memory_order_release);
+}
+
+std::shared_ptr<TiandituGround> TiandituGround::Snapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_snapshot;
+}
+
+bool TiandituGround::Owns(const std::shared_ptr<TiandituGround>& snapshot) const
+{
+    return snapshot && snapshot->m_snapshotData && snapshot->m_owner == m_owner;
 }
 
 bool TiandituGround::Ready() const { return m_ready.load(std::memory_order_acquire); }
 
 int TiandituGround::EffectiveImageLevel() const
 {
-    if(!Ready() || !m_imagery) return 0;
-    const int x = int(TileOffset(m_longitude, m_imageLevel, m_imageX[0]));
-    const int y = int(MercatorY(m_latitude) * (1 << m_imageLevel) - m_imageY[0]);
+    if((!m_snapshotData && !Ready()) || !m_imagery) return 0;
+    const int x = int(TileOffset(m_view.fineLon, m_imageLevel, m_imageX[0]));
+    const int y = int(MercatorY(m_view.fineLat) * (1 << m_imageLevel) - m_imageY[0]);
     return m_imageLevels[y * FineImageSide + x];
 }
 
-int TiandituGround::EffectiveTerrainLevel() const
+int TiandituGround::EffectiveTerrainLevel(bool coarse) const
 {
-    return Ready() ? m_heightLevels[4] : 0;
+    return m_snapshotData || Ready() ? m_heightLevels[coarse ? 13 : 4] : 0;
+}
+
+int TiandituGround::MaximumLoadedTerrainLevel(bool coarse) const
+{
+    if(!m_snapshotData && !Ready()) return 0;
+    const auto first=m_heightLevels.begin()+(coarse?9:0);
+    return *std::max_element(first,first+9);
 }
 
 std::array<double, 4> TiandituGround::TerrainBounds(bool coarse) const
 {
     const int layer = coarse ? 1 : 0;
     if(coarse && !m_coarse) return {};
-    const double span = 360.0 / (1 << std::max(1, m_terrainLevel - layer * 2));
+    const int level = layer && m_view.overviewTerrainLevel ? m_view.overviewTerrainLevel
+        : std::max(1, m_terrainLevel - layer * 2);
+    const double span = 360.0 / (1 << level);
     return {-180.0 + m_terrainX[layer] * span, 90.0 - m_terrainY[layer] * span,
             -180.0 + (m_terrainX[layer] + 3) * span, 90.0 - (m_terrainY[layer] + 3) * span};
 }
 
 bool TiandituGround::Covers(double longitude, double latitude) const
 {
-    if(m_imagery)
+    return Covers(longitude, latitude, {longitude, latitude, longitude, latitude, m_view.coarseLevel});
+}
+
+bool TiandituGround::Covers(double longitude, double latitude, const TiandituView& view) const
+{
+    const double tx = TileOffset(longitude, m_terrainLevel, m_terrainX[0]);
+    const double ty = (90.0 - latitude) / 360.0 * (1 << m_terrainLevel) - m_terrainY[0];
+    if(tx < 0.5 || tx > 2.5 || ty < 0.5 || ty > 2.5) return false;
+    if(view.overviewTerrainLevel != m_view.overviewTerrainLevel) return false;
+    if(m_view.overviewTerrainLevel)
     {
-        const double x = TileOffset(longitude, m_imageLevel, m_imageX[0]);
-        const double y = MercatorY(latitude) * (1 << m_imageLevel) - m_imageY[0];
-        // Retain at least 2.5 tiles on every side while reusing the atlas.
-        // Crossing the nearest tile boundary shifts only one cached row/column.
-        const double margin = (FineImageSide - 1) * 0.5;
-        return x >= margin && x <= FineImageSide - margin
-            && y >= margin && y <= FineImageSide - margin;
+        const int level=m_view.overviewTerrainLevel;
+        const double x=TileOffset(view.coarseLon,level,m_terrainX[1]);
+        const double y=(90.0-view.coarseLat)/360.0*(1<<level)-m_terrainY[1];
+        if(x<0.5 || x>2.5 || y<0.5 || y>2.5) return false;
     }
-    const double x = TileOffset(longitude, m_terrainLevel, m_terrainX[0]);
-    const double y = (90.0 - latitude) / 360.0 * (1 << m_terrainLevel) - m_terrainY[0];
-    return x >= 0.5 && x <= 2.5 && y >= 0.5 && y <= 2.5;
+    if(!m_imagery) return true;
+    if(view.coarseLevel != m_view.coarseLevel) return false;
+    for(int layer = 0; layer < ImageLayerCount; ++layer)
+    {
+        const int level = ImageLevel(layer);
+        if(!level) continue;
+        const int side = ImageSide(layer);
+        const double x = TileOffset(layer == 1 ? view.coarseLon : view.fineLon, level, m_imageX[layer]);
+        const double y = MercatorY(layer == 1 ? view.coarseLat : view.fineLat) * (1 << level) - m_imageY[layer];
+        const double margin = (side - 1) * 0.5;
+        if(x < margin || x > side - margin || y < margin || y > side - margin) return false;
+    }
+    return true;
+}
+
+std::array<double, 4> TiandituGround::ImageBounds(int layer) const
+{
+    const int level = ImageLevel(layer);
+    if(!m_imagery || !level) return {};
+    const int side = ImageSide(layer);
+    const double count = 1 << level;
+    const auto latitude = [count](int row)
+    { return std::atan(std::sinh(kPi * (1.0 - 2.0 * row / count))) * 180.0 / kPi; };
+    return {-180.0 + m_imageX[layer] * 360.0 / count, latitude(m_imageY[layer]),
+            -180.0 + (m_imageX[layer] + side) * 360.0 / count, latitude(m_imageY[layer] + side)};
 }
 
 float TiandituGround::Height(double longitude, double latitude, float fallback) const
@@ -238,7 +385,8 @@ float TiandituGround::Height(double longitude, double latitude, float fallback) 
     // Blend coarse native coverage into the local DEM, then the fine patch.
     for(int layer = m_coarse ? 1 : 0; layer >= 0; --layer)
     {
-        const int requested = std::max(1, m_terrainLevel - layer * 2);
+        const int requested = layer && m_view.overviewTerrainLevel ? m_view.overviewTerrainLevel
+            : std::max(1, m_terrainLevel - layer * 2);
         const double tx = TileOffset(longitude, requested, m_terrainX[layer]);
         const double ty = (90.0 - latitude) / 360.0 * (1 << requested) - m_terrainY[layer];
         if(tx < 0.0 || ty < 0.0 || tx >= 3.0 || ty >= 3.0) continue;
@@ -269,16 +417,33 @@ float TiandituGround::Height(double longitude, double latitude, float fallback) 
     return fallback;
 }
 
-bool TiandituGround::ImageCoordinates(double longitude, double latitude, float& u, float& v, bool coarse) const
+bool TiandituGround::ImageCoordinates(double longitude, double latitude, float& u, float& v,
+    int layer, int* sourceLevel) const
 {
-    if(!m_imagery || (coarse && !m_coarse)) return false;
-    const int layer = coarse ? 1 : 0, level = std::max(1, m_imageLevel - layer * 3);
-    const int side = layer ? CoarseImageSide : FineImageSide;
-    const int offset = layer ? FineImageCount : 0;
-    const double x = TileOffset(longitude, level, m_imageX[layer]);
-    const double y = MercatorY(latitude) * (1 << level) - m_imageY[layer];
+    if(sourceLevel) *sourceLevel = 0;
+    const int level = ImageLevel(layer);
+    if(!m_imagery || !level) return false;
+    const int side = ImageSide(layer);
+    const int offset = ImageOffset(layer);
+    double x = TileOffset(longitude, level, m_imageX[layer]);
+    double y = MercatorY(latitude) * (1 << level) - m_imageY[layer];
+    constexpr double epsilon = 1e-7;
+    if(x > (1 << level) - epsilon) x = 0.0;
+    if(x < -epsilon || x > side + epsilon || y < -epsilon || y > side + epsilon) return false;
+    x = std::clamp(x, 0.0, double(side)); y = std::clamp(y, 0.0, double(side));
     u = float(x / side);
     v = float(y / side);
-    return x >= 0.0 && x < side && y >= 0.0 && y < side
-        && !m_images[offset + int(y) * side + int(x)].isNull();
+    // Atlas and tile boundaries belong to both neighbours. The caller also
+    // tests each cell interior so a missing tile cannot borrow four corners.
+    const int west = std::max(0, int(std::ceil(x - epsilon)) - 1);
+    const int east = std::min(side - 1, int(std::floor(x + epsilon)));
+    const int north = std::max(0, int(std::ceil(y - epsilon)) - 1);
+    const int south = std::min(side - 1, int(std::floor(y + epsilon)));
+    int availableLevel = 0;
+    for(int row = north; row <= south; ++row)
+        for(int column = west; column <= east; ++column)
+            if(!m_images[offset + row * side + column].isNull())
+                availableLevel = std::max(availableLevel, m_imageLevels[offset + row * side + column]);
+    if(sourceLevel) *sourceLevel = availableLevel;
+    return availableLevel != 0;
 }

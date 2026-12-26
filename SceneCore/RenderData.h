@@ -4,6 +4,7 @@
 #include <Math/VecMat.h>
 #include <Satellite/CoorSys.h>
 #include <vsg/all.h>
+#include <cstring>
 namespace MapRendererDetail
 {
 inline Math::CMatrix SkyRotationMatrix(double mjd, const Math::CMatrix& custom)
@@ -33,11 +34,11 @@ inline vsg::ref_ptr<vsg::ubvec4Array2D> ConvertRgbaImage(
     for(int y = 0; y < image.height(); ++y)
     {
         const auto* line = image.constScanLine(flipY ? image.height() - 1 - y : y);
-        for(int x = 0; x < image.width(); ++x)
-        {
-            (*data)(x, y) = vsg::ubvec4(line[x * 4], line[x * 4 + 1],
-                                       line[x * 4 + 2], opaque ? 255 : line[x * 4 + 3]);
-        }
+        static_assert(sizeof(vsg::ubvec4) == 4);
+        auto* destination = data->data() + static_cast<size_t>(y) * image.width();
+        std::memcpy(destination, line, static_cast<size_t>(image.width()) * sizeof(vsg::ubvec4));
+        if(opaque)
+            for(int x = 0; x < image.width(); ++x) destination[x][3] = 255;
     }
     return data;
 }

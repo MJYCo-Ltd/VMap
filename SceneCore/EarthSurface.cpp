@@ -3,7 +3,9 @@
 #include "GeoMath.h"
 #include "TerrainHeight.h"
 #include "TerrainMath.h"
+#include "TerrainViewMath.h"
 #include "SceneConstants.h"
+#include "TerrainShaderPrepare.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -19,14 +21,21 @@
 #include <QSaveFile>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <vector>
+#include <typeinfo>
+#include <unordered_map>
+#include <unordered_set>
 #include <vsg/state/ShaderStage.h>
 #include <vsgCs/RuntimeEnvironment.h>
+#include <vsgCs/vsgResourcePreparer.h>
 
 namespace
 {
@@ -195,6 +204,126 @@ bool SurfaceTextures(const TerrainHeightGridView& grid, QByteArray& roughnessPng
     }
     return EncodePng(roughness, roughnessPng) && EncodePng(normals, normalPng);
 }
+
+// Inspect each loaded model once, before Cesium publishes it to the main
+// thread. Only the real TILESET variant enters the shared CPU compiler; model
+// shaders, descriptors, vertex arrays and Vulkan resources are left alone.
+struct TileShaderStages : vsg::ConstVisitor
+{
+    std::vector<vsg::ShaderStages> groups;
+    std::unordered_set<const vsg::GraphicsPipeline*> pipelines;
+
+    void apply(const vsg::Object& object) override { object.traverse(*this); }
+    void apply(const vsg::StateGroup& group) override
+    {
+        for(const auto& command : group.stateCommands)
+            if(auto binding = command.cast<vsg::BindGraphicsPipeline>()) apply(*binding);
+        for(const auto& child : group.children) child->accept(*this);
+    }
+    void apply(const vsg::BindGraphicsPipeline& binding) override
+    {
+        const auto& pipeline = binding.pipeline;
+        if(!pipeline || !pipelines.insert(pipeline.get()).second) return;
+        const bool tileset = std::any_of(pipeline->stages.begin(), pipeline->stages.end(), [](const auto& stage)
+        {
+            return stage->module && stage->module->hints && stage->module->hints->defines.count("VSGCS_TILE");
+        });
+        if(tileset && std::find(groups.begin(), groups.end(), pipeline->stages) == groups.end())
+            groups.push_back(pipeline->stages);
+    }
+};
+
+class EarthTileResourcePreparer final : public vsgCs::vsgResourcePreparer
+{
+    struct Prepared
+    {
+        std::mutex mutex;
+        std::unordered_map<void*, std::vector<vsg::ShaderStages>> models;
+        const bool diagnostics = qEnvironmentVariableIsSet("VMAP_TEST_FRAME_TIMES") || qEnvironmentVariableIsSet("VMAP_TEST_CAMERA");
+        std::atomic<bool> loggedWarm{false};
+        std::atomic<bool> loggedMain{false};
+    };
+    std::shared_ptr<Prepared> m_prepared = std::make_shared<Prepared>();
+
+public:
+    using vsgCs::vsgResourcePreparer::vsgResourcePreparer;
+
+    CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> prepareInLoadThread(
+        const CesiumAsync::AsyncSystem& asyncSystem, Cesium3DTilesSelection::TileLoadResult&& result,
+        const glm::dmat4& transform, const std::any& options) override
+    {
+        return vsgCs::vsgResourcePreparer::prepareInLoadThread(asyncSystem, std::move(result), transform, options)
+            .thenInWorkerThread([prepared = m_prepared](Cesium3DTilesSelection::TileLoadResultAndRenderResources&& loaded)
+            {
+                auto* model = static_cast<vsgCs::LoadModelResult*>(loaded.pRenderResources);
+                if(model && model->modelResult)
+                {
+                    TileShaderStages stages;
+                    model->modelResult->accept(stages);
+                    if(!stages.groups.empty())
+                    {
+                        const auto start = std::chrono::steady_clock::now();
+                        for(const auto& group : stages.groups) MapRendererDetail::TerrainShaderPrepare::Warm(group);
+                        const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                        if(prepared->diagnostics && !prepared->loggedWarm.exchange(true))
+                            qInfo() << "Earth tile shader warm:" << "groups" << stages.groups.size() << "worker ms" << milliseconds;
+                        std::lock_guard lock(prepared->mutex);
+                        prepared->models.emplace(model, std::move(stages.groups));
+                    }
+                }
+                return std::move(loaded);
+            });
+    }
+
+    void* prepareInMainThread(Cesium3DTilesSelection::Tile& tile, void* loaded) override
+    {
+        std::vector<vsg::ShaderStages> groups;
+        {
+            std::lock_guard lock(m_prepared->mutex);
+            if(auto found = m_prepared->models.find(loaded); found != m_prepared->models.end())
+            {
+                groups = std::move(found->second);
+                m_prepared->models.erase(found);
+            }
+        }
+        double cpuMilliseconds = 0.0;
+        bool fallback = false;
+        for(const auto& stages : groups)
+        {
+            const auto result = MapRendererDetail::TerrainShaderPrepare::Prepare(stages);
+            cpuMilliseconds = std::max(cpuMilliseconds, result.milliseconds);
+            fallback |= !result.ready || result.fallback;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        void* result = vsgCs::vsgResourcePreparer::prepareInMainThread(tile, loaded);
+        const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if(m_prepared->diagnostics && (!m_prepared->loggedMain.exchange(true) || milliseconds >= 8.0 || fallback))
+        {
+            qInfo() << "Earth tile prepare:" << "groups" << groups.size() << "shader cpu ms" << cpuMilliseconds
+                    << "main ms" << milliseconds << "fallback" << fallback;
+        }
+        return result;
+    }
+
+    void free(Cesium3DTilesSelection::Tile& tile, void* loaded, void* main) noexcept override
+    {
+        {
+            std::lock_guard lock(m_prepared->mutex);
+            m_prepared->models.erase(loaded);
+        }
+        vsgCs::vsgResourcePreparer::free(tile, loaded, main);
+    }
+};
+
+void PrepareEarthTileResources(const vsg::ref_ptr<vsgCs::RuntimeEnvironment>& environment)
+{
+    const auto externals = environment->getTilesetExternals();
+    auto original = std::dynamic_pointer_cast<vsgCs::vsgResourcePreparer>(externals->pPrepareRendererResources);
+    if(!original || typeid(*original) != typeid(vsgCs::vsgResourcePreparer) || original->genv != environment->genv) return;
+    vsg::ref_ptr<vsg::Viewer> viewer = original->viewer;
+    if(viewer) return; // Never replace a live preparer's resources or deletion queue.
+    externals->pPrepareRendererResources = std::make_shared<EarthTileResourcePreparer>(original->genv, viewer);
+}
 }
 
 void PrepareEarthSurfaceShaders()
@@ -208,6 +337,7 @@ void PrepareEarthSurfaceShaders()
         qWarning() << "Earth surface normal guard: tile shader already in use; retaining original source";
         return;
     }
+    PrepareEarthTileResources(environment);
     const std::string anchor =
         "    vec3 N = normalize(normalDir);\n"
         "    vec3 T = normalize(q1 * st2.t - q2 * st1.t);\n"
@@ -336,6 +466,52 @@ double EarthSurfaceHeightAt(double longitude, double latitude)
     };
     TerrainMath::SampleNeighborhood(column,row,kTerrainSlices,kTerrainStacks,true,sample);
     return query.Height();
+}
+
+std::optional<vsg::dvec3> EarthSurfaceIntersection(const vsg::dvec3& eye,
+    const vsg::dvec3& direction, double maximumDistance)
+{
+    TerrainHeightGridView terrain;
+    const bool haveTerrain = ReadEarthSurfaceTerrain(terrain);
+    const int slices = haveTerrain ? kTerrainSlices : kPlainSlices;
+    const int stacks = haveTerrain ? kTerrainStacks : kPlainStacks;
+    // A local camera is below 35 km. Beyond 1200 km even the highest global
+    // mountain is behind its horizon. Stop below the ellipsoid hit as well,
+    // allowing the same below-sea-level triangle chords as the displayed mesh.
+    double limit = std::min(1200000.0, maximumDistance);
+    if(const auto ground = GeoMath::IntersectEllipsoid(eye, direction))
+        limit = std::min(limit, vsg::length(*ground - eye) + 2000.0);
+    double nearest = limit;
+    int previousColumn = -1, previousRow = -1;
+    // Neighbour cells cover the angular path between probes (at most 8 km,
+    // reduced by latitude). Exact triangle tests, rather than a height root or
+    // ellipsoid hit, preserve the nearest visible side of a mountain ridge.
+    double distance = 0.0;
+    for(int probe = 0; probe < 256 && distance <= nearest; ++probe)
+    {
+        double longitude, latitude, height;
+        GeoMath::EcefToGeodetic(eye + direction * distance, longitude, latitude, height);
+        if(height > 12000.0 && vsg::dot(eye + direction * distance, direction) > 0.0) break;
+        const int column = std::clamp(int(std::floor((longitude + 180.0) * slices / 360.0)), 0, slices - 1);
+        const int row = std::clamp(int(std::floor((90.0 - latitude) * stacks / 180.0)), 0, stacks - 1);
+        if(column != previousColumn || row != previousRow)
+        {
+            for(int y = std::max(0, row - 1); y <= std::min(stacks - 1, row + 1); ++y)
+                for(int dx = -1; dx <= 1; ++dx)
+                {
+                    const int x = (column + dx + slices) % slices;
+                    const vsg::dvec3 a(GlobalSurfaceVertex(terrain, x, y, slices, stacks));
+                    const vsg::dvec3 b(GlobalSurfaceVertex(terrain, x + 1, y, slices, stacks));
+                    const vsg::dvec3 c(GlobalSurfaceVertex(terrain, x, y + 1, slices, stacks));
+                    const vsg::dvec3 d(GlobalSurfaceVertex(terrain, x + 1, y + 1, slices, stacks));
+                    TerrainViewMath::IntersectTriangle(eye,direction,a,c,b,nearest);
+                    TerrainViewMath::IntersectTriangle(eye,direction,b,c,d,nearest);
+                }
+            previousColumn = column;previousRow = row;
+        }
+        distance += std::max(1000.0, 8000.0 * std::cos(latitude * VMapConstants::DegToRad));
+    }
+    return nearest < limit ? std::optional<vsg::dvec3>(eye + direction * nearest) : std::nullopt;
 }
 
 bool WriteEllipsoidTileset(const std::string& dir)

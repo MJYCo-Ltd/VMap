@@ -5,6 +5,7 @@
 #include "TerrainMath.h"
 #include "TerrainGeometryMath.h"
 #include "SceneConstants.h"
+#include "RenderData.h"
 #include <QDir>
 #include <QPainter>
 #include <QDebug>
@@ -41,6 +42,12 @@ struct BasePoint
     vsg::vec3 position, normal;
     float height{};
 };
+struct TextureMesh
+{
+    std::shared_ptr<const LocalTerrainGeometry> geometry;
+    std::vector<std::array<double,2>> coordinates;
+    std::vector<uint32_t> triangles;
+};
 BasePoint SampleBase(const LocalTerrainGeometry& g, double x, double y)
 {
     const auto cell = [](const std::vector<double>& axis, double value)
@@ -72,7 +79,7 @@ bool Intersects(const LocalTerrainGeometry& g, std::array<double,4> bounds)
 }
 int TerrainDensity(const TiandituGround& native)
 {
-    return std::max((1<<std::max(1,native.EffectiveTerrainLevel()))*149,1<<native.ImageLevel());
+    return native.TerrainCount() ? std::max((1<<std::max(1,native.MaximumLoadedTerrainLevel()))*149,1<<native.TerrainLevel()) : 0;
 }
 void RefineAxis(std::vector<double>& axis, double origin, double start, double end, double step)
 {
@@ -117,6 +124,15 @@ struct LocalTerrainWorker::State
     TerrainMath::Cache<std::string,std::shared_ptr<LocalTerrainBase>,3> bases;
     TerrainMath::Cache<std::string,std::vector<std::shared_ptr<const LocalTerrainGeometry>>,4,true> focus;
     TerrainMath::Cache<std::string,QImage,96> localImages;
+    TerrainMath::Cache<std::string,std::shared_ptr<TextureMesh>,4,true> textureMeshes;
+    struct Texture
+    {
+        QImage source;
+        vsg::ref_ptr<vsg::Data> pixels;
+    };
+    // At most three complete views' worth of pixel buffers. Retaining the
+    // immutable QImage also keeps its identity alive until eviction.
+    TerrainMath::Cache<std::string,Texture,12,true> textures;
     std::thread worker;
 
     State() : worker([this]{ Run(); }) {}
@@ -130,6 +146,16 @@ struct LocalTerrainWorker::State
     bool Cancelled(uint64_t id) const { return generation.load(std::memory_order_relaxed)!=id; }
     std::string Key(const RequestData& r) const
     { return r.dir+"|"+std::to_string(r.imagery)+"|"+std::to_string(r.x)+"/"+std::to_string(r.y); }
+
+    vsg::ref_ptr<vsg::Data> TexturePixels(const QImage& source,VkFormat format)
+    {
+        if(source.isNull()) return {};
+        const std::string key=std::to_string(source.cacheKey())+"|"+std::to_string(static_cast<int>(format));
+        if(auto cached=textures.Find(key)) return cached->pixels;
+        auto pixels=MapRendererDetail::ConvertRgbaImage(source,format);
+        if(pixels) textures.Insert(key,{source,pixels});
+        return pixels;
+    }
 
     std::shared_ptr<std::vector<float>> DemTile(int x,int y)
     {
@@ -187,30 +213,208 @@ struct LocalTerrainWorker::State
         return result;
     }
 
+    std::shared_ptr<TextureMesh> ImageMesh(const std::shared_ptr<const LocalTerrainGeometry>& source,
+        const std::shared_ptr<TiandituGround>& native)
+    {
+        if(!native) return {};
+        bool availableImage=false;
+        for(int layer=0;layer<TiandituGround::ImageLayerCount;++layer)
+            availableImage|=!native->Image(layer).isNull();
+        if(!availableImage) return {};
+        const auto& g=*source;
+        std::string key=std::to_string(reinterpret_cast<std::uintptr_t>(source.get()));
+        std::vector<double> cutX,cutY;
+        std::vector<std::array<double,4>> regions;
+        for(int layer=0;layer<TiandituGround::ImageLayerCount;++layer)
+        {
+            const bool available=!native->Image(layer).isNull();
+            key+=available?"|image":"|empty";
+            const auto bounds=native->ImageBounds(layer);
+            for(double value:bounds) key+="|"+std::to_string(value);
+            if(!available || !Intersects(g,bounds)) continue;
+            const int side=layer?4:6;
+            const double west=East(bounds[0],g.west),span=bounds[2]-bounds[0];
+            regions.push_back({west,g.north-bounds[1],west+span,g.north-bounds[3]});
+            const auto mercator=[](double latitude)
+            {return std::asinh(std::tan(latitude*kPi/180.0));};
+            const double north=mercator(bounds[1]),south=mercator(bounds[3]);
+            for(int i=0;i<=side;++i)
+            {
+                cutX.push_back(west+span*i/side);
+                cutY.push_back(g.north-std::atan(std::sinh(north+(south-north)*i/side))*180.0/kPi);
+            }
+        }
+        if(auto cached=textureMeshes.Find(key)) return *cached;
+        const auto filter=[](std::vector<double>& cuts,const std::vector<double>& axis)
+        {
+            std::erase_if(cuts,[&](double value)
+            {
+                if(value<=axis.front()+1e-9 || value>=axis.back()-1e-9) return true;
+                const auto next=std::lower_bound(axis.begin(),axis.end(),value);
+                return (next!=axis.end() && std::abs(*next-value)<1e-9)
+                    || (next!=axis.begin() && std::abs(*std::prev(next)-value)<1e-9);
+            });
+            std::sort(cuts.begin(),cuts.end());
+            cuts.erase(std::unique(cuts.begin(),cuts.end(),[](double a,double b){return std::abs(a-b)<1e-9;}),cuts.end());
+        };
+        filter(cutX,g.x);filter(cutY,g.y);
+        if(cutX.empty() && cutY.empty()) return {};
+        auto mesh=std::make_shared<TextureMesh>();
+        auto clipped=std::make_shared<LocalTerrainGeometry>(g);
+        clipped->surfaceSource=g.surfaceSource?g.surfaceSource:source;
+        mesh->geometry=clipped;
+        const size_t w=g.x.size(),h=g.y.size();
+        for(size_t y=0;y<h;++y)
+            for(size_t x=0;x<w;++x) mesh->coordinates.push_back({g.x[x],g.y[y]});
+        struct Point
+        {
+            double x,y;
+            vsg::vec3 position,normal;
+            vsg::vec2 uv;
+            float height;
+        };
+        for(size_t y=0;y+1<h;++y)
+            for(size_t x=0;x+1<w;++x)
+            {
+                const uint32_t a=static_cast<uint32_t>(y*w+x),b=a+1,c=a+static_cast<uint32_t>(w),d=c+1;
+                const bool intersects=std::any_of(regions.begin(),regions.end(),[&](const auto& region)
+                {return g.x[x+1]>=region[0] && g.x[x]<=region[2] && g.y[y+1]>=region[1] && g.y[y]<=region[3];});
+                if(!intersects) {mesh->triangles.insert(mesh->triangles.end(),{a,c,b,b,c,d});continue;}
+                const auto beginX=std::upper_bound(cutX.begin(),cutX.end(),g.x[x]+1e-9);
+                const auto endX=std::lower_bound(cutX.begin(),cutX.end(),g.x[x+1]-1e-9);
+                const auto beginY=std::upper_bound(cutY.begin(),cutY.end(),g.y[y]+1e-9);
+                const auto endY=std::lower_bound(cutY.begin(),cutY.end(),g.y[y+1]-1e-9);
+                if(beginX==endX && beginY==endY)
+                {mesh->triangles.insert(mesh->triangles.end(),{a,c,b,b,c,d});continue;}
+                for(const auto triangle:std::array<std::array<uint32_t,3>,2>{{{a,c,b},{b,c,d}}})
+                {
+                    std::vector<std::vector<Point>> polygons(1);
+                    for(auto i:triangle)
+                        polygons[0].push_back({g.x[i%w],g.y[i/w],g.vertices[i],g.normals[i],g.localUv[i],g.heights[i]});
+                    const auto split=[&](double boundary,bool vertical)
+                    {
+                        std::vector<std::vector<Point>> next;
+                        for(const auto& polygon:polygons)
+                        {
+                            std::vector<Point> halves[2];
+                            for(size_t i=0;i<polygon.size();++i)
+                            {
+                                const auto& p=polygon[i];const auto& q=polygon[(i+1)%polygon.size()];
+                                const double dp=(vertical?p.x:p.y)-boundary,dq=(vertical?q.x:q.y)-boundary;
+                                if(dp<=1e-12) halves[0].push_back(p);
+                                if(dp>=-1e-12) halves[1].push_back(p);
+                                if((dp< -1e-12 && dq>1e-12)||(dp>1e-12 && dq< -1e-12))
+                                {
+                                    const double t=dp/(dp-dq);const float f=static_cast<float>(t);
+                                    Point edge{p.x+(q.x-p.x)*t,p.y+(q.y-p.y)*t,
+                                        p.position+(q.position-p.position)*f,p.normal+(q.normal-p.normal)*f,
+                                        p.uv+(q.uv-p.uv)*f,p.height+(q.height-p.height)*f};
+                                    halves[0].push_back(edge);halves[1].push_back(edge);
+                                }
+                            }
+                            for(auto& half:halves) if(half.size()>=3) next.push_back(std::move(half));
+                        }
+                        polygons=std::move(next);
+                    };
+                    for(auto at=beginX;at!=endX;++at) split(*at,true);
+                    for(auto at=beginY;at!=endY;++at) split(*at,false);
+                    for(const auto& polygon:polygons)
+                    {
+                        const auto first=static_cast<uint32_t>(clipped->vertices.size());
+                        for(const auto& p:polygon)
+                        {
+                            clipped->vertices.push_back(p.position);clipped->normals.push_back(vsg::normalize(p.normal));
+                            clipped->heights.push_back(p.height);clipped->localUv.push_back(p.uv);
+                            mesh->coordinates.push_back({p.x,p.y});
+                        }
+                        for(uint32_t i=1;i+1<polygon.size();++i)
+                            mesh->triangles.insert(mesh->triangles.end(),{first,first+i,first+i+1});
+                    }
+                }
+            }
+        return textureMeshes.Insert(key,mesh);
+    }
+
     std::shared_ptr<LocalTerrainChunk> TextureChunk(const std::shared_ptr<const LocalTerrainGeometry>& geometry,
         const std::shared_ptr<TiandituGround>& native)
     {
         auto chunk=std::make_shared<LocalTerrainChunk>();
-        chunk->geometry=geometry;
-        const auto& g=*geometry;
-        const size_t w=g.x.size(),h=g.y.size(),count=w*h;
+        const auto mesh=ImageMesh(geometry,native);
+        chunk->geometry=mesh?mesh->geometry:geometry;
+        const auto& g=*chunk->geometry;
+        const size_t w=g.x.size(),h=g.y.size(),count=g.vertices.size();
         std::vector<uint8_t> image(count,0);
-        if(native && !native->Image().isNull()) chunk->fineUv.resize(count);
-        if(native && !native->Image(true).isNull()) chunk->coarseUv.resize(count);
-        for(size_t y=0;y<h;++y)
-            for(size_t x=0;x<w;++x)
+        bool availableImage=false;
+        std::array<std::array<double,4>,TiandituGround::ImageLayerCount> regions{};
+        for(int layer=0;layer<TiandituGround::ImageLayerCount && native;++layer)
+        {
+            if(native->Image(layer).isNull()) continue;
+            availableImage=true;chunk->imageUv[layer].resize(count);
+            const auto bounds=native->ImageBounds(layer);
+            const double west=East(bounds[0],g.west);
+            regions[layer]={west,g.north-bounds[1],west+bounds[2]-bounds[0],g.north-bounds[3]};
+        }
+        if(availableImage)
+        for(size_t i=0;i<count;++i)
             {
-                const size_t i=y*w+x;
-                const double lon=std::remainder(g.west+g.x[x],360.0),lat=g.north-g.y[y];
-                if(!chunk->fineUv.empty() && native->ImageCoordinates(lon,lat,chunk->fineUv[i].x,chunk->fineUv[i].y)) image[i]|=1;
-                if(!chunk->coarseUv.empty() && native->ImageCoordinates(lon,lat,chunk->coarseUv[i].x,chunk->coarseUv[i].y,true)) image[i]|=2;
+                const double x=mesh?mesh->coordinates[i][0]:g.x[i%w],y=mesh?mesh->coordinates[i][1]:g.y[i/w];
+                const auto inside=[&](int layer)
+                {
+                    const auto& bounds=regions[layer];
+                    return x>=bounds[0]-1e-9 && x<=bounds[2]+1e-9 && y>=bounds[1]-1e-9 && y<=bounds[3]+1e-9;
+                };
+                for(int layer=0;layer<TiandituGround::ImageLayerCount;++layer)
+                {
+                    auto& uv=chunk->imageUv[layer];
+                    if(uv.empty() || !inside(layer)) continue;
+                    if(native->ImageCoordinates(g.west+x,g.north-y,uv[i].x,uv[i].y,layer)) image[i]|=1u<<layer;
+                }
             }
+        const auto sourceAt=[&](uint8_t common,double longitude,double latitude)
+        {
+            int source=0,bestLevel=0;
+            // A fine tile may have fallen back farther than an available
+            // middle tile. Preserve the old two-layer order when no middle
+            // tier is requested, and otherwise compare true source levels.
+            for(int layer: {0,2,1})
+            {
+                if(!(common&(1u<<layer))) continue;
+                float u{},v{};int level=0;
+                if(!native->ImageCoordinates(longitude,latitude,u,v,layer,&level)) continue;
+                if(!native->ImageLevel(2)) return (layer+1)*2;
+                if(level>bestLevel) {bestLevel=level;source=(layer+1)*2;}
+            }
+            return source;
+        };
+        if(mesh)
+        {
+            for(size_t i=0;i<mesh->triangles.size();i+=3)
+            {
+                const auto a=mesh->triangles[i],b=mesh->triangles[i+1],c=mesh->triangles[i+2];
+                const uint8_t common=image[a]&image[b]&image[c];
+                int source=0;
+                if(common)
+                {
+                    const double lon=g.west+(mesh->coordinates[a][0]+mesh->coordinates[b][0]+mesh->coordinates[c][0])/3.0;
+                    const double lat=g.north-(mesh->coordinates[a][1]+mesh->coordinates[b][1]+mesh->coordinates[c][1])/3.0;
+                    source=sourceAt(common,lon,lat);
+                }
+                const int land=g.heights[a]+g.heights[b]+g.heights[c]>0.0f?1:0;
+                auto& indices=chunk->indices[source+land];indices.insert(indices.end(),{a,b,c});
+            }
+            return chunk;
+        }
         for(size_t y=0;y+1<h;++y)
             for(size_t x=0;x+1<w;++x)
             {
                 const uint32_t a=static_cast<uint32_t>(y*w+x),b=a+1,c=a+static_cast<uint32_t>(w),d=c+1;
                 const uint8_t common=image[a]&image[b]&image[c]&image[d];
-                const int source=(common&1)?2:(common&2)?4:0;
+                int source=0;
+                if(common)
+                {
+                    const double lon=g.west+(g.x[x]+g.x[x+1])*0.5,lat=g.north-(g.y[y]+g.y[y+1])*0.5;
+                    source=sourceAt(common,lon,lat);
+                }
                 const int land=g.heights[a]+g.heights[b]+g.heights[c]+g.heights[d]>0.0f?1:0;
                 auto& indices=chunk->indices[source+land];
                 indices.insert(indices.end(),{a,c,b,b,c,d});
@@ -293,8 +497,8 @@ struct LocalTerrainWorker::State
         TerrainMath::Bound(g.vertices,g.bound);
     }
 
-    std::shared_ptr<LocalTerrainGeometry> Refine(const LocalTerrainBase& base,const LocalTerrainGeometry& source,
-        const RequestData& r)
+    std::shared_ptr<LocalTerrainGeometry> RefineAxes(const LocalTerrainGeometry& source,
+        const RequestData& r,double outerScale)
     {
         auto g=std::make_shared<LocalTerrainGeometry>();
         g->west=source.west;g->north=source.north;g->x=source.x;g->y=source.y;
@@ -307,8 +511,28 @@ struct LocalTerrainWorker::State
             RefineAxis(g->x,source.west,west,west+bounds[2]-bounds[0],step);
             RefineAxis(g->y,-source.north,-bounds[1],-bounds[3],step);
         };
-        add(coarse,spacing*16.0);
-        add(fine,spacing);
+        const int outerLevel=r.native->MaximumLoadedTerrainLevel(true);
+        if(!r.native->View().overviewTerrainLevel)
+        {
+            // Preserve the established near-vertical outer transition. Giving
+            // both nested rectangles 447 samples per axis multiplies their
+            // combined Cartesian grid, even though their areas are bounded.
+            if(outerLevel>0) add(coarse,spacing*16.0);
+            add(fine,spacing);
+        }
+        else
+        {
+            // Keep every fine sample; only the distant overview can be thinned
+            // by the whole-request planning pass below.
+            add(fine,spacing);
+            if(outerLevel>0 && outerScale>0.0) add(coarse,outerScale*360.0/((1<<outerLevel)*149.0));
+        }
+        return g;
+    }
+
+    std::shared_ptr<LocalTerrainGeometry> Refine(const LocalTerrainBase& base,const LocalTerrainGeometry& source,
+        const RequestData& r,std::shared_ptr<LocalTerrainGeometry> g)
+    {
         const size_t w=g->x.size(),h=g->y.size();
         g->vertices.reserve(w*h);g->heights.reserve(w*h);g->localUv.reserve(w*h);g->normals.resize(w*h);
         for(size_t y=0;y<h;++y)
@@ -357,22 +581,61 @@ struct LocalTerrainWorker::State
         if(!found)
         {
             std::vector<std::shared_ptr<const LocalTerrainGeometry>> geometries;
-            size_t vertices=0;
-            for(const auto& chunk:base.chunks)
+            std::vector<std::shared_ptr<LocalTerrainGeometry>> plans(base.chunks.size());
+            double outerScale=1.0;
+            size_t plannedVertices=0;
+            for(;;)
+            {
+                plannedVertices=0;
+                for(size_t i=0;i<base.chunks.size();++i)
+                {
+                    if(Cancelled(r.generation)) return {};
+                    const auto& source=*base.chunks[i]->geometry;
+                    if(r.native->TerrainCount() && (Intersects(source,r.native->TerrainBounds()) || Intersects(source,r.native->TerrainBounds(true))))
+                    {
+                        plans[i]=RefineAxes(source,r,outerScale);
+                        plannedVertices+=plans[i]->x.size()*plans[i]->y.size();
+                    }
+                }
+                if(plannedVertices<=800000 || !r.native->View().overviewTerrainLevel || outerScale==0.0) break;
+                // Axis planning is cheap: no DEM resampling, ECEF conversion
+                // or normal generation is repeated when the outer grid grows.
+                outerScale=outerScale<64.0?outerScale*2.0:0.0;
+            }
+            if(plannedVertices>800000)
+            {
+                // A very broad overview can include the entire existing base.
+                // If even its original axes exhaust the remaining budget, keep
+                // the farthest outer blocks unchanged rather than drop the
+                // whole result or reduce the fine camera-area precision.
+                std::vector<size_t> outer;
+                for(size_t i=0;i<plans.size();++i)
+                    if(plans[i] && !Intersects(*base.chunks[i]->geometry,r.native->TerrainBounds())) outer.push_back(i);
+                const auto distance=[&](size_t i)
+                {
+                    const auto& g=*base.chunks[i]->geometry;
+                    const double dx=East(g.west+g.x.back()*0.5,r.native->View().coarseLon);
+                    const double dy=g.north-g.y.back()*0.5-r.native->View().coarseLat;
+                    return dx*dx+dy*dy;
+                };
+                std::sort(outer.begin(),outer.end(),[&](size_t a,size_t b){return distance(a)>distance(b);});
+                for(auto i:outer)
+                {
+                    if(plannedVertices<=800000) break;
+                    plannedVertices-=plans[i]->x.size()*plans[i]->y.size();
+                    plans[i].reset();
+                }
+            }
+            for(size_t i=0;i<base.chunks.size();++i)
             {
                 if(Cancelled(r.generation)) return {};
-                const auto& source=*chunk->geometry;
-                if(Intersects(source,r.native->TerrainBounds()) || Intersects(source,r.native->TerrainBounds(true)))
+                if(plans[i])
                 {
-                    auto refined=Refine(base,source,r);
+                    auto refined=Refine(base,*base.chunks[i]->geometry,r,std::move(plans[i]));
                     if(!refined) return {};
-                    vertices+=refined->vertices.size();
-                    // The true fine footprint is at most 450x450 samples. A
-                    // bounded outer transition must never become a globe mesh.
-                    if(vertices>800000) return {};
                     geometries.push_back(refined);
                 }
-                else geometries.push_back(chunk->geometry);
+                else geometries.push_back(base.chunks[i]->geometry);
             }
             found=&focus.Insert(key,std::move(geometries));
         }
@@ -380,9 +643,12 @@ struct LocalTerrainWorker::State
         {
             if(Cancelled(r.generation)) return {};
             const auto& geometry=(*found)[i];
-            result->totalVertices+=static_cast<uint32_t>(geometry->vertices.size());
-            if(geometry==base.chunks[i]->geometry) result->chunks.push_back(base.chunks[i]);
+            bool image=false;
+            for(int layer=0;layer<TiandituGround::ImageLayerCount;++layer)
+                image|=!r.native->Image(layer).isNull() && Intersects(*geometry,r.native->ImageBounds(layer));
+            if(geometry==base.chunks[i]->geometry && !image) result->chunks.push_back(base.chunks[i]);
             else {result->chunks.push_back(TextureChunk(geometry,r.native));++result->rebuiltChunks;}
+            result->totalVertices+=static_cast<uint32_t>(result->chunks.back()->geometry->vertices.size());
         }
         return result;
     }
@@ -403,9 +669,25 @@ struct LocalTerrainWorker::State
                     request.x=prefetch->first;request.y=prefetch->second;prefetch.reset();prefetchOnly=true;
                 }
             }
-            if(prefetchOnly) {bool hit=false;Base(request,hit);continue;}
+            if(prefetchOnly)
+            {
+                bool hit=false;const auto base=Base(request,hit);
+                if(base && !Cancelled(request.generation)) TexturePixels(base->image,VK_FORMAT_R8G8B8A8_UNORM);
+                continue;
+            }
             auto result=Build(request);
             if(Cancelled(request.generation)) continue;
+            if(result && result->base)
+            {
+                result->textures[0]=TexturePixels(result->base->image,VK_FORMAT_R8G8B8A8_UNORM);
+                for(int layer=0;layer<TiandituGround::ImageLayerCount && result->native;++layer)
+                {
+                    if(Cancelled(request.generation)) break;
+                    result->textures[layer+1]=TexturePixels(result->native->Image(layer),VK_FORMAT_R8G8B8A8_SRGB);
+                }
+                if(Cancelled(request.generation)) continue;
+            }
+            if(!result) {result=std::make_shared<LocalTerrainResult>();result->generation=request.generation;}
             if(!result || !result->base)
                 qWarning()<<"Local terrain worker: unavailable/cancelled staging"<<request.x<<request.y<<request.generation;
             std::lock_guard<std::mutex> lock(mutex);

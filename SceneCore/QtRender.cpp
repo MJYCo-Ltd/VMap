@@ -8,6 +8,7 @@
 #include "MapRenderer.h"
 #include "HdrPass.h"
 #include "EarthSurface.h"
+#include "TerrainShaderPrepare.h"
 #include "GeoMath.h"
 #include "WinCapture.h"
 
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <vector>
 
 #ifdef _WIN32
@@ -386,16 +388,28 @@ void QtRender::RenderLoop()
         return;
     }
 
+    // Test-only present timestamps stay in memory until rendering has stopped.
+    const bool measureFrameTimes = qEnvironmentVariable("VMAP_TEST_FRAME_TIMES") == "1";
+    constexpr size_t maximumPresentTimes = 65536;
+    std::vector<std::pair<std::uint64_t, std::int64_t>> presentTimes;
+    if(measureFrameTimes) presentTimes.reserve(maximumPresentTimes);
+    bool presentTimesOverflow = false;
     FrameWaiter frameWaiter;
     while(!m_stop.load())
     {
         const auto begin = std::chrono::steady_clock::now();
+        std::pair<std::uint64_t, std::int64_t> presentation{0, -1};
         try
         {
-            Frame();
+            Frame(measureFrameTimes ? &presentation : nullptr);
         }
         catch(...)
         {
+        }
+        if(measureFrameTimes && presentation.second >= 0)
+        {
+            if(presentTimes.size() < maximumPresentTimes) presentTimes.push_back(presentation);
+            else presentTimesOverflow = true;
         }
         const int fps = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->GetFrameRate() : 60;
         const auto budget = std::chrono::duration<double>(1.0 / std::max(1, fps));
@@ -406,11 +420,21 @@ void QtRender::RenderLoop()
         }
     }
 
+    if(measureFrameTimes)
+    {
+        std::fprintf(stderr, "VMap frame times: begin count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
+        for(const auto& [frame, time] : presentTimes)
+            std::fprintf(stderr, "VMap present: frame %llu time_us %lld\n", static_cast<unsigned long long>(frame), static_cast<long long>(time));
+        std::fprintf(stderr, "VMap frame times: end count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
+        std::fflush(stderr);
+    }
+
     if(m_viewer)
     {
         m_viewer->deviceWaitIdle();
         m_viewer->close();
         m_viewer = {};
+        MapRendererDetail::TerrainShaderPrepare::Drain();
     }
     m_ready.store(false);
 }
@@ -632,7 +656,7 @@ void QtRender::PublishCameraSnapshot()
     m_snapshot = snapshot;
 }
 
-void QtRender::Frame()
+void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
 {
     if(!m_ready.load() || !m_viewer || !m_viewer->advanceToNextFrame())
     {
@@ -690,6 +714,12 @@ void QtRender::Frame()
     PublishCameraSnapshot();
     m_viewer->recordAndSubmit();
     m_viewer->present();
+    if(presentation)
+    {
+        presentation->second = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        presentation->first = m_viewer->getFrameStamp()->frameCount;
+    }
     if(m_hdrPass) m_hdrPass->OnPresented();
     if(m_mapRenderer)
     {

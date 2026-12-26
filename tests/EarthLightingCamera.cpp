@@ -282,4 +282,61 @@ void CheckTerrainLodImages(CaptureResults& captures)
     captures.Check(rgbDifference(captures.images[0], captures.images[7]) <= 0.01,
         "terrain LOD return view is visually stable");
 }
+
+const char* TerrainViewCaseLabel(int index)
+{
+    constexpr std::array labels{"dabie-horizon-north", "dabie-horizon-east",
+        "dabie-horizon-south", "dabie-horizon-north-return", "dabie-horizon-east-offset-return"};
+    return labels[index];
+}
+
+void ApplyTerrainViewCase(int index, IMap* map, IViewPort* view)
+{
+    map->ChangeMapType(MAP_3D);
+    map->SetShowAtmosphere(false);
+    map->UpdateDate(60847.1666667);
+    SceneViewPoint point;
+    point.stPos.dX = 116.18;
+    point.stPos.dY = 31.07;
+    point.stPos.dZ = 1590;
+    point.fDistance = 1;
+    point.fElev = 0;
+    // MapControl convention: 0 north, 90 east, 180 south.
+    constexpr std::array azimuths{0.0f, 90.0f, 180.0f, 0.0f, 93.0f};
+    point.fAzimuth = azimuths[index];
+    view->SetViewPoint(point, 0);
+    std::fprintf(stderr, "Terrain view start: index %d label %s azimuth %.1f elevation %.1f distance %.1f\n",
+        index, TerrainViewCaseLabel(index), double(point.fAzimuth), double(point.fElev), double(point.fDistance));
+    std::fflush(stderr);
+}
+
+void CheckTerrainViewImages(CaptureResults& captures)
+{
+    for (int i = 0; i < TerrainViewCaptureCount; ++i)
+    {
+        captures.Check(captures.means[i] > 1.0, TerrainViewCaseLabel(i));
+        const auto& image = captures.images[i];
+        double gradient = 0;
+        int count = 0;
+        // Inspect foreground terrain as well as the visible mountain horizon.
+        for (int y = image.height() / 2; y < image.height() * 4 / 5; ++y)
+            for (int x = image.width() * 2 / 5; x < image.width() * 3 / 5; ++x)
+            {
+                const auto* pixel = image.constScanLine(y) + 3 * x;
+                const auto* next = pixel + 3;
+                for (int c = 0; c < 3; ++c) gradient += std::abs(int(next[c]) - int(pixel[c]));
+                count += 3;
+            }
+        const double texture = count ? gradient / count : 0;
+        std::printf("Terrain view center texture: index %d gradient %.6f\n", i, texture);
+        captures.Check(texture > 0.08, "terrain view center contains rendered surface texture");
+    }
+    captures.Check(rgbDifference(captures.images[0], captures.images[1]) > 0.01,
+        "terrain view in-place east rotation changes the rendered view");
+    captures.Check(rgbDifference(captures.images[1], captures.images[2]) > 0.01,
+        "terrain view in-place south rotation changes the rendered view");
+    captures.Check(rgbDifference(captures.images[0], captures.images[3]) <= 0.01,
+        "terrain view return direction is visually stable");
+}
+
 }

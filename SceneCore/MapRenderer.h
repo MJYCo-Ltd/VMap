@@ -34,6 +34,7 @@ class TiandituGround;
 class LocalTerrainWorker;
 struct LocalTerrainResult;
 struct LocalTerrainRenderState;
+struct TerrainViewState;
 
 // Private renderer facts shared with probe extraction; the loaded instance is
 // the source, not a second registry of business models.
@@ -145,11 +146,11 @@ private:
     std::shared_ptr<TiandituGround> m_appliedTiandituGround;
     std::shared_ptr<LocalTerrainWorker> m_localTerrainWorker;
     std::shared_ptr<LocalTerrainRenderState> m_localTerrainRender;
+    std::shared_ptr<TerrainViewState> m_terrainView;
     std::shared_ptr<const LocalTerrainResult> m_localTerrainApplied;
     std::shared_ptr<TiandituGround> m_localTerrainRequestedNative;
     uint64_t m_localTerrainGeneration{};
     int m_imageLod{}, m_heightLod{};
-    double m_localPreviousLon{}, m_localPreviousLat{};
     bool m_groundClearanceAnchor{};
     double m_groundAnchorLon{}, m_groundAnchorLat{};
     std::unordered_map<int,std::pair<int,int>> m_localTerrainAnchors;

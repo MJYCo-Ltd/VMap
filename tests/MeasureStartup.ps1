@@ -6,6 +6,8 @@ param(
     [string]$BuildDir = "$PSScriptRoot\..\build-rel",
     [int]$MaxFirstFrameMs = 15000,
     [ValidateRange(0, 600)][int]$FpsSamples = 0,
+    [switch]$MeasureFrameTimes,
+    [switch]$ColdTileCache,
     [switch]$RequireHdr,
     [switch]$ValidateVulkan,
     [switch]$CheckLighting,
@@ -22,6 +24,7 @@ param(
     [switch]$CheckCamera,
     [switch]$CheckTianditu,
     [switch]$CheckTerrainLod,
+    [switch]$CheckTerrainView,
     [switch]$CheckSky,
     [switch]$SkyFps,
     [switch]$CheckWeather,
@@ -51,12 +54,15 @@ if ($ValidateVulkan -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_khronos_val
 if ($FpsSamples -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_monitor.json")) {
     throw "VK_LAYER_LUNARG_monitor unavailable in $LayerDir"
 }
-if (($CheckLighting -or $CheckModels -or $DenseFps -or $OversizeFps -or $CheckInstancePages -or $CheckCamera -or $CheckTianditu -or $CheckTerrainLod -or $CheckSky -or $SkyFps -or $CheckWeather -or $WeatherFps) -and !(Test-Path -LiteralPath "$bin\VMapEarthLighting.exe")) {
+if (($CheckLighting -or $CheckModels -or $DenseFps -or $OversizeFps -or $CheckInstancePages -or $CheckCamera -or $CheckTianditu -or $CheckTerrainLod -or $CheckTerrainView -or $CheckSky -or $SkyFps -or $CheckWeather -or $WeatherFps) -and !(Test-Path -LiteralPath "$bin\VMapEarthLighting.exe")) {
     throw 'Build the Release target VMapEarthLighting before using lighting or reflection checks'
 }
-if ($CheckTerrainLod -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_api_dump.json")) {
+if (($CheckTerrainLod -or $CheckTerrainView) -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_api_dump.json")) {
     throw 'Terrain LOD timing requires the Vulkan SDK VkLayer_api_dump.json'
 }
+if ($ColdTileCache -and !$MeasureFrameTimes) { throw '-ColdTileCache requires -MeasureFrameTimes' }
+if ($MeasureFrameTimes -and (!$FpsSamples -or !$Example.Count)) { throw '-MeasureFrameTimes requires positive -FpsSamples and at least one ordinary -Example' }
+if ($MeasureFrameTimes -and $MeasureGpuMemory) { throw '-MeasureFrameTimes measures through immediate FPS-run closure; run -MeasureGpuMemory separately' }
 if (($DenseFps -or $OversizeFps -or $MeasureGpuMemory -or $SkyFps -or $WeatherFps) -and !$FpsSamples) { throw 'Benchmarks require a positive -FpsSamples value' }
 if ($WeatherFrame -and $WeatherFrame -le 30) { throw '-WeatherFrame must be greater than the existing frame 30' }
 if ($CheckGfsProfile -and !$CheckGfs) { throw '-CheckGfsProfile requires -CheckGfs' }
@@ -195,10 +201,26 @@ function Test-VMapCamera([string]$dir) {
     }
     $wheelStart = $rows | Where-Object Case -eq 18
     $wheelEnd = $rows | Where-Object Case -eq 19
+    $rawClearanceStart = $wheelStart.RawEye - $wheelStart.Ground
+    $rawClearanceEnd = $wheelEnd.RawEye - $wheelEnd.Ground
+    $rawClearanceDelta = $rawClearanceEnd - $rawClearanceStart
+    $rawMovement = $wheelEnd.RawEye - $wheelStart.RawEye
+    if ([math]::Abs($wheelEnd.Ground - $wheelStart.Ground) -gt 0.001) {
+        $terrainChanges = @(Get-VMapTerrainApplications (Get-Content -LiteralPath "$dir\stderr.txt" -Raw) | Where-Object {
+            $_.Frame -gt $wheelStart.Frame -and $_.Frame -le $wheelEnd.Frame -and
+            $_.ChangedChunks -gt 0 -and $_.Vertices -gt 0 -and
+            [math]::Abs($_.Longitude - $wheelEnd.Longitude) -lt 0.1 -and
+            [math]::Abs($_.Latitude - $wheelEnd.Latitude) -lt 0.1
+        })
+        if (!$terrainChanges) { throw "Wheel ground changed without an applied terrain mesh in its capture interval. See $dir" }
+        # Compare both raw poses against their actual rendered terrain datum.
+        $rawMovement = $rawClearanceDelta
+    }
     if ($wheelStart.Clearance -gt 3.1 -or $wheelStart.Near -gt 1 -or
         $wheelEnd.Clearance -le $wheelStart.Clearance + 0.1 -or
         $wheelEnd.Clearance -gt $wheelStart.Clearance + 5.0 -or
-        $wheelEnd.RawEye -le $wheelStart.RawEye + 0.1) {
+        $rawMovement -le 0.1 -or
+        [math]::Abs($rawClearanceDelta - ($wheelEnd.Clearance - $wheelStart.Clearance)) -gt 0.01) {
         throw "Real mouse wheel did not move the close mountain camera away from the ground. See $dir"
     }
     $wheelEvents = @(Get-Content -LiteralPath "$dir\stderr.txt" | Where-Object { $_ -match '^Camera wheel: pulse 0 sent 1$' })
@@ -209,7 +231,7 @@ function Test-VMapCamera([string]$dir) {
         throw "Delayed global terrain capture changed the camera or waited too few frames. See $dir"
     }
     $rows | Export-Csv -NoTypeInformation -LiteralPath "$dir\camera.csv"
-    Write-Output "Camera rendered checks: 22 captures, 21 three-dimensional ground samples, minimum clearance $([math]::Round(($rows | Measure-Object Clearance -Minimum).Minimum, 4)) m; wheel clearance $([math]::Round($wheelStart.Clearance, 4)) -> $([math]::Round($wheelEnd.Clearance, 4)) m"
+    Write-Output "Camera rendered checks: 22 captures, 21 three-dimensional ground samples, minimum clearance $([math]::Round(($rows | Measure-Object Clearance -Minimum).Minimum, 4)) m; wheel clearance $([math]::Round($wheelStart.Clearance, 4)) -> $([math]::Round($wheelEnd.Clearance, 4)) m; ground $([math]::Round($wheelStart.Ground, 4)) -> $([math]::Round($wheelEnd.Ground, 4)) m; raw clearance $([math]::Round($rawClearanceStart, 4)) -> $([math]::Round($rawClearanceEnd, 4)) m"
 }
 
 function Test-VMapTianditu([string]$dir) {
@@ -315,6 +337,84 @@ function Get-VMapTerrainApplications([string]$logText) {
     return $applied
 }
 
+function Get-VMapPresentCalls([string]$dumpPath) {
+    $present = [Collections.Generic.List[object]]::new()
+    $callThread = -1
+    $callFrame = -1
+    $callTime = -1L
+    foreach ($line in [IO.File]::ReadLines($dumpPath)) {
+        if ($line -match '^Thread (\d+), Frame (\d+), Time (\d+) us:\r?$') {
+            $callThread = [int]$Matches[1]
+            $callFrame = [int]$Matches[2]
+            $callTime = [long]$Matches[3]
+        } elseif ($callFrame -ge 0 -and $line -match '^vkQueuePresentKHR\(queue, pPresentInfo\) returns VkResult VK_SUCCESS \(0\):\r?$') {
+            $present.Add([pscustomobject]@{ Thread=$callThread; Frame=$callFrame; TimeUs=$callTime })
+            $callFrame = -1
+            $callTime = -1L
+        }
+    }
+    return $present
+}
+
+function Get-VMapNativePresents([string]$path) {
+    $samples = [Collections.Generic.List[object]]::new()
+    $beginCount = -1
+    $endCount = -1
+    $inside = $false
+    foreach ($line in [IO.File]::ReadLines($path)) {
+        if ($line -match '^VMap frame times: begin count (\d+) overflow ([01])\r?$') {
+            if ($beginCount -ge 0 -or $Matches[2] -ne '0') { throw "Repeated or overflowed native frame timing. See $path" }
+            $beginCount = [int]$Matches[1]
+            $inside = $true
+        } elseif ($line -match '^VMap present: frame (\d+) time_us (\d+)\r?$') {
+            if (!$inside) { throw "Native present outside its completed capture block. See $path" }
+            $frame, $time = [long]$Matches[1], [long]$Matches[2]
+            if ($samples.Count -gt 0 -and ($frame -ne $samples[-1].Frame + 1 -or $time -le $samples[-1].TimeUs)) {
+                throw "Missing, unordered, or nonmonotonic native present at frame $frame. See $path"
+            }
+            $samples.Add([pscustomobject]@{ Thread='render-thread'; Frame=$frame; TimeUs=$time })
+        } elseif ($line -match '^VMap frame times: end count (\d+) overflow ([01])\r?$') {
+            if (!$inside -or $Matches[2] -ne '0') { throw "Incomplete or overflowed native frame timing. See $path" }
+            $endCount = [int]$Matches[1]
+            $inside = $false
+        }
+    }
+    if ($inside -or $beginCount -lt 2 -or $endCount -ne $beginCount -or $samples.Count -ne $beginCount) {
+        throw "Missing or incomplete native present timestamps; use a DLL with VMAP_TEST_FRAME_TIMES support. See $path"
+    }
+    return $samples
+}
+
+function Get-VMapFrameIntervals([object[]]$presents) {
+    if ($presents.Count -lt 2) { throw 'Frame timing requires at least two successful Vulkan presents' }
+    # One presenting thread owns the ordinary example's main swapchain. Ignore
+    # other threads and duplicate frame numbers before forming adjacent intervals.
+    $main = $presents | Group-Object Thread | Sort-Object Count -Descending | Select-Object -First 1
+    $ordered = @($main.Group | Sort-Object Frame,TimeUs | Group-Object Frame | ForEach-Object { $_.Group[0] } | Sort-Object Frame)
+    if ($ordered.Count -lt 2) { throw 'Main presenting thread has too few distinct frames' }
+    for ($i=1; $i -lt $ordered.Count; ++$i) {
+        $previous=$ordered[$i-1]; $current=$ordered[$i]
+        if ($current.TimeUs -le $previous.TimeUs) { throw "Nonmonotonic main-present timestamp at frame $($current.Frame)" }
+        $startMs=($previous.TimeUs-$ordered[0].TimeUs)/1000.0
+        [pscustomobject]@{ Thread=$current.Thread; PreviousFrame=$previous.Frame; Frame=$current.Frame;
+            StartMs=$startMs; ElapsedMs=($current.TimeUs-$ordered[0].TimeUs)/1000.0;
+            Phase=($startMs -lt 4000 ? 'first-4s' : 'steady'); IntervalMs=($current.TimeUs-$previous.TimeUs)/1000.0 }
+    }
+}
+
+function Write-VMapFrameTimeSummary([object[]]$rows, [string]$label) {
+    foreach ($window in 'all','first-4s','steady') {
+        $subset = @($rows | Where-Object { $window -eq 'all' -or $_.Phase -eq $window })
+        if (!$subset.Count) { Write-Output "$label $window presents: no intervals"; continue }
+        $sorted = @($subset.IntervalMs | Sort-Object)
+        $slowest = $subset | Sort-Object IntervalMs -Descending | Select-Object -First 1
+        $mean=($subset | Measure-Object IntervalMs -Average).Average
+        $over50=@($subset | Where-Object IntervalMs -gt 50).Count
+        Write-Output ("{0} {1} presents: {2} intervals; mean {3:F3} ms, P95 {4:F3} ms, max {5:F3} ms at frame {6}, >50 ms {7}" -f
+            $label,$window,$subset.Count,$mean,$sorted[[math]::Ceiling(.95*$sorted.Count)-1],$slowest.IntervalMs,$slowest.Frame,$over50)
+    }
+}
+
 function Test-VMapTerrainLod([string]$dir) {
     $number = '([-+0-9.eE]+)'
     $groundPattern = '^Camera ground: lon ' + $number + ' lat ' + $number + ' raw ' + $number +
@@ -352,19 +452,7 @@ function Test-VMapTerrainLod([string]$dir) {
     $rows | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-lod-captures.csv"
     $dumpPath = "$dir\vulkan-apidump.txt"
     if (!(Test-Path -LiteralPath $dumpPath)) { throw "Vulkan API dump was not written. See $dir" }
-    $presentCalls = [Collections.Generic.List[object]]::new()
-    $callFrame = -1
-    $callTime = -1L
-    foreach ($line in [IO.File]::ReadLines($dumpPath)) {
-        if ($line -match '^Thread \d+, Frame (\d+), Time (\d+) us:\r?$') {
-            $callFrame = [int]$Matches[1]
-            $callTime = [long]$Matches[2]
-        } elseif ($callFrame -ge 0 -and $line -match '^vkQueuePresentKHR\(queue, pPresentInfo\) returns VkResult VK_SUCCESS \(0\):\r?$') {
-            $presentCalls.Add([pscustomobject]@{ Frame=$callFrame; TimeUs=$callTime })
-            $callFrame = -1
-            $callTime = -1L
-        }
-    }
+    $presentCalls = @(Get-VMapPresentCalls $dumpPath)
     if ($presentCalls.Count -lt 100) { throw "API dump has too few successful present timestamps ($($presentCalls.Count)). See $dir" }
     $captureFrames = @($rows | ForEach-Object { [int]$_.Frame })
     $timings = foreach ($i in 1..($presentCalls.Count - 1)) {
@@ -440,22 +528,9 @@ function Test-VMapTerrainLod([string]$dir) {
     $selected | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-lod-selection.csv"
     $applied | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-lod-applied.csv"
     $nearPpm = "$dir\$($rows[2].Frame).ppm"
-    $ppmBytes = [IO.File]::ReadAllBytes($nearPpm)
-    $cursor = 0
-    $ppmTokens = [Collections.Generic.List[string]]::new()
-    while ($ppmTokens.Count -lt 4) {
-        while ($ppmBytes[$cursor] -in 9,10,13,32) { ++$cursor }
-        if ($ppmBytes[$cursor] -eq 35) { while ($ppmBytes[$cursor] -ne 10) { ++$cursor }; continue }
-        $start = $cursor
-        while ($ppmBytes[$cursor] -notin 9,10,13,32) { ++$cursor }
-        $ppmTokens.Add([Text.Encoding]::ASCII.GetString($ppmBytes, $start, $cursor - $start))
-    }
-    if ($ppmBytes[$cursor] -eq 13 -and $cursor + 1 -lt $ppmBytes.Length -and $ppmBytes[$cursor + 1] -eq 10) { $cursor += 2 }
-    else { ++$cursor }
-    $width, $height, $maxValue = [int]$ppmTokens[1], [int]$ppmTokens[2], [int]$ppmTokens[3]
-    if ($ppmTokens[0] -ne 'P6' -or $maxValue -ne 255 -or $ppmBytes.Length -lt $cursor + 3 * $width * $height) {
-        throw "Invalid near-ground PPM for texture validation. See $nearPpm"
-    }
+    $nearImage = Get-VMapRgbPpm $nearPpm
+    $ppmBytes, $cursor = $nearImage.Bytes, $nearImage.Offset
+    $width, $height = $nearImage.Width, $nearImage.Height
     $gradient = 0.0
     $gradientCount = 0
     for ($y = [int]($height * 0.2); $y -lt [int]($height * 0.8); ++$y) {
@@ -475,6 +550,232 @@ function Test-VMapTerrainLod([string]$dir) {
     if ($texture -le 0.08) { throw "Near-ground image center remains too blurred to show actual surface texture. See $nearPpm" }
     Remove-Item -LiteralPath $dumpPath
     Write-Output "Terrain LOD camera sequence: 8 captures, 8 camera-ground samples; capture, frame timing, selection, and applied-level CSVs retained"
+}
+
+
+
+function Get-VMapRgbPpm([string]$path) {
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $cursor = 0
+    $tokens = [Collections.Generic.List[string]]::new()
+    while ($tokens.Count -lt 4) {
+        while ($cursor -lt $bytes.Length -and $bytes[$cursor] -in 9,10,13,32) { ++$cursor }
+        if ($cursor -ge $bytes.Length) { throw "Truncated screenshot header: $path" }
+        if ($bytes[$cursor] -eq 35) {
+            while ($cursor -lt $bytes.Length -and $bytes[$cursor] -ne 10) { ++$cursor }
+            continue
+        }
+        $start = $cursor
+        while ($cursor -lt $bytes.Length -and $bytes[$cursor] -notin 9,10,13,32) { ++$cursor }
+        $tokens.Add([Text.Encoding]::ASCII.GetString($bytes, $start, $cursor-$start))
+    }
+    if ($cursor+1 -lt $bytes.Length -and $bytes[$cursor] -eq 13 -and $bytes[$cursor+1] -eq 10) { $cursor += 2 }
+    else { ++$cursor }
+    $width, $height, $maximum = [int]$tokens[1], [int]$tokens[2], [int]$tokens[3]
+    if ($tokens[0] -ne 'P6' -or $maximum -ne 255 -or $width -le 0 -or $height -le 0 -or
+        $bytes.Length -ne $cursor + 3*$width*$height) { throw "Invalid RGB screenshot: $path" }
+    return [pscustomobject]@{ Bytes=$bytes; Offset=$cursor; Width=$width; Height=$height }
+}
+
+function Test-VMapTerrainView([string]$dir) {
+    $number = '([-+0-9.eE]+)'
+    $focusPattern = '^Tianditu focus: frame (\d+) eye ' + $number + ' ' + $number +
+        ' fine ' + $number + ' ' + $number + ' level (\d+) coarse ' + $number + ' ' + $number + ' level (\d+) hits (\d+) distance ' + $number + ' vfov ' + $number + ' pixels (\d+)\s*$'
+    $visiblePattern = '^Tianditu visible: frame (\d+) fine ' + $number + ' ' + $number + ' level (\d+) tiles (\d+)\s*$'
+    $reusePattern = $visiblePattern.Replace('Tianditu visible:', 'Tianditu reuse:')
+    $groundPattern = '^Camera ground: lon ' + $number + ' lat ' + $number + ' raw ' + $number +
+        ' ground ' + $number + ' eye ' + $number + ' near ' + $number + '(?:\s|$)'
+    $focus = [Collections.Generic.List[object]]::new()
+    $visible = [Collections.Generic.List[object]]::new()
+    $reuse = [Collections.Generic.List[object]]::new()
+    $captures = [Collections.Generic.List[object]]::new()
+    $latestGround = $null
+    $stage = -1
+    foreach ($line in Get-Content -LiteralPath "$dir\stderr.txt") {
+        if ($line -match '^Terrain view start: index (\d+) ') {
+            $stage = [int]$Matches[1]
+        } elseif ($line -match $groundPattern) {
+            $m = $Matches.Clone()
+            $v = @(1..6 | ForEach-Object { [double]::Parse($m[$_], [Globalization.CultureInfo]::InvariantCulture) })
+            $latestGround = [pscustomobject]@{ Longitude=$v[0]; Latitude=$v[1]; Ground=$v[3]; Eye=$v[4]; Near=$v[5] }
+        } elseif ($line -match $focusPattern) {
+            $m = $Matches.Clone()
+            $v = @(2,3,4,5,7,8 | ForEach-Object { [double]::Parse($m[$_], [Globalization.CultureInfo]::InvariantCulture) })
+            $focus.Add([pscustomobject]@{ Stage=$stage; Frame=[int]$m[1]; EyeLongitude=$v[0]; EyeLatitude=$v[1]; Longitude=$v[2]; Latitude=$v[3]; Level=[int]$m[6]; CoarseLongitude=$v[4]; CoarseLatitude=$v[5]; CoarseLevel=[int]$m[9]; Hits=[int]$m[10]; Distance=[double]::Parse($m[11], [Globalization.CultureInfo]::InvariantCulture); VerticalFov=[double]::Parse($m[12], [Globalization.CultureInfo]::InvariantCulture); Pixels=[int]$m[13] })
+        } elseif ($line -match $visiblePattern) {
+            $m = $Matches.Clone()
+            $visible.Add([pscustomobject]@{ Stage=$stage; Frame=[int]$m[1]; Longitude=[double]::Parse($m[2], [Globalization.CultureInfo]::InvariantCulture); Latitude=[double]::Parse($m[3], [Globalization.CultureInfo]::InvariantCulture); Level=[int]$m[4]; Tiles=[int]$m[5] })
+        } elseif ($line -match $reusePattern) {
+            $m = $Matches.Clone()
+            $reuse.Add([pscustomobject]@{ Stage=$stage; Frame=[int]$m[1]; Longitude=[double]::Parse($m[2], [Globalization.CultureInfo]::InvariantCulture); Latitude=[double]::Parse($m[3], [Globalization.CultureInfo]::InvariantCulture); Level=[int]$m[4]; Tiles=[int]$m[5] })
+        } elseif ($line -match '^Terrain view capture: index (\d+) frame (\d+) label (\S+)\r?$') {
+            $captures.Add([pscustomobject]@{ Case=[int]$Matches[1]; Frame=[int]$Matches[2]; Label=$Matches[3]; Ground=$latestGround })
+        }
+    }
+    # Export first so baseline DLLs without the new diagnostics retain comparison evidence.
+    $focus | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-focus.csv"
+    $visible | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-visible.csv"
+    $reuse | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-reuse.csv"
+    $captures | Select-Object Case,Frame,Label,@{n='Longitude';e={$_.Ground.Longitude}},@{n='Latitude';e={$_.Ground.Latitude}},@{n='Eye';e={$_.Ground.Eye}},@{n='Ground';e={$_.Ground.Ground}} |
+        Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-captures.csv"
+    $dumpPath = "$dir\vulkan-apidump.txt"
+    if (!(Test-Path -LiteralPath $dumpPath)) { throw "Terrain view Vulkan API dump is missing. See $dir" }
+    $present = @(Get-VMapPresentCalls $dumpPath)
+    $present | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-presents.csv"
+    $allViewIntervals = @(Get-VMapFrameIntervals $present)
+    $frames = @($captures.Frame) + @(1264,1268,1272)
+    $timings = @(
+        for ($i = 1; $i -lt $present.Count; ++$i) {
+            $a=$present[$i-1]; $b=$present[$i]
+            if ($b.TimeUs -le $a.TimeUs -or $frames -contains $a.Frame -or $frames -contains $b.Frame) { continue }
+            $phase = @($captures | Where-Object Frame -ge $b.Frame | Select-Object -First 1)
+            if ($phase) { [pscustomobject]@{ Phase=$phase[0].Label; Frame=$b.Frame; IntervalMs=($b.TimeUs-$a.TimeUs)/1000.0 } }
+        }
+    )
+    $timings | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-frames.csv"
+    $unperturbed = @($allViewIntervals | Where-Object { $frames -notcontains $_.Frame -and $frames -notcontains $_.PreviousFrame })
+    $unperturbed | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-startup-frames.csv"
+    Write-VMapFrameTimeSummary $unperturbed 'Terrain view non-screenshot'
+
+    foreach ($group in ($timings | Group-Object Phase)) {
+        $sorted = @($group.Group.IntervalMs | Sort-Object)
+        Write-Output ("Terrain view {0}: {1} present intervals; P95 {2:F3} ms, max {3:F3} ms; screenshot frames excluded" -f $group.Name,$sorted.Count,$sorted[[math]::Ceiling(.95*$sorted.Count)-1],$sorted[-1])
+    }
+    if ($captures.Count -ne 5 -or @($timings).Count -lt 100) { throw "Terrain view needs five captures and sufficient present intervals. See $dir" }
+    if (!$focus.Count -or !$visible.Count) { throw "Terrain view focus/visible diagnostics missing; baseline screenshots and timing CSVs retained. See $dir" }
+    $renderHeights = @(
+        foreach ($line in Get-Content -LiteralPath "$dir\stdout.txt") {
+            if ($line -match '^frame \d+ .* image=\d+x(\d+) expected=') { [int]$Matches[1] }
+        }
+    )
+    if ($renderHeights.Count -ne 5 -or @($renderHeights | Select-Object -Unique).Count -ne 1) {
+        throw "Terrain view projection verification needs five screenshots at one viewport resolution. See $dir"
+    }
+    $previousLevel = 0
+    foreach ($sample in $focus) {
+        if (![double]::IsFinite($sample.Distance) -or $sample.Distance -le 0 -or
+            ![double]::IsFinite($sample.VerticalFov) -or $sample.VerticalFov -lt .1 -or
+            $sample.VerticalFov -gt 2.8 -or $sample.Pixels -ne $renderHeights[0] -or $sample.Level -lt 1 -or $sample.Level -gt 18) {
+            throw "Terrain view focus has invalid projection facts. See $dir"
+        }
+        $mpp = 2 * [math]::Max(1, $sample.Distance) * [math]::Tan($sample.VerticalFov / 2) / $sample.Pixels
+        $scale = [math]::Log2(40075016.6856 * [math]::Max(.087, [math]::Cos($sample.Latitude * [math]::PI / 180)) / (256 * $mpp))
+        $scale = [math]::Clamp($scale, 1, 18)
+        $expected = [int][math]::Floor($scale + .5)
+        if ($previousLevel -ge 1 -and [math]::Abs($scale - $previousLevel) -lt .85) { $expected = $previousLevel }
+        # The initial sample may inherit a selection made before diagnostics started.
+        $initialHysteresis = $previousLevel -eq 0 -and [math]::Abs($scale - $sample.Level) -lt .85
+        if ($sample.Level -ne $expected -and !$initialHysteresis) {
+            throw "Terrain view focus level $($sample.Level) disagrees with distance/FOV/pixel level $expected at frame $($sample.Frame). See $dir"
+        }
+        $sample | Add-Member -NotePropertyName MetresPerPixel -NotePropertyValue $mpp
+        $sample | Add-Member -NotePropertyName ContinuousLevel -NotePropertyValue $scale
+        $sample | Add-Member -NotePropertyName ExpectedLevel -NotePropertyValue $expected
+        $previousLevel = $sample.Level
+    }
+    $focus | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-focus.csv"
+    $initialNorth = $null
+    $initialEast = $null
+    $latencies = [Collections.Generic.List[object]]::new()
+    for ($i=0; $i -lt 5; ++$i) {
+        $capture=$captures[$i]
+        $ground=$capture.Ground
+        if ($capture.Case -ne $i -or !$ground -or ![double]::IsFinite($ground.Eye) -or
+            [math]::Abs($ground.Eye-1590) -gt 2 -or ($ground.Eye-$ground.Ground) -lt 100 -or
+            ($ground.Eye-$ground.Ground) -gt 250 -or $ground.Near -le 0 -or $ground.Near -ge ($ground.Eye-$ground.Ground)) {
+            throw "Terrain view camera height/clearance invalid at $($capture.Label). See $dir"
+        }
+        if ([math]::Abs($ground.Longitude-116.18)*95400 -gt 3 -or [math]::Abs($ground.Latitude-31.07)*111000 -gt 3) {
+            throw "Terrain view in-place rotation moved its eye more than 3 m. See $dir"
+        }
+        $from = $i -eq 0 ? 0 : $captures[$i-1].Frame
+        $candidates = @($focus | Where-Object {
+            $east=($_.Longitude-$_.EyeLongitude)*95400; $north=($_.Latitude-$_.EyeLatitude)*111000
+            $forward= ($i -in 1,4) ? $east : ($i -eq 2 ? -$north : $north)
+            $_.Stage -eq $i -and $_.Frame -ge $from -and $_.Frame -le $capture.Frame -and $_.Hits -gt 0 -and
+                $forward -gt 20 -and
+                [math]::Abs($_.EyeLongitude-116.18)*95400 -le 3 -and [math]::Abs($_.EyeLatitude-31.07)*111000 -le 3
+        })
+        $first = $null
+        foreach ($v in ($visible | Where-Object { $_.Stage -eq $i -and $_.Frame -ge $from -and $_.Frame -le $capture.Frame -and $_.Tiles -gt 0 } | Sort-Object Frame)) {
+            $match = @($candidates | Where-Object { $_.Frame -le $v.Frame -and $_.Level -eq $v.Level -and
+                [math]::Abs($_.Longitude-$v.Longitude) -lt .00005 -and [math]::Abs($_.Latitude-$v.Latitude) -lt .00005 } | Select-Object -Last 1)
+            if ($match) { $first=$v; break }
+        }
+        if (!$first) { throw "No projection-verified forward focus followed by matching visible imagery at $($capture.Label). See $dir" }
+        if ($i -eq 0) {
+            # Compare cache restoration with the completed north view at frame 420,
+            # while latency above still measures its first valid visible imagery.
+            $initialNorth = @($visible | Where-Object { $_.Stage -eq 0 -and $_.Frame -le $capture.Frame -and
+                $_.Tiles -gt 0 } | Sort-Object Frame | Select-Object -Last 1)[0]
+        }
+        if ($i -eq 1) {
+            $initialEast = @($visible | Where-Object { $_.Stage -eq 1 -and $_.Frame -le $capture.Frame -and
+                $_.Tiles -gt 0 } | Sort-Object Frame | Select-Object -Last 1)[0]
+        }
+        if ($i -eq 4) {
+            $offsetFocusFrame = ($focus | Where-Object { $_.Stage -eq 4 -and $_.Frame -ge $from } | Measure-Object Frame -Minimum).Minimum
+            $offsetReuse = @($reuse | Where-Object { $_.Stage -eq 4 -and $_.Frame -ge $offsetFocusFrame -and
+                $_.Frame -le $offsetFocusFrame + 1 -and $_.Tiles -ge $initialEast.Tiles -and $_.Level -eq $initialEast.Level -and
+                [math]::Abs($_.Longitude-$initialEast.Longitude) -lt .00005 -and
+                [math]::Abs($_.Latitude-$initialEast.Latitude) -lt .00005 })
+            if (!$offsetReuse) {
+                throw "Offset east return lacks reuse of its original east imagery in the first focus frame or its next frame. See $dir"
+            }
+            $offsetVisible = @($visible | Where-Object { $_.Stage -eq 4 -and $_.Frame -ge $offsetFocusFrame -and
+                $_.Frame -le $offsetFocusFrame + 1 -and $_.Tiles -ge $initialEast.Tiles -and $_.Level -eq $initialEast.Level -and
+                [math]::Abs($_.Longitude-$initialEast.Longitude) -lt .00005 -and
+                [math]::Abs($_.Latitude-$initialEast.Latitude) -lt .00005 })
+            if (!$offsetVisible) {
+                throw "Offset east return did not promptly display its reused high-resolution imagery. See $dir"
+            }
+            [pscustomobject]@{ FirstFocusFrame=$offsetFocusFrame; ReuseFrame=$offsetReuse[0].Frame;
+                VisibleFrame=$offsetVisible[0].Frame; Level=$offsetVisible[0].Level; Tiles=$offsetVisible[0].Tiles } |
+                Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-offset-return.csv"
+        }
+        $returnFocusFrame = $i -eq 3 ? ($focus | Where-Object { $_.Stage -eq 3 -and $_.Frame -ge $from } | Measure-Object Frame -Minimum).Minimum : 0
+        if ($i -eq 3 -and ($first.Frame - $from -gt 12 -or $first.Tiles -lt $initialNorth.Tiles -or
+            $first.Level -ne $initialNorth.Level -or [math]::Abs($first.Longitude-$initialNorth.Longitude) -gt .00005 -or
+            [math]::Abs($first.Latitude-$initialNorth.Latitude) -gt .00005)) {
+            throw "North return did not restore its original imagery coverage within 12 frames (including capture-monitor delay). See $dir"
+        }
+        if ($i -eq 3 -and @($visible | Where-Object { $_.Stage -eq 3 -and $_.Frame -ge $from -and
+            $_.Frame -le $first.Frame -and ($_.Tiles -le 0 -or $_.Level -le 0) }).Count) {
+            throw "North return temporarily lost all visible imagery before restoration. See $dir"
+        }
+        if ($i -eq 3 -and !@($reuse | Where-Object { $_.Stage -eq 3 -and $_.Frame -ge $returnFocusFrame -and
+            $_.Frame -le $returnFocusFrame + 1 -and $_.Tiles -ge $initialNorth.Tiles -and $_.Level -eq $initialNorth.Level -and
+            [math]::Abs($_.Longitude-$initialNorth.Longitude) -lt .00005 -and
+            [math]::Abs($_.Latitude-$initialNorth.Latitude) -lt .00005 }).Count) {
+            throw "North return lacks cache reuse in the first actual focus frame or its next frame. See $dir"
+        }
+        if ($i -eq 3) {
+            $reference = Get-VMapRgbPpm "$dir\420.ppm"
+            $earlyRows = [Collections.Generic.List[object]]::new()
+            foreach ($earlyFrame in 1264,1268,1272) {
+                $early = Get-VMapRgbPpm "$dir\$earlyFrame.ppm"
+                if ($early.Width -ne $reference.Width -or $early.Height -ne $reference.Height) {
+                    throw "Early north-return screenshot dimensions changed. See $dir"
+                }
+                $difference = [VMapTestWindow]::RgbDifference($reference.Bytes, $reference.Offset,
+                    $early.Bytes, $early.Offset, 3*$early.Width*$early.Height)
+                $earlyRows.Add([pscustomobject]@{ Frame=$earlyFrame; FirstReturnFocus=$returnFocusFrame;
+                    AfterReturn=($earlyFrame -ge $returnFocusFrame); RgbDifference=$difference })
+            }
+            $earlyRows | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-early-return.csv"
+            $afterReturn = @($earlyRows | Where-Object AfterReturn)
+            if (!$afterReturn -or @($afterReturn | Where-Object RgbDifference -gt .01).Count) {
+                throw "Early north-return imagery differs from the stable frame-420 view (or no early capture followed the return). See $dir"
+            }
+        }
+        $startTime=@($present | Where-Object Frame -ge $from | Select-Object -First 1)
+        $endTime=@($present | Where-Object Frame -ge $first.Frame | Select-Object -First 1)
+        if (!$startTime -or !$endTime) { throw "Terrain view visibility latency lacks present timestamps. See $dir" }
+        $latencies.Add([pscustomobject]@{ Phase=$capture.Label; SwitchBoundaryFrame=$from; FirstVisibleFrame=$first.Frame; FramesToVisible=$first.Frame-$from; MillisecondsToVisible=($endTime[0].TimeUs-$startTime[0].TimeUs)/1000.0; Longitude=$first.Longitude; Latitude=$first.Latitude; Level=$first.Level; Tiles=$first.Tiles })
+        $latencies | Export-Csv -NoTypeInformation -LiteralPath "$dir\terrain-view-latency.csv"
+    }
+    $latencies | Format-Table | Out-String | Write-Output
+    Write-Output "Terrain view: five rendered screenshots, fixed-eye cardinal rotations, forward focus and applied visible imagery verified; API dump and CSVs retained"
 }
 
 function Test-VMapLiveOrbit([string]$dir, [datetime]$runStart) {
@@ -565,6 +866,11 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class VMapTestWindow {
+    public static double RgbDifference(byte[] first, int firstOffset, byte[] second, int secondOffset, int count) {
+        long sum = 0;
+        for (int i = 0; i < count; ++i) sum += Math.Abs((int)first[firstOffset+i] - second[secondOffset+i]);
+        return (double)sum / count;
+    }
     delegate bool Callback(IntPtr handle, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Callback callback, IntPtr data);
@@ -706,6 +1012,7 @@ foreach ($run in $startupRuns) {
         VK_INSTANCE_LAYERS = $layers
         VK_SCREENSHOT_FRAMES = $startupFrames -join ','
         VK_SCREENSHOT_DIR = $dir
+        VMAP_TEST_FRAME_TIMES = $null
         VMAP_TEST_CAMERA = $null
         VMAP_TEST_SKY = $null
         VMAP_TEST_WEATHER = $null
@@ -920,6 +1227,7 @@ if ($FpsSamples) {
     if ($SkyFps) { $benchmarks += 'VMapSky' }
     if ($WeatherFps) { $benchmarks += 'VMapWeather' }
     foreach ($name in $benchmarks) {
+        $measureFrames = $MeasureFrameTimes -and $name -in 'LoadMap','LoadQmlMap'
         $weatherBenchmark = $name -eq 'VMapWeather'
         $skyBenchmark = $name -eq 'VMapSky'
         $sphere = $name -in 'VMapProbeDense','VMapProbeOversize'
@@ -927,6 +1235,7 @@ if ($FpsSamples) {
         $dir = (New-Item -ItemType Directory -Force -Path "$build\fps-$name").FullName
         $environment = @{
             VK_LAYER_PATH = $LayerDir; VK_INSTANCE_LAYERS = 'VK_LAYER_LUNARG_monitor'
+            VMAP_TEST_FRAME_TIMES = $measureFrames ? '1' : $null
             VMAP_TEST_CAMERA = $null; VMAP_TEST_SKY = $skyBenchmark ? 'fps' : $null
             VMAP_TEST_WEATHER = $weatherBenchmark ? 'fps' : $null
             VMAP_TEST_GFS = $weatherBenchmark -and $CheckGfs ? '1' : $null
@@ -935,6 +1244,10 @@ if ($FpsSamples) {
             VMAP_TEST_PROFILE_LATITUDE = $weatherBenchmark -and $CheckGfsProfile ? "$ProfileLatitude" : $null
             VMAP_TEST_MODEL = $null; VMAP_TEST_MODEL_FPS = $null; VMAP_TEST_INSTANCE_PAGES = $null
             VMAP_TEST_STORAGE_LIMIT = $null; VK_SCREENSHOT_FRAMES = $null; VK_SCREENSHOT_DIR = $null
+        }
+        if ($measureFrames -and $ColdTileCache) {
+            $environment.VMAP_TEST_TIANDITU_DIR = (New-Item -ItemType Directory -Force -Path "$dir\tiles\$([guid]::NewGuid().ToString('N'))").FullName
+            Write-Output "$name cold tile cache: $($environment.VMAP_TEST_TIANDITU_DIR)"
         }
         if ($appName -eq 'VMapEarthLighting' -and !$skyBenchmark -and !$weatherBenchmark) {
             $environment.VMAP_TEST_MODEL = (Resolve-Path -LiteralPath "$PSScriptRoot\LightingFixture.gltf").Path
@@ -988,6 +1301,14 @@ if ($FpsSamples) {
             }
         }
         if ($process.ExitCode -ne 0) { throw "$name FPS run exited with $($process.ExitCode)" }
+        if ($measureFrames) {
+            $presents = @(Get-VMapNativePresents "$dir\stderr.txt")
+            $intervals = @(Get-VMapFrameIntervals $presents)
+            if (!$intervals.Count) { throw "$name produced no actual per-frame intervals. See $dir" }
+            $intervals | Export-Csv -NoTypeInformation -LiteralPath "$dir\frame-times.csv"
+            Write-VMapFrameTimeSummary $intervals "$name no-screenshot present-return ($($intervals[0].Thread))"
+        }
+
         Test-VMapRenderLog $dir $RequireHdr.IsPresent
         if ($weatherBenchmark -and $CheckGfsProfile) { Test-VMapGfsProfileActive $dir }
         if ($skyBenchmark -and !(Select-String -LiteralPath "$dir\stdout.txt" -SimpleMatch `
@@ -1054,24 +1375,26 @@ if ($FpsSamples) {
     }
 }
 
-foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod','sky','weather') {
+foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod','terrainview','sky','weather') {
     $weather = $scene -eq 'weather'
     $sky = $scene -eq 'sky'
     $camera = $scene -eq 'camera'
     $tianditu = $scene -eq 'tianditu'
     $terrainLod = $scene -eq 'terrainlod'
+    $terrainView = $scene -eq 'terrainview'
+    $terrainTiming = $terrainLod -or $terrainView
     $instancePages = $scene -eq 'instances'
     $models = $scene -in 'model','instances'
-    if ($weather ? !$CheckWeather : ($sky ? !$CheckSky : ($terrainLod ? !$CheckTerrainLod : ($tianditu ? !$CheckTianditu : ($camera ? !$CheckCamera : ($instancePages ? !$CheckInstancePages : ($models ? !$CheckModels : !$CheckLighting))))))) { continue }
-    $lastCapture = $weather ? ($CheckGfsProfile ? 17 : ($CheckGfs ? 12 : 6)) : ($sky ? 20 : ($terrainLod ? 7 : ($tianditu ? 6 : ($camera ? 21 : ($instancePages ? 6 : ($models ? 59 : 24))))))
+    if ($weather ? !$CheckWeather : ($sky ? !$CheckSky : ($terrainView ? !$CheckTerrainView : ($terrainLod ? !$CheckTerrainLod : ($tianditu ? !$CheckTianditu : ($camera ? !$CheckCamera : ($instancePages ? !$CheckInstancePages : ($models ? !$CheckModels : !$CheckLighting)))))))) { continue }
+    $lastCapture = $weather ? ($CheckGfsProfile ? 17 : ($CheckGfs ? 12 : 6)) : ($sky ? 20 : ($terrainView ? 4 : ($terrainLod ? 7 : ($tianditu ? 6 : ($camera ? 21 : ($instancePages ? 6 : ($models ? 59 : 24)))))))
     # Each capture advances the test's simulation clock. Never reuse a previous run's frames.
     $dir = (New-Item -ItemType Directory -Path "$build\$scene-lighting-$(Get-Date -Format yyyyMMdd-HHmmssfff)").FullName
     $environment = @{
         VK_LAYER_PATH = $LayerDir
-        VK_INSTANCE_LAYERS = $terrainLod ? ('VK_LAYER_LUNARG_api_dump;' + $layers) : $layers
+        VK_INSTANCE_LAYERS = $terrainTiming ? ('VK_LAYER_LUNARG_api_dump;' + $layers) : $layers
         # Let the initial TMS imagery arrive before choosing a daylight reference.
         # Subsequent captures change the viewpoint/date in the same running scene.
-        VK_SCREENSHOT_FRAMES = $terrainLod ? '600,1020,1440,1860,2280,2700,3120,3540' : $tianditu ? '600,1020,1440,1860,2280,2700,3120' : ((0..$lastCapture | ForEach-Object {
+        VK_SCREENSHOT_FRAMES = $terrainView ? '420,840,1260,1264,1268,1272,1680,2100' : $terrainLod ? '600,1020,1440,1860,2280,2700,3120,3540' : $tianditu ? '600,1020,1440,1860,2280,2700,3120' : ((0..$lastCapture | ForEach-Object {
             $weather ? (480 + 180 * $_ + ($CheckGfs -and $_ -eq 12 ? 180 : 0) + ($CheckGfsProfile -and $_ -ge 13 ? 180 : 0)) : (24 + ($sky ? 16 : $CaptureStep) * $_ + ($camera -and $_ -ge 19 ? 24 : 0) + ($camera -and $_ -eq 21 ? 40 : 0) + ($scene -eq 'earth' -and $_ -ge 18 ? $OceanSettleFrames : 0))
         }) -join ',')
         VK_SCREENSHOT_DIR = $dir
@@ -1079,9 +1402,11 @@ foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod',
         VMAP_TEST_MODEL_FPS = $null
         VMAP_TEST_STORAGE_LIMIT = $null
         VMAP_TEST_INSTANCE_PAGES = $instancePages ? '1' : $null
-        VMAP_TEST_CAMERA = ($camera -or $tianditu -or $terrainLod) ? '1' : $null
+        VMAP_TEST_FRAME_TIMES = $null
+        VMAP_TEST_CAMERA = ($camera -or $tianditu -or $terrainLod -or $terrainView) ? '1' : $null
         VMAP_TEST_TIANDITU_SCENE = $tianditu ? '1' : $null
         VMAP_TEST_TERRAIN_LOD = $terrainLod ? '1' : $null
+        VMAP_TEST_TERRAIN_VIEW = $terrainView ? '1' : $null
         VMAP_TEST_TIANDITU_DISABLE = $env:VMAP_TEST_TIANDITU_DISABLE
         VMAP_TEST_TIANDITU_OFFLINE = $env:VMAP_TEST_TIANDITU_OFFLINE
         VMAP_TEST_SKY = $sky ? '1' : $null
@@ -1090,12 +1415,12 @@ foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod',
         VMAP_TEST_GFS_PROFILE = $weather -and $CheckGfsProfile ? '1' : $null
         VMAP_TEST_PROFILE_LONGITUDE = $weather -and $CheckGfsProfile ? "$ProfileLongitude" : $null
         VMAP_TEST_PROFILE_LATITUDE = $weather -and $CheckGfsProfile ? "$ProfileLatitude" : $null
-        VK_APIDUMP_FILE = $terrainLod ? '1' : $null
-        VK_APIDUMP_LOG_FILENAME = $terrainLod ? "$dir\vulkan-apidump.txt" : $null
-        VK_APIDUMP_OUTPUT_RANGE = $terrainLod ? '0-0' : $null
-        VK_APIDUMP_TIMESTAMP = $terrainLod ? 'TRUE' : $null
-        VK_APIDUMP_DETAILED = $terrainLod ? 'FALSE' : $null
-        VK_APIDUMP_FLUSH = $terrainLod ? 'FALSE' : $null
+        VK_APIDUMP_FILE = $terrainTiming ? '1' : $null
+        VK_APIDUMP_LOG_FILENAME = $terrainTiming ? "$dir\vulkan-apidump.txt" : $null
+        VK_APIDUMP_OUTPUT_RANGE = $terrainTiming ? '0-0' : $null
+        VK_APIDUMP_TIMESTAMP = $terrainTiming ? 'TRUE' : $null
+        VK_APIDUMP_DETAILED = $terrainTiming ? 'FALSE' : $null
+        VK_APIDUMP_FLUSH = $terrainTiming ? 'FALSE' : $null
     }
     $limit = 0
     if ($instancePages) {
@@ -1112,6 +1437,7 @@ foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod',
     $limitMs = 70000 + [int]($environment.VK_SCREENSHOT_FRAMES.Split(',')[-1]) * 300
     if (!$process.WaitForExit($limitMs)) { throw "Lighting test timed out (PID $($process.Id)). See $dir" }
     $process.WaitForExit()
+    if ($terrainView) { Test-VMapTerrainView $dir }
     if ($process.ExitCode -ne 0) { throw "Lighting test exited with $($process.ExitCode). See $dir" }
     Test-VMapRenderLog $dir $true
     if ($weather) {
@@ -1130,6 +1456,10 @@ foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod',
     if ($camera) {
         Test-VMapCamera $dir
         Write-Output "VMapEarthLighting camera checks exit 0 ($dir)"
+        continue
+    }
+    if ($terrainView) {
+        Write-Output "VMapEarthLighting terrain view sequence exit 0 ($dir)"
         continue
     }
     if ($terrainLod) {

@@ -19,6 +19,7 @@
 #include <QTimer>
 #include <QUrlQuery>
 #include <zlib.h>
+#include <algorithm>
 #include <atomic>
 #include <compare>
 #include <cstdio>
@@ -110,9 +111,9 @@ QString runtimeKey()
 
 struct TiandituTiles::State
 {
-    struct Consumer { Callback ready; std::function<bool()> cancelled; };
+    struct Consumer { Callback ready; std::function<bool()> cancelled; Priority priority = Priority::Background; };
     struct Incoming { Tile tile; Consumer consumer; };
-    struct Pending { std::vector<Consumer> callbacks; };
+    struct Pending { std::vector<Consumer> callbacks; bool cacheChecked = false; };
     struct Transfer
     {
         Tile tile;
@@ -141,6 +142,7 @@ struct TiandituTiles::State
     std::map<Tile, std::shared_ptr<Transfer>> active;
     std::map<Tile, Failure> failures;
     int callbackCount = 0;
+    int foregroundStarts = 0;
     bool logged[2][2]{};
 
     QString path(const Tile& tile) const
@@ -230,10 +232,16 @@ struct TiandituTiles::State
         if (!started || stopped.load())
             return;
         pruneCancelled();
-        while (!queue.empty() && active.size() < MaximumInflight && !stopped.load()) {
+        // Cache hits never consume or wait for a network slot. Scan each newly
+        // queued tile once, retaining original priority for actual downloads.
+        const size_t queued = queue.size();
+        for(size_t i = 0; i < queued && !stopped.load(); ++i) {
             const Tile tile = queue.front();
             queue.pop_front();
-            if (!pending.contains(tile) || active.contains(tile)) continue;
+            const auto entry = pending.find(tile);
+            if (entry == pending.end() || active.contains(tile)) continue;
+            if(entry->second.cacheChecked) { queue.push_back(tile); continue; }
+            entry->second.cacheChecked = true;
             if (disabled) {
                 complete(tile, {});
                 continue;
@@ -255,6 +263,32 @@ struct TiandituTiles::State
                 complete(tile, {});
                 continue;
             }
+            queue.push_back(tile);
+        }
+        while (!queue.empty() && active.size() < MaximumInflight && !stopped.load()) {
+            const auto foreground = [this](const Tile& tile)
+            {
+                const auto found = pending.find(tile);
+                return found != pending.end() && std::any_of(found->second.callbacks.begin(), found->second.callbacks.end(),
+                    [](const Consumer& consumer)
+                    {
+                        return consumer.priority == Priority::Foreground
+                            && (!consumer.cancelled || !consumer.cancelled());
+                    });
+            };
+            auto selected = queue.begin();
+            const bool yieldToOldest = foregroundStarts >= 7;
+            if(!yieldToOldest)
+                if(const auto visible = std::find_if(queue.begin(), queue.end(), foreground); visible != queue.end())
+                    selected = visible;
+            const Tile tile = *selected;
+            queue.erase(selected);
+            if (!pending.contains(tile) || active.contains(tile)) continue;
+            // Count actual network starts, never cache hits. One in every eight
+            // foreground-driven slots serves the old FIFO head; active transfers
+            // are never preempted and each priority retains its original order.
+            if(yieldToOldest || !foreground(tile)) foregroundStarts = 0;
+            else ++foregroundStarts;
             QUrl url(tile.terrain ? "https://t0.tianditu.gov.cn/mapservice/swdx" :
                                     "https://t0.tianditu.gov.cn/DataServer");
             QUrlQuery query;
@@ -398,13 +432,19 @@ void TiandituTiles::Request(bool terrain, int level, int x, int y, Callback read
 void TiandituTiles::Request(bool terrain, int level, int x, int y, Callback ready,
                           std::function<bool()> cancelled)
 {
+    Request(terrain, level, x, y, std::move(ready), std::move(cancelled), Priority::Background);
+}
+
+void TiandituTiles::Request(bool terrain, int level, int x, int y, Callback ready,
+                          std::function<bool()> cancelled, Priority priority)
+{
     const auto shared = state;
     bool overflow = false;
     {
         std::lock_guard lock(shared->incomingMutex);
         overflow = shared->incoming.size() >= MaximumPending;
         if (!overflow) {
-            shared->incoming.push_back({{terrain, level, x, y}, {std::move(ready), std::move(cancelled)}});
+            shared->incoming.push_back({{terrain, level, x, y}, {std::move(ready), std::move(cancelled), priority}});
             if (shared->deliveryQueued)
                 return;
             shared->deliveryQueued = true;

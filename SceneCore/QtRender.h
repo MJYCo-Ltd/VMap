@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 class MapControl;
 class QtSceneGraph;
@@ -56,7 +57,7 @@ public:
 
 private:
     void RenderLoop();
-    void Frame();
+    void Frame(std::pair<std::uint64_t, std::int64_t>* presentation = nullptr);
     void SyncSurfaceSize();
     void SyncRenderArea(uint32_t width, uint32_t height);
     void SyncManipulatorToView();

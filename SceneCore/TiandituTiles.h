@@ -13,6 +13,7 @@ public:
     // Highest imagery level confirmed to contain real DataServer imagery.
     // Consumers select their own LOD below this shared service capability.
     static constexpr int MaximumImageLevel = 18;
+    enum class Priority { Background, Foreground };
     static std::shared_ptr<TiandituTiles> Acquire();
     ~TiandituTiles();
     void Start();
@@ -22,6 +23,10 @@ public:
     // keep their shared download. The predicate runs on the tile worker.
     void Request(bool terrain, int level, int x, int y,
                  std::function<void(QByteArray)> ready, std::function<bool()> cancelled);
+    // Priority belongs to this consumer, so a shared tile returns to background
+    // FIFO scheduling once its last foreground consumer has cancelled.
+    void Request(bool terrain, int level, int x, int y,
+                 std::function<void(QByteArray)> ready, std::function<bool()> cancelled, Priority priority);
 
 private:
     TiandituTiles();

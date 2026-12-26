@@ -2,6 +2,8 @@
 #define VMAP_LOCAL_TERRAIN_H
 
 #include <QImage>
+#include "TiandituGround.h"
+#include <vsg/core/Data.h>
 #include <vsg/maths/vec2.h>
 #include <vsg/maths/vec3.h>
 #include <vsg/maths/sphere.h>
@@ -11,12 +13,12 @@
 #include <string>
 #include <vector>
 
-class TiandituGround;
-
 // CPU-only staging. No scene nodes, Vulkan objects, or renderer callbacks are
 // created by the worker. Coordinates are offsets east/south in degrees.
 struct LocalTerrainGeometry
 {
+    // Texture-only triangle cuts preserve the original collision surface.
+    std::shared_ptr<const LocalTerrainGeometry> surfaceSource;
     double west{}, north{};
     std::vector<double> x, y;
     std::vector<vsg::vec3> vertices, normals;
@@ -30,9 +32,9 @@ struct LocalTerrainGeometry
 struct LocalTerrainChunk
 {
     std::shared_ptr<const LocalTerrainGeometry> geometry;
-    // local water/land, fine water/land, coarse water/land.
-    std::array<std::vector<uint32_t>, 6> indices;
-    std::vector<vsg::vec2> fineUv, coarseUv;
+    // Local TMS, then each native image layer; water and land per source.
+    std::array<std::vector<uint32_t>, 2 * (TiandituGround::ImageLayerCount + 1)> indices;
+    std::array<std::vector<vsg::vec2>, TiandituGround::ImageLayerCount> imageUv;
 };
 
 struct LocalTerrainBase
@@ -49,6 +51,9 @@ struct LocalTerrainResult
     uint64_t generation{};
     std::shared_ptr<const LocalTerrainBase> base;
     std::shared_ptr<TiandituGround> native;
+    // Immutable CPU pixel data, prepared only by LocalTerrainWorker. The first
+    // slot is UNORM local TMS; following slots are SRGB native image layers.
+    std::array<vsg::ref_ptr<vsg::Data>, TiandituGround::ImageLayerCount+1> textures{};
     std::vector<std::shared_ptr<const LocalTerrainChunk>> chunks;
     bool baseCacheHit{};
     bool geometryCacheHit{};
