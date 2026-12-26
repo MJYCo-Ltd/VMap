@@ -1,20 +1,14 @@
 #include "MapRendererInternal.h"
+#include "SceneConstants.h"
+#include "RenderData.h"
+#include <cstdio>
 
 namespace MapRendererDetail
 {
 vsg::dvec3 RotateJ2000(const vsg::dvec3& j2000, const Math::CMatrix& matrix)
 {
-    if(matrix.Row() < 3 || matrix.Col() < 3)
-    {
-        return j2000;
-    }
-    const Math::CVector in(j2000.x, j2000.y, j2000.z);
-    const Math::CVector out = matrix * in;
-    if(out.Size() < 3)
-    {
-        return j2000;
-    }
-    return vsg::normalize(vsg::dvec3(out.GetX(), out.GetY(), out.GetZ()));
+    if(matrix.Row() < 3 || matrix.Col() < 3) return j2000;
+    return vsg::normalize(TransformJ2000(j2000, matrix));
 }
 
 vsg::ref_ptr<vsg::Node> CreateStarQuads(const std::vector<vsg::dvec3>& dirs,
@@ -157,19 +151,7 @@ vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix&
     {
         return {};
     }
-    image = image.convertToFormat(QImage::Format_RGBA8888);
-    auto tex = vsg::ubvec4Array2D::create(static_cast<uint32_t>(image.width()),
-                                         static_cast<uint32_t>(image.height()));
-    tex->properties.format = VK_FORMAT_R8G8B8A8_SRGB;
-    tex->properties.dataVariance = vsg::STATIC_DATA;
-    for(int y = 0; y < image.height(); ++y)
-    {
-        const auto* line = reinterpret_cast<const uchar*>(image.constScanLine(y));
-        for(int x = 0; x < image.width(); ++x)
-        {
-            (*tex)(x, y) = vsg::ubvec4(line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 255);
-        }
-    }
+    auto tex = ConvertRgbaImage(image, VK_FORMAT_R8G8B8A8_SRGB, false, true);
 
     auto builder = CreatePbrBuilder();
     builder->shaderSet = SkyShaderSet();
@@ -197,6 +179,90 @@ vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix&
 }
 
 using namespace MapRendererDetail;
+
+void MapRenderer::CacheDeepSkyColors(vsg::Node& node, bool planets)
+{
+    auto& colors = planets ? m_deepPlanetColors : m_deepSkyColors;
+    struct CollectColors : vsg::Visitor
+    {
+        std::vector<DeepSkyColors>& colors;
+        explicit CollectColors(std::vector<DeepSkyColors>& values) : colors(values) {}
+        void Collect(vsg::BufferInfoList& arrays, uint32_t firstBinding)
+        {
+            if(firstBinding > 3 || arrays.size() <= 3 - firstBinding) return;
+            auto& info = arrays[3 - firstBinding];
+            if(!info || !info->data) return;
+            const auto* array = info->data->cast<vsg::vec4Array>();
+            const auto* value = info->data->cast<vsg::vec4Value>();
+            if(!array && !value) return;
+            auto copy = vsg::vec4Array::create(array ? array->size() : 1);
+            copy->properties = info->data->properties;
+            if(array) std::copy(array->begin(), array->end(), copy->begin());
+            else (*copy)[0] = value->value();
+            copy->properties.dataVariance = vsg::DYNAMIC_DATA;
+            colors.push_back({copy, std::vector<vsg::vec4>(copy->begin(), copy->end())});
+            // Builder may share a constant colour array between unrelated nodes.
+            // This branch owns its fading data and never alters a shared source.
+            info = vsg::BufferInfo::create(copy);
+        }
+        void apply(vsg::Node& child) override { child.traverse(*this); }
+        void apply(vsg::VertexIndexDraw& draw) override { Collect(draw.arrays, draw.firstBinding); }
+        void apply(vsg::VertexDraw& draw) override { Collect(draw.arrays, draw.firstBinding); }
+        void apply(vsg::Geometry& draw) override { Collect(draw.arrays, draw.firstBinding); }
+        void apply(vsg::BindVertexBuffers& bind) override { Collect(bind.arrays, bind.firstBinding); }
+    } collect(colors);
+    node.accept(collect);
+}
+
+void MapRenderer::UpdateDeepSkyVisibility()
+{
+    float visibility = 1.0f;
+    double height = 0.0, solarElevation = 0.0;
+    if(m_defaultEarthVisible && m_atmosphereEnabled && m_appliedType == MAP_3D && m_camera)
+    {
+        const auto inverse = m_camera->viewMatrix->inverse();
+        const vsg::dvec3 eye(inverse[3][0], inverse[3][1], inverse[3][2]);
+        double longitude = 0.0, latitude = 0.0;
+        GeoMath::EcefToGeodetic(eye, longitude, latitude, height);
+        constexpr double radians = VMapConstants::DegToRad;
+        const vsg::dvec3 up(std::cos(latitude * radians) * std::cos(longitude * radians),
+            std::cos(latitude * radians) * std::sin(longitude * radians), std::sin(latitude * radians));
+        solarElevation = std::asin(std::clamp(vsg::dot(up, -m_appliedSunDir), -1.0, 1.0)) / radians;
+        const auto smooth = [](double lower, double upper, double value)
+        {
+            const double t = std::clamp((value - lower) / (upper - lower), 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
+        };
+        const double night = 1.0 - smooth(-18.0, -6.0, solarElevation);
+        const double space = smooth(20000.0, 100000.0, height);
+        visibility = static_cast<float>(night + (1.0 - night) * space);
+    }
+    m_deepSkyVisibility = visibility;
+    const auto fade = [visibility](vsg::Switch* draw, std::vector<DeepSkyColors>& colors, float& applied)
+    {
+        if(!draw) return;
+        draw->setAllChildren(visibility > 0.0f);
+        if(applied == visibility) return;
+        for(auto& entry : colors)
+        {
+            for(size_t i = 0; i < entry.original.size(); ++i)
+            {
+                const auto& original = entry.original[i];
+                (*entry.data)[i].set(original.r * visibility, original.g * visibility,
+                    original.b * visibility, original.a);
+            }
+            entry.data->dirty();
+        }
+        applied = visibility;
+    };
+    fade(m_deepSkyDraw, m_deepSkyColors, m_appliedSkyFade);
+    fade(m_deepPlanetDraw, m_deepPlanetColors, m_appliedPlanetFade);
+    if(m_testCamera)
+    {
+        std::fprintf(stderr, "Sky visibility: height %.12g sun %.12g weight %.12g\n",
+            height, solarElevation, visibility);
+    }
+}
 
 void MapRenderer::ApplyHudProjection(int width, int height)
 {
@@ -233,7 +299,7 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
     {
         for(const auto& child : m_skyRoot->children)
         {
-            if(child == m_skyTransform)
+            if(child == m_deepSkyDraw)
             {
                 return true;
             }
@@ -246,7 +312,7 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
         if(hasTransform())
         {
             auto& children = m_skyRoot->children;
-            children.erase(std::remove(children.begin(), children.end(), m_skyTransform), children.end());
+            children.erase(std::remove(children.begin(), children.end(), m_deepSkyDraw), children.end());
             m_compileNeeded = true;
         }
         m_appliedSkyVisible = false;
@@ -255,7 +321,7 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
 
     if(!hasTransform())
     {
-        m_skyRoot->addChild(m_skyTransform);
+        m_skyRoot->addChild(m_deepSkyDraw);
     }
 
     if(!m_starCatalog.Loaded())
@@ -300,29 +366,28 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
         return;
     }
     m_skyTransform->children.clear();
+    m_deepSkyColors.clear();
+    m_appliedSkyFade = -1.0f;
     if(!m_starCatalog.Loaded())
     {
         return;
     }
 
-    Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+    Math::CMatrix custom;
     if(m_scene && m_scene->mapImpl())
     {
         if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
         {
             if(auto* background = env->BackgroundImpl())
             {
-                const Math::CMatrix custom = background->BackgroundMatrix();
-                if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
-                {
-                    rotation = custom;
-                }
+                custom = background->BackgroundMatrix();
             }
         }
     }
 
+    const auto rotation = SkyRotationMatrix(mjd, custom);
     constexpr double kSkyRadius = 4.0e8;
-    const double pixelAngle = 2.0 * 0.2679491924311228 / static_cast<double>(std::max(1, m_appliedHeight));
+    const double pixelAngle = 2.0 * VMapConstants::TanHalfFov / static_cast<double>(std::max(1, m_appliedHeight));
     if(milkyway)
     {
         if(auto node = CreateMilkywaySphere(kSkyRadius * 0.995, rotation))
@@ -391,17 +456,7 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
     }
     (void)starNames;
     ApplyDepthWriteOff(m_skyTransform);
-}
-
-bool MapRenderer::ProjectSkyToHud(const vsg::dvec3& ecefDir, float& hudX, float& hudY) const
-{
-    if(!m_camera || !m_camera->viewMatrix.cast<vsg::LookAt>())
-    {
-        return false;
-    }
-    const auto eye = m_camera->viewMatrix.cast<vsg::LookAt>()->eye;
-    const auto dir = vsg::normalize(ecefDir);
-    return ProjectEcefToHud(eye + dir * 1.0e7, hudX, hudY);
+    CacheDeepSkyColors(*m_skyTransform, false);
 }
 
 void MapRenderer::MatchPlanets(const MapBusinessState& map)
@@ -418,6 +473,9 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
         if(!m_planetRoot->children.empty())
         {
             m_planetRoot->children.clear();
+            m_deepPlanetDraw->children.clear();
+            m_deepPlanetColors.clear();
+            m_appliedPlanetFade = -1.0f;
             m_planetStars.clear();
             m_appliedPlanetLod = -1;
             m_compileNeeded = true;
@@ -430,12 +488,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
     {
         return;
     }
-    Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
-    const Math::CMatrix custom = background->BackgroundMatrix();
-    if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
-    {
-        rotation = custom;
-    }
+    const auto rotation = SkyRotationMatrix(mjd, background->BackgroundMatrix());
 
     struct PlanetDraw
     {
@@ -465,7 +518,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
             eye = lookAt->eye;
         }
     }
-    constexpr double kTanHalfFov = 0.2679491924311228;
+    constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
     const double viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
     int lodMask = 0;
     constexpr double kDisplayCap = 8.0e8;
@@ -480,8 +533,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
     {
         const auto& planet = planets[i];
         const auto& j2000 = positions[static_cast<std::size_t>(planet.index)];
-        const Math::CVector ecef = j2000 * rotation;
-        vsg::dvec3 pos(ecef.GetX(), ecef.GetY(), ecef.GetZ());
+        vsg::dvec3 pos = TransformJ2000(vsg::dvec3(j2000.GetX(), j2000.GetY(), j2000.GetZ()), rotation);
         const double distance = vsg::length(pos);
         if(distance < 1.0)
         {
@@ -509,6 +561,10 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
     }
 
     m_planetRoot->children.clear();
+    m_deepPlanetDraw->children.clear();
+    m_deepPlanetColors.clear();
+    m_appliedPlanetFade = -1.0f;
+    m_planetRoot->addChild(m_deepPlanetDraw);
     m_planetStars.clear();
     vsg::ref_ptr<vsg::Builder> starBuilder;
     vsg::StateInfo starState;
@@ -529,7 +585,8 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
             {
                 auto transform = vsg::MatrixTransform::create(vsg::translate(view.position));
                 transform->addChild(body);
-                m_planetRoot->addChild(transform);
+                if(planet.index == 9) m_planetRoot->addChild(transform);
+                else m_deepPlanetDraw->addChild(true, transform);
             }
         }
         else
@@ -571,7 +628,8 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
                 const double radius = sized.pixels * MetersPerPixel(sized.ecef);
                 sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
                 sized.transform->addChild(geom);
-                m_planetRoot->addChild(sized.transform);
+                if(planet.index == 9) m_planetRoot->addChild(sized.transform);
+                else m_deepPlanetDraw->addChild(true, sized.transform);
                 m_planetStars.push_back(sized);
             }
         }
@@ -579,6 +637,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
 
     UpdateViewDependent(0.0);
     ApplyDepthWriteOff(m_planetRoot);
+    CacheDeepSkyColors(*m_deepPlanetDraw, true);
     m_appliedPlanetMjd = mjd;
     m_appliedPlanetLod = lodMask;
     m_compileNeeded = true;

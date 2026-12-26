@@ -25,6 +25,11 @@ struct CaptureResults
 ISceneNode* reflectionProbe(IPlot* plot, const QDir& directory, int slices = 96);
 ISceneNode* movingReflectionFixture(IPlot* plot, const QDir& output, const QString& fixture, const QString& name);
 
+inline constexpr double rec709(double red, double green, double blue)
+{
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
 double redPixelFraction(const QImage& patch);
 double centralLuminance(const QImage& image);
 double rgbDifference(const QImage& a, const QImage& b);

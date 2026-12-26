@@ -37,6 +37,10 @@ void QtOsgItem::setType(ItemType type)
 void QtOsgItem::setFrameRate(int nFrameRate)
 {
     m_nFrameRate = nFrameRate > 0 ? nFrameRate : 60;
+    if(auto* qtScene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph))
+    {
+        if(auto* qtWindow = qtScene->mainQtWindow()) qtWindow->SetFrameRate(m_nFrameRate);
+    }
 }
 
 void QtOsgItem::geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry)
@@ -86,6 +90,7 @@ void QtOsgItem::EnsureScene()
     {
         if(auto* qtWindow = qtScene->mainQtWindow())
         {
+            qtWindow->SetFrameRate(m_nFrameRate);
             if(auto* native = qtWindow->ToWindow())
             {
                 native->setParent(window());

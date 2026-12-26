@@ -1,4 +1,8 @@
+#include "SceneChildren.h"
+#include "ResourcePaths.h"
 #include "PlotNodes.h"
+#include <Inner/PointSequence.h>
+using namespace PointSequence;
 #include "QtSceneGraph.h"
 #include <Inner/IOsgSceneNode.h>
 #include "HudNodes.h"
@@ -22,44 +26,7 @@ unsigned int NextPickId()
     return g_pickId.fetch_add(1);
 }
 
-void InsertPoint(std::vector<ScenePos>& points, int index, const ScenePos& pos)
-{
-    if(index < 0 || index > static_cast<int>(points.size()))
-    {
-        points.push_back(pos);
-        return;
-    }
-    points.insert(points.begin() + index, pos);
-}
 
-bool ErasePoint(std::vector<ScenePos>& points, int index)
-{
-    if(index < 0 || index >= static_cast<int>(points.size()))
-    {
-        return false;
-    }
-    points.erase(points.begin() + index);
-    return true;
-}
-
-bool ReplacePoint(std::vector<ScenePos>& points, int index, const ScenePos& pos)
-{
-    if(index < 0 || index >= static_cast<int>(points.size()))
-    {
-        return false;
-    }
-    points[static_cast<size_t>(index)] = pos;
-    return true;
-}
-
-ScenePos PointAt(const std::vector<ScenePos>& points, int index)
-{
-    if(index < 0 || index >= static_cast<int>(points.size()))
-    {
-        return {};
-    }
-    return points[static_cast<size_t>(index)];
-}
 }
 
 bool IPolygon::IsShowOutLine()
@@ -107,85 +74,25 @@ CPointImpl::CPointImpl(ISceneGraph* scene):
 }
 
 void CPointImpl::AddPoint(int index, const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        InsertPoint(m_points, index, pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(index, pos); }
 void CPointImpl::AddPoint(const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.push_back(pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(-1, pos); }
 bool CPointImpl::RemovePoint(int index)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ErasePoint(m_points, index);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Remove(index); }
 bool CPointImpl::UpdatePoint(int index, const ScenePos& pos)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ReplacePoint(m_points, index, pos);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Update(index, pos); }
 void CPointImpl::SetMultPos(const std::vector<ScenePos>& positions)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points = positions;
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Set(positions); }
 std::vector<ScenePos> CPointImpl::GetMulPos() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_points;
-}
-
+{ return PointSequence::Snapshot(m_points, m_plotMutex); }
 int CPointImpl::GetCount() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return static_cast<int>(m_points.size());
-}
-
+{ return PointSequence::Count(m_points, m_plotMutex); }
 ScenePos CPointImpl::GetPoint(int index) const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return PointAt(m_points, index);
-}
-
+{ return PointSequence::Read(m_points, m_plotMutex, index); }
 void CPointImpl::Clear()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.clear();
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Clear(); }
 void CPointImpl::NeedUpdate()
-{
-    Touch();
-}
+{ Touch(); }
 
 ScenePos CPointImpl::Position() const
 {
@@ -201,85 +108,25 @@ CLineImpl::CLineImpl(ISceneGraph* scene):
 }
 
 void CLineImpl::AddPoint(int index, const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        InsertPoint(m_points, index, pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(index, pos); }
 void CLineImpl::AddPoint(const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.push_back(pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(-1, pos); }
 bool CLineImpl::RemovePoint(int index)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ErasePoint(m_points, index);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Remove(index); }
 bool CLineImpl::UpdatePoint(int index, const ScenePos& pos)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ReplacePoint(m_points, index, pos);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Update(index, pos); }
 void CLineImpl::SetMultPos(const std::vector<ScenePos>& positions)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points = positions;
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Set(positions); }
 std::vector<ScenePos> CLineImpl::GetMulPos() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_points;
-}
-
+{ return PointSequence::Snapshot(m_points, m_plotMutex); }
 int CLineImpl::GetCount() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return static_cast<int>(m_points.size());
-}
-
+{ return PointSequence::Count(m_points, m_plotMutex); }
 ScenePos CLineImpl::GetPoint(int index) const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return PointAt(m_points, index);
-}
-
+{ return PointSequence::Read(m_points, m_plotMutex, index); }
 void CLineImpl::Clear()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.clear();
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Clear(); }
 void CLineImpl::NeedUpdate()
-{
-    Touch();
-}
+{ Touch(); }
 
 CPolygonImpl::CPolygonImpl(ISceneGraph* scene):
     IPolygon(scene),
@@ -290,85 +137,25 @@ CPolygonImpl::CPolygonImpl(ISceneGraph* scene):
 }
 
 void CPolygonImpl::AddPoint(int index, const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        InsertPoint(m_points, index, pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(index, pos); }
 void CPolygonImpl::AddPoint(const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.push_back(pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(-1, pos); }
 bool CPolygonImpl::RemovePoint(int index)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ErasePoint(m_points, index);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Remove(index); }
 bool CPolygonImpl::UpdatePoint(int index, const ScenePos& pos)
-{
-    bool ok = false;
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        ok = ReplacePoint(m_points, index, pos);
-    }
-    if(ok) Touch();
-    return ok;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Update(index, pos); }
 void CPolygonImpl::SetMultPos(const std::vector<ScenePos>& positions)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points = positions;
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Set(positions); }
 std::vector<ScenePos> CPolygonImpl::GetMulPos() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_points;
-}
-
+{ return PointSequence::Snapshot(m_points, m_plotMutex); }
 int CPolygonImpl::GetCount() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return static_cast<int>(m_points.size());
-}
-
+{ return PointSequence::Count(m_points, m_plotMutex); }
 ScenePos CPolygonImpl::GetPoint(int index) const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return PointAt(m_points, index);
-}
-
+{ return PointSequence::Read(m_points, m_plotMutex, index); }
 void CPolygonImpl::Clear()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.clear();
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Clear(); }
 void CPolygonImpl::NeedUpdate()
-{
-    Touch();
-}
+{ Touch(); }
 
 CLabelImpl::CLabelImpl(ISceneGraph* scene):
     ILabel(scene),
@@ -487,26 +274,24 @@ CMapLocationImpl::CMapLocationImpl(ISceneGraph* scene):
 
 void CMapLocationImpl::SetSceneNode(ISceneNode* node)
 {
+    if(node && (node == this || node->GetBoundSceneGraph() != m_scene)) return;
     auto* internalNode = dynamic_cast<IOsgSceneNode*>(node);
-    if(node && node->GetBoundSceneGraph() != m_scene)
+    if(internalNode) internalNode->Init();
     {
-        return;
-    }
-    if(node)
-    {
-        if(auto* osg = internalNode)
-        {
-            osg->Init();
-        }
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        if(node && SceneTree::Reaches(node, this)) return;
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_pSceneNode == node) return;
         m_pSceneNode = node;
         m_sceneNodeLifetime = internalNode ? internalNode->GetLifetime() : std::weak_ptr<void>{};
     }
-    else
-    {
-        m_pSceneNode = nullptr;
-        m_sceneNodeLifetime.reset();
-    }
     Touch();
+}
+
+ISceneNode* CMapLocationImpl::SceneNode()
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    return m_sceneNodeLifetime.expired() ? nullptr : m_pSceneNode;
 }
 
 CPlot::CPlot(ISceneGraph* scene):
@@ -617,11 +402,7 @@ ISceneNode* CPlot::LoadSceneNode(const std::string& path, bool relative)
         return nullptr;
     }
     auto* model = new CSceneModelImpl(m_pSceneGraph);
-    std::string resolved = path;
-    if(relative && QFileInfo(QString::fromStdString(path)).isRelative())
-    {
-        resolved = GetDataPath() + path;
-    }
+    const std::string resolved = ResourcePaths::Resolve(path, relative ? ResourcePaths::Search::Data : ResourcePaths::Search::Direct).toStdString();
     model->SetPath(resolved);
     m_nodes.push_back(model);
     return model;

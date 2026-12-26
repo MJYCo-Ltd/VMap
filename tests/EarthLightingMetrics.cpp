@@ -32,7 +32,7 @@ double centralLuminance(const QImage& image)
         const auto* row = image.constScanLine(y);
         for (int x = image.width() * 3 / 10; x < image.width() * 7 / 10; ++x)
         {
-            sum += 0.2126 * row[3 * x] + 0.7152 * row[3 * x + 1] + 0.0722 * row[3 * x + 2];
+            sum += rec709(row[3 * x], row[3 * x + 1], row[3 * x + 2]);
             ++count;
         }
     }
@@ -65,9 +65,7 @@ std::array<double, 2> cloudChanges(const QImage& first, const QImage& later)
         const auto* b = later.constScanLine(y);
         for (int x = first.width() * 3 / 10; x < first.width() * 7 / 10; ++x)
         {
-            const double difference = 0.2126 * (int(b[3 * x]) - int(a[3 * x])) +
-                0.7152 * (int(b[3 * x + 1]) - int(a[3 * x + 1])) +
-                0.0722 * (int(b[3 * x + 2]) - int(a[3 * x + 2]));
+            const double difference = rec709(int(b[3 * x]) - int(a[3 * x]), int(b[3 * x + 1]) - int(a[3 * x + 1]), int(b[3 * x + 2]) - int(a[3 * x + 2]));
             brighter += difference > 8.0;
             darker += difference < -8.0;
             ++count;
@@ -154,7 +152,7 @@ std::array<double, 5> oceanHorizon(const QImage& image)
         for (int x = image.width() / 10; x < image.width() * 9 / 10; ++x)
         {
             const int r = row[3 * x], g = row[3 * x + 1], b = row[3 * x + 2];
-            const double value = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            const double value = rec709(r, g, b);
             luminance += value;
             lit += value > 5.0;
             warm += r > 25 && r > 1.08 * b && r - b > 8;
@@ -168,7 +166,7 @@ std::array<double, 5> oceanHorizon(const QImage& image)
         const auto* row = image.constScanLine(y);
         for (int x = image.width() * 2 / 10; x < image.width() * 8 / 10; ++x)
         {
-            sea += 0.2126 * row[3 * x] + 0.7152 * row[3 * x + 1] + 0.0722 * row[3 * x + 2];
+            sea += rec709(row[3 * x], row[3 * x + 1], row[3 * x + 2]);
             ++seaCount;
         }
     }

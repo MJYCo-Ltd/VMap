@@ -1,4 +1,5 @@
 #include "StarCatalog.h"
+#include "SceneConstants.h"
 
 #include <QDir>
 
@@ -95,10 +96,6 @@ vsg::vec4 ColorFromBV(float bv)
     const float t = std::clamp((bv + 0.4f) / 2.0f, 0.0f, 1.0f);
     return vsg::vec4(0.65f + 0.35f * t, 0.75f + 0.15f * (1.0f - std::abs(t - 0.45f)), 1.0f - 0.55f * t, 1.0f);
 }
-
-const Vec3 kCorners[12] = {
-    {},
-};
 
 struct Icosa
 {
@@ -570,8 +567,8 @@ bool StarCatalog::LoadBoundaries(const std::string& path)
         strip.j2000.reserve(static_cast<std::size_t>(count));
         for(int i = 0; i < count; ++i)
         {
-            const double ra = data[static_cast<std::size_t>(i) * 2] * 3.14159265358979323846 / 12.0;
-            const double dec = data[static_cast<std::size_t>(i) * 2 + 1] * 3.14159265358979323846 / 180.0;
+            const double ra = data[static_cast<std::size_t>(i) * 2] * VMapConstants::Pi / 12.0;
+            const double dec = data[static_cast<std::size_t>(i) * 2 + 1] * VMapConstants::DegToRad;
             strip.j2000.emplace_back(std::cos(ra) * std::cos(dec), std::sin(ra) * std::cos(dec), std::sin(dec));
         }
         if(strip.j2000.size() >= 2)

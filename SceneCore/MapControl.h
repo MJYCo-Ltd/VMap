@@ -11,8 +11,11 @@ public:
 
     void ApplyViewPoint(const vsg::dvec3& center, double distance, double azimuthDeg, double elevDeg, bool map2d);
     void SetMode(bool map2d, bool locked);
+    void SetTracking(bool tracking) { m_tracking = tracking; }
     void RotateAboutEarthAxis(double radians);
     void FollowCenter(const vsg::dvec3& center);
+    void RefreshCamera();
+    void SyncCameraCache(bool constrained, bool terrainAdjusted = false);
     vsgCs::WorldNode* World() const { return m_world.get(); }
     double Distance() const { return getDistance(); }
 
@@ -25,9 +28,15 @@ public:
     void apply(vsg::FrameEvent& event) override;
 
 private:
+    void PrepareInteraction();
     vsg::ref_ptr<vsgCs::WorldNode> m_world;
+    std::optional<vsg::dmat4> m_surfaceView;
     bool m_map2d{false};
     bool m_locked{false};
+    bool m_tracking{false};
+    bool m_poseDirty{false};
+    bool m_scrollTask{false};
+    bool m_scrollFrame{false};
 };
 
 #endif

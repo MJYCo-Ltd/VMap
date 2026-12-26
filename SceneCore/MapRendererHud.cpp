@@ -1,4 +1,7 @@
 #include "MapRendererInternal.h"
+#include "ResourcePaths.h"
+#include "SceneTraversal.h"
+#include "RenderData.h"
 #include "MapRendererText.h"
 
 using namespace MapRendererDetail;
@@ -138,28 +141,13 @@ void MapRenderer::RebuildHud(int width, int height)
         {
             return;
         }
-        QString file = QString::fromStdString(path);
-        if(!QFileInfo(file).isAbsolute())
-        {
-            file = QString::fromStdString(GetDataPath()) + file;
-        }
+        const QString file = ResourcePaths::Resolve(path, ResourcePaths::Search::Data);
         QImage image;
         if(!image.load(file))
         {
             return;
         }
-        image = image.convertToFormat(QImage::Format_RGBA8888);
-        auto data = vsg::ubvec4Array2D::create(static_cast<uint32_t>(image.width()), static_cast<uint32_t>(image.height()));
-        data->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
-        data->properties.dataVariance = vsg::STATIC_DATA;
-        for(int y = 0; y < image.height(); ++y)
-        {
-            const auto* line = reinterpret_cast<const uchar*>(image.constScanLine(image.height() - 1 - y));
-            for(int x = 0; x < image.width(); ++x)
-            {
-                (*data)(x, y) = vsg::ubvec4(line[x * 4], line[x * 4 + 1], line[x * 4 + 2], line[x * 4 + 3]);
-            }
-        }
+        auto data = ConvertRgbaImage(image, VK_FORMAT_R8G8B8A8_UNORM, true);
         auto builder = vsg::Builder::create();
         vsg::StateInfo state;
         state.lighting = false;
@@ -265,6 +253,9 @@ void MapRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
     {
         return;
     }
+    struct ScreenLabelsVisit;
+    SceneTree::Visit<ScreenLabelsVisit> visit(node);
+    if(!visit) return;
     if(auto* label = dynamic_cast<CLabelImpl*>(node))
     {
         if(!label->Text().empty())
@@ -282,88 +273,8 @@ void MapRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
             labels.push_back({vsg::dvec3(pos.x, pos.y, pos.z), satellite->Name(), satellite->FontFillColor(),
                               std::max(12, satellite->FontSize())});
         }
-        for(auto* child : satellite->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
     }
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
-    {
-        for(auto* child : group->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
-    {
-        for(auto* child : flash->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
-    {
-        for(auto* child : scale->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
-    {
-        for(auto* child : lod->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
-    {
-        for(auto* child : camera->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
-    {
-        for(auto* child : attitude->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
-    {
-        for(auto* child : screen->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
-    {
-        for(auto* child : visual->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
-    {
-        for(auto* child : env->Children())
-        {
-            CollectScreenLabels(child, labels);
-        }
-        return;
-    }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
-    {
-        CollectScreenLabels(location->SceneNode(), labels);
-    }
+    for(auto* child : SceneTree::Children(node)) CollectScreenLabels(child, labels);
 }
 
 void MapRenderer::MatchScreenLabels()
@@ -383,31 +294,28 @@ void MapRenderer::MatchScreenLabels()
         return;
     }
     std::vector<ScreenLabel> labels;
-    for(auto* child : m_scene->mapImpl()->Snapshot().children)
-    {
-        CollectScreenLabels(child, labels);
-    }
     if(m_scene->userRoot())
     {
         CollectScreenLabels(m_scene->userRoot(), labels);
     }
-    if(m_appliedSkyVisible && m_appliedSkyNames && m_camera)
+    else
+    {
+        CollectScreenLabels(m_scene->mapImpl(), labels);
+    }
+    if(m_appliedSkyVisible && m_appliedSkyNames && m_camera && m_deepSkyVisibility > 0.05f)
     {
         if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
         {
             const double mjd = m_skySnapshot.mjd;
-            Math::CMatrix rotation = Aerospace::CCoorSys::J20002ECF(mjd);
+            Math::CMatrix custom;
             if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
             {
                 if(auto* background = env->BackgroundImpl())
                 {
-                    const Math::CMatrix custom = background->BackgroundMatrix();
-                    if(custom.Row() >= 3 && custom.Col() >= 3 && !custom.IsId())
-                    {
-                        rotation = custom;
-                    }
+                    custom = background->BackgroundMatrix();
                 }
             }
+            const auto rotation = SkyRotationMatrix(mjd, custom);
             const auto& hips = m_starCatalog.HipPositions();
             for(const auto& starName : m_starCatalog.Names())
             {

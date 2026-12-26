@@ -10,6 +10,7 @@
 #include <vsg/app/View.h>
 #include <vsg/app/Viewer.h>
 #include <vsg/app/Window.h>
+#include <vsg/core/Array.h>
 #include <vsg/nodes/Group.h>
 #include <vsg/nodes/MatrixTransform.h>
 #include <vsg/nodes/Switch.h>
@@ -27,6 +28,12 @@ class QtSceneGraph;
 class ISceneNode;
 class CPlotNodeBase;
 class ModelEnvironment;
+struct TerrainSurfaceGrid;
+class TiandituTiles;
+class TiandituGround;
+class LocalTerrainWorker;
+struct LocalTerrainResult;
+struct LocalTerrainRenderState;
 
 // Private renderer facts shared with probe extraction; the loaded instance is
 // the source, not a second registry of business models.
@@ -65,18 +72,21 @@ public:
     bool sunVisible() const { return m_sunVisible; }
     bool defaultEarthVisible() const { return m_defaultEarthVisible; }
     float cloudWindPhase() const;
+    bool realtimeSky() const { return m_skySnapshot.realtime; }
     float waterWavePhase() const;
     float reflectionWeight() const { return m_reflectionWeight; }
     double reflectionDistance() const { return m_reflectionDistance; }
     bool TakeCompileRequest();
     bool TakeWorldInitRequest();
     void LookAt(const SceneViewPoint& point, bool map2d);
+    bool ConstrainCamera();
     void UpdateViewDependent(double distance);
     void SyncSkyCamera();
     bool TrackCenter(ISceneNode* node, vsg::dvec3& center) const;
 
 private:
     friend class ProbeScene;
+    friend class QtRender;
     bool EnsureVisualDepth();
     void BindModelEnvironment(vsg::Node& instance);
     void MatchScene();
@@ -96,9 +106,10 @@ private:
     void MatchSky(const MapBusinessState& map);
     void RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, bool starNames, bool boundaries, double mjd);
     void MatchPlanets(const MapBusinessState& map);
+    void UpdateDeepSkyVisibility();
+    void CacheDeepSkyColors(vsg::Node& node, bool planets);
     void MatchLighting(const MapBusinessState& map);
     void MatchFlatRegions();
-    bool ProjectSkyToHud(const vsg::dvec3& ecefDir, float& hudX, float& hudY) const;
     void RebuildHud(int width, int height);
     void ApplyHudProjection(int width, int height);
     bool ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& hudY) const;
@@ -113,12 +124,13 @@ private:
     void MatchView(const MapBusinessState& map, const ViewBusinessState& view);
     void RebuildWorld(const MapBusinessState& state, bool imagery);
     void UpdateLocalTerrain();
+    void SetLocalTerrainActive(bool active);
+    double GroundHeightAt(double longitude, double latitude) const;
     void ApplyProjection(bool map2d, int width, int height);
     double MetersPerPixel(const vsg::dvec3& ecef) const;
     void SyncGroup(vsg::Group* parent, const std::vector<ISceneNode*>& children, vsg::Node* keepFirst);
     vsg::ref_ptr<vsg::Node> BuildDefaultWorld(const std::string& imageryDir, bool imagery);
     vsg::ref_ptr<vsg::Node> BuildUserWorld(const std::string& path);
-    std::string ResolveImageryTemplate() const;
 
     QtSceneGraph* m_scene{};
     vsg::ref_ptr<vsg::Window> m_window;
@@ -127,15 +139,47 @@ private:
     vsg::ref_ptr<vsg::Group> m_worldGroup;
     vsg::ref_ptr<vsg::Switch> m_worldDraw;
     vsg::ref_ptr<vsg::Switch> m_terrainSwitch;
+    std::shared_ptr<TerrainSurfaceGrid> m_terrainSurface;
+    std::shared_ptr<TiandituTiles> m_tiandituTiles;
+    std::shared_ptr<TiandituGround> m_tiandituGround;
+    std::shared_ptr<TiandituGround> m_appliedTiandituGround;
+    std::shared_ptr<LocalTerrainWorker> m_localTerrainWorker;
+    std::shared_ptr<LocalTerrainRenderState> m_localTerrainRender;
+    std::shared_ptr<const LocalTerrainResult> m_localTerrainApplied;
+    std::shared_ptr<TiandituGround> m_localTerrainRequestedNative;
+    uint64_t m_localTerrainGeneration{};
+    int m_imageLod{}, m_heightLod{};
+    double m_localPreviousLon{}, m_localPreviousLat{};
+    bool m_groundClearanceAnchor{};
+    double m_groundAnchorLon{}, m_groundAnchorLat{};
+    std::unordered_map<int,std::pair<int,int>> m_localTerrainAnchors;
+    int m_localTerrainPrefetch{-1};
+    bool m_tiandituEnabled{false};
+    bool m_backgroundTerrainThrottled{false};
+    double m_backgroundTerrainSse{16.0};
+    std::vector<double> m_backgroundOverlaySse;
+    bool m_localTerrainActive{false};
+    bool m_globalTerrainSurface{false};
     std::string m_defaultImageryDir;
     int m_terrainTileX{0};
     int m_terrainTileY{0};
     bool m_terrainAttempted{false};
-    std::unordered_set<int> m_failedTerrainPatches;
     vsg::ref_ptr<vsg::Group> m_hudRoot;
     vsg::ref_ptr<vsg::Group> m_labelRoot;
     vsg::ref_ptr<vsg::Group> m_skyRoot;
     vsg::ref_ptr<vsg::Group> m_planetRoot;
+    vsg::ref_ptr<vsg::Switch> m_deepSkyDraw;
+    vsg::ref_ptr<vsg::Switch> m_deepPlanetDraw;
+    struct DeepSkyColors
+    {
+        vsg::ref_ptr<vsg::vec4Array> data;
+        std::vector<vsg::vec4> original;
+    };
+    std::vector<DeepSkyColors> m_deepSkyColors;
+    std::vector<DeepSkyColors> m_deepPlanetColors;
+    float m_deepSkyVisibility{1.0f};
+    float m_appliedSkyFade{-1.0f};
+    float m_appliedPlanetFade{-1.0f};
     vsg::ref_ptr<vsg::Group> m_flatRoot;
     vsg::ref_ptr<vsg::Group> m_onTopRoot;
     vsg::ref_ptr<vsg::AmbientLight> m_ambient;
@@ -157,6 +201,12 @@ private:
     vsg::ref_ptr<vsg::Camera> m_camera;
     vsg::ref_ptr<vsg::Camera> m_skyCamera;
     vsg::ref_ptr<vsg::Camera> m_hudCamera;
+    bool m_groundNearActive{false};
+    bool m_cameraTerrainAdjusted{false};
+    const bool m_testCamera;
+    vsg::dvec3 m_lastCameraEye{0.0, -20000000.0, 0.0};
+    vsg::dvec3 m_lastCameraCenter{0.0, 0.0, 0.0};
+    vsg::dvec3 m_lastCameraUp{0.0, 0.0, 1.0};
     vsg::ref_ptr<vsgCs::WorldNode> m_worldNode;
     std::uint64_t m_appliedWorldRevision{0};
     std::uint64_t m_appliedHomeRevision{0};
@@ -184,13 +234,13 @@ private:
     std::unordered_map<CPlotNodeBase*, std::uint64_t> m_appliedPlotRevision;
     std::unordered_map<ISceneNode*, int> m_appliedGroupState;
     std::unordered_map<ISceneNode*, int> m_appliedFlashPhase;
-    std::unordered_map<ISceneNode*, float> m_flashStartTime;
+    double m_frameMonotonicSeconds{0.0};
+    std::unordered_map<ISceneNode*, double> m_flashStartTime;
     std::unordered_map<ISceneNode*, int> m_appliedVisualTint;
     VisualDepthPass m_visualDepth;
     enum class VisualDepthInitialization { Pending, Prepared, Failed };
     VisualDepthInitialization m_visualDepthInitialization{VisualDepthInitialization::Pending};
     std::unordered_map<ISceneNode*, std::vector<float>> m_visualDepthMaps;
-    ISceneNode* m_visualDepthGroup{};
     std::uint64_t m_appliedHudRevision{0};
     int m_appliedHudWidth{0};
     int m_appliedHudHeight{0};
@@ -208,7 +258,6 @@ private:
     bool m_appliedSkyVisible{false};
     double m_appliedSkyMjd{-1.0};
     int m_appliedSkyHeight{0};
-    std::uint64_t m_appliedPlanetRevision{0};
     double m_appliedPlanetMjd{-1.0};
     int m_appliedPlanetLod{-1};
     vsg::dvec3 m_appliedSunDir{-1.0, 0.0, 0.0};

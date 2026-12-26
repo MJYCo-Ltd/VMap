@@ -1,5 +1,13 @@
 add_library(SceneCore SHARED
     SceneCore.cpp
+    CloudWeather.cpp
+    NoaaGmgsi.cpp
+    GfsForecast.cpp
+    NoaaGfs.cpp
+    TiandituTiles.cpp
+    TiandituOverlay.cpp
+    TiandituGround.cpp
+    LocalTerrain.cpp
     SceneGraphManager.cpp
     QtSceneGraph.cpp
     QtWindow.cpp
@@ -29,7 +37,6 @@ add_library(SceneCore SHARED
     PlotNodes.cpp
     HudNodes.cpp
     Tool.cpp
-    ResourceLod.cpp
     SpaceEnv.cpp
     StarCatalog.cpp
     TerrainHeight.cpp
@@ -47,7 +54,7 @@ add_library(SceneCore SHARED
 # Bake scene-linear radiance, diffuse irradiance and the split-sum integral on the build host.
 # The renderer only uploads the resulting floating-point textures when a model is present.
 add_executable(VMapIblBake EXCLUDE_FROM_ALL IblBake.cpp)
-set_target_properties(VMapIblBake PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+vmap_disable_autogen(VMapIblBake)
 set(ibl_texture "${CMAKE_CURRENT_BINARY_DIR}/ibl.bin")
 add_custom_command(OUTPUT "${ibl_texture}"
     COMMAND VMapIblBake "${ibl_texture}"
@@ -72,6 +79,7 @@ if(NOT TARGET Vulkan::glslangValidator)
     message(FATAL_ERROR "SceneCore requires glslangValidator from the Vulkan SDK")
 endif()
 set(composite_parts
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/EarthCompositeCommon.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/EarthCompositeAtmosphere.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/EarthCompositeOcean.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/EarthCompositeGeometry.glsl"
@@ -117,6 +125,8 @@ target_link_libraries(SceneCore
         Qt6::Qml
         Qt6::Quick
     PRIVATE
+        Qt6::Network
+        ZLIB::ZLIB
         VsgExtern
         vsg::vsg
         vsgXchange::vsgXchange
@@ -130,13 +140,45 @@ target_link_libraries(SceneCore
         ${VMAP_VERSIONMATH_ROOT}/Lib/Satellite.lib
 )
 
-set_target_properties(SceneCore PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Bin
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Bin
-    LIBRARY_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Lib
-    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Lib
-    ARCHIVE_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Lib
-    ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Lib
-    OUTPUT_NAME SceneCore
-    DEBUG_POSTFIX d
-)
+vmap_output(SceneCore)
+
+# Reuse the installed C API or the existing package artifacts.
+if(TARGET hdf5::hdf5-shared)
+    set(vmap_hdf5_target hdf5::hdf5-shared)
+elseif(TARGET hdf5::hdf5)
+    set(vmap_hdf5_target hdf5::hdf5)
+elseif(TARGET hdf5-shared)
+    set(vmap_hdf5_target hdf5-shared)
+else()
+    set(vmap_hdf5_root "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+    if(NOT EXISTS "${vmap_hdf5_root}/lib/hdf5.lib")
+        set(vmap_hdf5_root "${VMAP_VCPKG_ROOT}/packages/hdf5_x64-windows")
+    endif()
+    if(NOT EXISTS "${vmap_hdf5_root}/lib/hdf5.lib")
+        message(FATAL_ERROR "NOAA GMGSI requires the existing HDF5 C API package")
+    endif()
+    add_library(VMapHdf5 SHARED IMPORTED)
+    set_target_properties(VMapHdf5 PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${vmap_hdf5_root}/include"
+        IMPORTED_CONFIGURATIONS "RELEASE;DEBUG"
+        IMPORTED_IMPLIB_RELEASE "${vmap_hdf5_root}/lib/hdf5.lib"
+        IMPORTED_LOCATION_RELEASE "${vmap_hdf5_root}/bin/hdf5.dll"
+        IMPORTED_IMPLIB_DEBUG "${vmap_hdf5_root}/debug/lib/hdf5_D.lib"
+        IMPORTED_LOCATION_DEBUG "${vmap_hdf5_root}/debug/bin/hdf5_D.dll"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO RELEASE
+        MAP_IMPORTED_CONFIG_MINSIZEREL RELEASE)
+    set_source_files_properties(NoaaGmgsi.cpp PROPERTIES COMPILE_DEFINITIONS H5_BUILT_AS_DYNAMIC_LIB)
+    set(vmap_hdf5_target VMapHdf5)
+    set(vmap_szip_root "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+    if(NOT EXISTS "${vmap_szip_root}/bin/szip.dll")
+        set(vmap_szip_root "${VMAP_VCPKG_ROOT}/packages/libaec_x64-windows")
+    endif()
+    add_custom_command(TARGET SceneCore POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:VMapHdf5>" "$<TARGET_FILE_DIR:SceneCore>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${vmap_szip_root}/$<$<CONFIG:Debug>:debug/>bin/szip.dll"
+            "$<TARGET_FILE_DIR:SceneCore>"
+        VERBATIM)
+endif()
+target_link_libraries(SceneCore PRIVATE ${vmap_hdf5_target})

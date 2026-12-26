@@ -1,4 +1,7 @@
 #include "MapRendererInternal.h"
+#include "SceneConstants.h"
+#include "RenderPipeline.h"
+#include "RenderView.h"
 
 using namespace MapRendererDetail;
 
@@ -44,17 +47,7 @@ void MapRenderer::ConfigureLightingView(vsg::ref_ptr<vsg::View> view)
 
 void MapRenderer::PrepareLightingCompile()
 {
-    struct ShadowStages : vsg::Visitor
-    {
-        void apply(vsg::Object& object) override { object.traverse(*this); }
-        void apply(vsg::BindGraphicsPipeline& binding) override
-        {
-            for(auto& stage : binding.pipeline->stages)
-            {
-                if(stage->stage == VK_SHADER_STAGE_FRAGMENT_BIT) stage->mask &= kColorOnlyMask;
-            }
-        }
-    } stages;
+    ColorOnlyStages stages(kColorOnlyMask);
     // ShaderSet::getShaderStages in this VSG does not copy stage masks into newly
     // compiled variants. Set masks on actual pipelines, including newly loaded models.
     m_sceneRoot->accept(stages);
@@ -223,28 +216,8 @@ void MapRenderer::CaptureVisualDepths()
                 ? GeoMath::GeodeticToEcef(view.stPos.dX, view.stPos.dY, view.stPos.dZ)
                 : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
             const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
-            constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
-            vsg::dvec3 look = eye;
-            vsg::dvec3 up(0.0, 0.0, 1.0);
-            auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
-            if(!polar)
-            {
-                polar = Math::CVector(0.0, 0.0, distance);
-            }
-            if(visual->PosIsGeo())
-            {
-                const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
-                const vsg::dvec3 offset(
-                    local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
-                    local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
-                    local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
-                look = eye + offset;
-                up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
-            }
-            else
-            {
-                look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
-            }
+            vsg::dvec3 look, up;
+            VisualLook(view, visual->PosIsGeo(), eye, distance, look, up);
             m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
                                   std::max(1.0, distance * 1.0e-4),
                                   distance + 2.0 * GeoMath::SemiMajorAxis());
@@ -315,14 +288,14 @@ void MapRenderer::MatchLighting(const MapBusinessState& map)
 
 float MapRenderer::cloudWindPhase() const
 {
-    constexpr double twoPi = 6.28318530717958647692;
+    constexpr double twoPi = (2.0 * VMapConstants::Pi);
     const double turns = m_skySnapshot.simulationMjd / 18.0;
     return static_cast<float>((turns - std::floor(turns)) * twoPi);
 }
 
 float MapRenderer::waterWavePhase() const
 {
-    constexpr double twoPi = 6.28318530717958647692;
+    constexpr double twoPi = (2.0 * VMapConstants::Pi);
     const double turns = m_skySnapshot.simulationMjd * (86400.0 / 120.0);
     const float phase = static_cast<float>((turns - std::floor(turns)) * twoPi);
     return phase < twoPi ? phase : 0.0f;

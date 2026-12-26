@@ -1,3 +1,4 @@
+#include <Detail/UtcTime.h>
 #include <SceneGraph/ISceneNode.h>
 #include <SceneGraph/IViewPort.h>
 #include <SceneGraph/ISceneGraph.h>
@@ -8,6 +9,8 @@
 #include <Ability/IFlatAbility.h>
 
 #include <concepts>
+
+static_assert(VMap::Detail::ToMjd(0) == 40587.0);
 
 namespace
 {

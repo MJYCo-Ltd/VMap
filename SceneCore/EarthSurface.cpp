@@ -1,10 +1,14 @@
+#include "ProductIoPolicy.h"
 #include "EarthSurface.h"
 #include "GeoMath.h"
 #include "TerrainHeight.h"
+#include "TerrainMath.h"
+#include "SceneConstants.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -14,15 +18,80 @@
 #include <QLockFile>
 #include <QSaveFile>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <sstream>
 #include <vector>
+#include <vsg/state/ShaderStage.h>
+#include <vsgCs/RuntimeEnvironment.h>
 
 namespace
 {
+constexpr int kTerrainStacks = 360;
+constexpr int kTerrainSlices = 720;
+constexpr int kPlainStacks = 128;
+constexpr int kPlainSlices = 256;
+
+vsg::vec3 GlobalSurfaceVertex(const TerrainHeightGridView& grid, int x, int y, int slices, int stacks)
+{
+    const double v = static_cast<double>(y) / stacks;
+    const double u = static_cast<double>(x) / slices;
+    const double latitude = 90.0 - v * 180.0;
+    // Preserve the stored seam and polar vertices used by the GLB generator.
+    const double longitude = x == slices || y == 0 || y == stacks ? -180.0 : -180.0 + u * 360.0;
+    const double height = grid.samples ? std::max(0.0, SampleTerrainHeight(grid, longitude, latitude)) : 0.0;
+    return vsg::vec3(GeoMath::GeodeticToEcef(longitude, latitude, height));
+}
+
+struct SurfaceHeightQuery
+{
+    vsg::dvec3 base, up;
+    double height{-std::numeric_limits<double>::infinity()};
+    double ceiling{0.0};
+
+    SurfaceHeightQuery(double longitude, double latitude)
+    {
+        constexpr double radians = VMapConstants::DegToRad;
+        base = GeoMath::GeodeticToEcef(longitude, latitude, 0.0);
+        const double cosine = std::cos(latitude * radians);
+        up.set(cosine * std::cos(longitude * radians), cosine * std::sin(longitude * radians),
+            std::sin(latitude * radians));
+    }
+
+    bool AddQuad(const std::array<vsg::vec3, 4>& vertices)
+    {
+        bool hit = false;
+        for(const auto& vertex : vertices)
+            ceiling = std::max(ceiling, vsg::dot(vsg::dvec3(vertex) - base, up));
+        const auto triangle = [&](int first, int second, int third)
+        {
+            const vsg::dvec3 a(vertices[first]), b(vertices[second]), c(vertices[third]);
+            const auto edge1 = b - a, edge2 = c - a;
+            const auto perpendicular = vsg::cross(up, edge2);
+            const double determinant = vsg::dot(edge1, perpendicular);
+            if(std::abs(determinant) < 1.0e-12) return;
+            const auto offset = base - a;
+            const double u = vsg::dot(offset, perpendicular) / determinant;
+            const auto cross = vsg::cross(offset, edge1);
+            const double v = vsg::dot(up, cross) / determinant;
+            constexpr double tolerance = 1.0e-7;
+            if(u >= -tolerance && v >= -tolerance && u + v <= 1.0 + tolerance)
+            {
+                height = std::max(height, vsg::dot(edge2, cross) / determinant);
+                hit = true;
+            }
+        };
+        triangle(0, 2, 1);
+        triangle(1, 2, 3);
+        return hit;
+    }
+
+    double Height() const { return std::max(0.0, std::isfinite(height) ? height : ceiling); }
+};
+
 bool EncodePng(const QImage& image, QByteArray& bytes)
 {
     QBuffer buffer(&bytes);
@@ -75,7 +144,7 @@ bool SurfaceTextures(const TerrainHeightGridView& grid, QByteArray& roughnessPng
     }
 
     std::vector<float> elevations(static_cast<std::size_t>(width * height));
-    constexpr double pi = 3.14159265358979323846;
+    constexpr double pi = VMapConstants::Pi;
     for(int y = 0; y < height; ++y)
     {
         const double v = (y + 0.5) / height;
@@ -128,6 +197,147 @@ bool SurfaceTextures(const TerrainHeightGridView& grid, QByteArray& roughnessPng
 }
 }
 
+void PrepareEarthSurfaceShaders()
+{
+    const auto environment = vsgCs::RuntimeEnvironment::get();
+    if(!environment || !environment->genv || !environment->genv->shaderFactory) return;
+    auto shader = environment->genv->shaderFactory->getShaderSet(vsgCs::TILESET,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    if(!shader || !shader->variants.empty())
+    {
+        qWarning() << "Earth surface normal guard: tile shader already in use; retaining original source";
+        return;
+    }
+    const std::string anchor =
+        "    vec3 N = normalize(normalDir);\n"
+        "    vec3 T = normalize(q1 * st2.t - q2 * st1.t);\n"
+        "    vec3 B = -normalize(cross(N, T));\n"
+        "    mat3 TBN = mat3(T, B, N);\n"
+        "\n"
+        "    result = normalize(TBN * tangentNormal);";
+    auto stages = shader->stages;
+    bool patched = false;
+    for(auto& stage : stages)
+    {
+        if(stage->stage != VK_SHADER_STAGE_FRAGMENT_BIT || !stage->module) continue;
+        std::string source = stage->module->source;
+        source.erase(std::remove(source.begin(), source.end(), '\r'), source.end());
+        const auto position = source.find(anchor);
+        if(patched || source.find("vec3 getNormal()") == std::string::npos || position == std::string::npos ||
+            source.find(anchor, position + anchor.size()) != std::string::npos)
+        {
+            qWarning() << "Earth surface normal guard: unsupported tile PBR source; retaining original source";
+            return;
+        }
+        source.replace(position, anchor.size(), R"glsl(    vec3 N = normalize(normalDir);
+#ifdef VSGCS_TILE
+    vec3 tangent = q1 * st2.t - q2 * st1.t;
+    vec3 bitangent = cross(N, tangent);
+    float tangentLength = dot(tangent, tangent);
+    float bitangentLength = dot(bitangent, bitangent);
+    vec2 uvStep = max(abs(st1), abs(st2));
+    vec2 uvPrecision = 4.76837158203125e-7 * max(abs(texCoord[0]), vec2(0.001));
+    vec2 uvConfidence = smoothstep(uvPrecision, 4.0 * uvPrecision, uvStep);
+    float normalWeight = max(smoothstep(150.0, 300.0, length(eyePos)),
+        min(uvConfidence.x, uvConfidence.y));
+    result = N;
+    if(normalWeight > 0.0 && tangentLength > 1.0e-30 && bitangentLength > tangentLength * 1.0e-12 &&
+        !isnan(tangentLength) && !isinf(tangentLength) && !isnan(bitangentLength) && !isinf(bitangentLength))
+    {
+        vec3 T = normalize(q1 * st2.t - q2 * st1.t);
+        vec3 B = -normalize(cross(N, T));
+        mat3 TBN = mat3(T, B, N);
+        vec3 mapped = TBN * tangentNormal;
+        float mappedLength = dot(mapped, mapped);
+        if(mappedLength > 1.0e-20 && !isnan(mappedLength) && !isinf(mappedLength))
+        {
+            if(normalWeight >= 1.0) result = normalize(TBN * tangentNormal);
+            else
+            {
+                vec3 blended = mix(N, mapped * inversesqrt(mappedLength), normalWeight);
+                float blendedLength = dot(blended, blended);
+                if(blendedLength > 1.0e-20) result = blended * inversesqrt(blendedLength);
+            }
+        }
+    }
+#else
+    vec3 T = normalize(q1 * st2.t - q2 * st1.t);
+    vec3 B = -normalize(cross(N, T));
+    result = normalize(mat3(T, B, N) * tangentNormal);
+#endif)glsl");
+        auto copy = vsg::ShaderStage::create(*stage);
+        auto hints = stage->module->hints ? vsg::ShaderCompileSettings::create(*stage->module->hints) :
+            vsg::ref_ptr<vsg::ShaderCompileSettings>();
+        copy->module = vsg::ShaderModule::create(source, hints);
+        stage = copy;
+        patched = true;
+    }
+    if(patched)
+    {
+        shader->stages = std::move(stages);
+        qInfo() << "Earth surface normal guard: isolated TILESET source; near UV precision and degenerate tangent fallback";
+    }
+    else qWarning() << "Earth surface normal guard: fragment source unavailable; retaining original source";
+}
+
+double TerrainSurfaceGrid::HeightAt(double longitude, double latitude) const
+{
+    if(!patches.empty())
+    {
+        for(const auto& patch : patches)
+        {
+            const double height = patch->HeightAt(longitude,latitude);
+            if(std::isfinite(height)) return height;
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double x = std::remainder(longitude - west, 360.0);
+    const double y = north - latitude;
+    const double lastX = xAxis.back(), lastY = yAxis.back();
+    if(x < -1.0e-7 || y < -1.0e-7 || x > lastX + 1.0e-7 || y > lastY + 1.0e-7)
+        return std::numeric_limits<double>::quiet_NaN();
+    const auto cell = [&](double coordinate, bool horizontal)
+    {
+        const auto& values = horizontal ? xAxis : yAxis;
+        const auto end = std::upper_bound(values.begin(),values.end(),std::clamp(coordinate,0.0,values.back()));
+        return std::min(static_cast<size_t>(end-values.begin()-1),values.size()-2);
+    };
+    const size_t column = cell(x,true), row = cell(y,false);
+    const size_t width = xAxis.size(), height = yAxis.size();
+    SurfaceHeightQuery query(longitude, latitude);
+    const auto sample = [&](size_t cx, size_t cy)
+    {
+        const size_t first = cy * width + cx;
+        return query.AddQuad({(*vertices)[first], (*vertices)[first + 1],
+            (*vertices)[first + width], (*vertices)[first + width + 1]});
+    };
+    // ECEF rounding can move a normal across the coordinate cell boundary.
+    TerrainMath::SampleNeighborhood(static_cast<int>(column),static_cast<int>(row),
+        static_cast<int>(width-1),static_cast<int>(height-1),false,sample);
+    return query.Height();
+}
+
+double EarthSurfaceHeightAt(double longitude, double latitude)
+{
+    TerrainHeightGridView terrain;
+    if(!ReadEarthSurfaceTerrain(terrain)) return 0.0;
+    const double normalized = std::remainder(longitude, 360.0);
+    const double x = (normalized + 180.0) * kTerrainSlices / 360.0;
+    const double y = (90.0 - latitude) * kTerrainStacks / 180.0;
+    const int column = std::clamp(static_cast<int>(std::floor(x)), 0, kTerrainSlices - 1);
+    const int row = std::clamp(static_cast<int>(std::floor(y)), 0, kTerrainStacks - 1);
+    SurfaceHeightQuery query(normalized, latitude);
+    const auto sample = [&](int cx, int cy)
+    {
+        return query.AddQuad({GlobalSurfaceVertex(terrain, cx, cy, kTerrainSlices, kTerrainStacks),
+            GlobalSurfaceVertex(terrain, cx + 1, cy, kTerrainSlices, kTerrainStacks),
+            GlobalSurfaceVertex(terrain, cx, cy + 1, kTerrainSlices, kTerrainStacks),
+            GlobalSurfaceVertex(terrain, cx + 1, cy + 1, kTerrainSlices, kTerrainStacks)});
+    };
+    TerrainMath::SampleNeighborhood(column,row,kTerrainSlices,kTerrainStacks,true,sample);
+    return query.Height();
+}
+
 bool WriteEllipsoidTileset(const std::string& dir)
 {
     const QString root = QString::fromStdString(dir);
@@ -175,8 +385,8 @@ bool WriteEllipsoidTileset(const std::string& dir)
 
     TerrainHeightGridView grid;
     const bool haveTerrain = ReadEarthSurfaceTerrain(grid);
-    const int stacks = haveTerrain ? 360 : 128;
-    const int slices = haveTerrain ? 720 : 256;
+    const int stacks = haveTerrain ? kTerrainStacks : kPlainStacks;
+    const int slices = haveTerrain ? kTerrainSlices : kPlainSlices;
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> tangents;
@@ -193,16 +403,10 @@ bool WriteEllipsoidTileset(const std::string& dir)
     for(int y = 0; y <= stacks; ++y)
     {
         const double v = static_cast<double>(y) / stacks;
-        const double lat = 90.0 - v * 180.0;
         for(int x = 0; x <= slices; ++x)
         {
             const double u = static_cast<double>(x) / slices;
-            // Duplicate UV endpoints share exactly the same physical position at the seam
-            // and poles; use the source DEM in meters without vertical exaggeration.
-            const double lon = x == slices || y == 0 || y == stacks ? -180.0 : -180.0 + u * 360.0;
-            const double height = haveTerrain ? std::max(0.0, SampleTerrainHeight(grid, lon, lat)) : 0.0;
-            const auto p = GeoMath::GeodeticToEcef(lon, lat, height);
-            const vsg::vec3 vertex(static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z));
+            const auto vertex = GlobalSurfaceVertex(grid, x, y, slices, stacks);
             positions.insert(positions.end(), {vertex.x, vertex.y, vertex.z});
             for(int axis = 0; axis < 3; ++axis)
             {
@@ -328,28 +532,19 @@ bool WriteEllipsoidTileset(const std::string& dir)
     const uint32_t jsonChunkLen = static_cast<uint32_t>(jsonText.size());
     const uint32_t binChunkLen = static_cast<uint32_t>(bin.size());
     const uint32_t totalLen = 12 + 8 + jsonChunkLen + 8 + binChunkLen;
-    {
-        QSaveFile glb(glbPath);
-        glb.setDirectWriteFallback(false);
-        if(!glb.open(QIODevice::WriteOnly))
-        {
-            return false;
-        }
-        auto write32 = [&](uint32_t v) { glb.write(reinterpret_cast<const char*>(&v), 4); };
+    if (!ProductIoPolicy::writeAtomic(glbPath, [&](QSaveFile& glb) {
+        bool complete = true;
+        auto write32 = [&](uint32_t v) { complete = (glb.write(reinterpret_cast<const char*>(&v), 4) == 4) && complete; };
         write32(0x46546C67);
         write32(2);
         write32(totalLen);
         write32(jsonChunkLen);
         write32(0x4E4F534A);
-        glb.write(jsonText.data(), jsonChunkLen);
+        complete = (glb.write(jsonText.data(), jsonChunkLen) == jsonChunkLen) && complete;
         write32(binChunkLen);
         write32(0x004E4942);
-        glb.write(reinterpret_cast<const char*>(bin.data()), binChunkLen);
-        if(!glb.commit())
-        {
-            return false;
-        }
-    }
+        complete = (glb.write(reinterpret_cast<const char*>(bin.data()), binChunkLen) == binChunkLen) && complete;
+        return complete; })) return false;
 
     std::ostringstream tileset;
     tileset.precision(17);
@@ -358,7 +553,5 @@ bool WriteEllipsoidTileset(const std::string& dir)
             << "]},\"geometricError\":0,\"refine\":\"ADD\",\"content\":{\"uri\":\""
             << glbName.toStdString() << "\"}}}";
     const QByteArray tilesetBytes = QByteArray::fromStdString(tileset.str());
-    QSaveFile descriptor(tilesetPath);
-    descriptor.setDirectWriteFallback(false);
-    return descriptor.open(QIODevice::WriteOnly) && descriptor.write(tilesetBytes) == tilesetBytes.size() && descriptor.commit();
+    return ProductIoPolicy::save(tilesetPath, tilesetBytes);
 }

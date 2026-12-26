@@ -261,17 +261,6 @@ bool VisualDepthPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::
     return m_ready;
 }
 
-void VisualDepthPass::SetScene(vsg::ref_ptr<vsg::Node> scene)
-{
-    if(m_view && scene && m_scene != scene)
-    {
-        m_view->children.clear();
-        m_view->addChild(scene);
-        m_scene = scene;
-        m_compiled = false;
-    }
-}
-
 bool VisualDepthPass::Compile(vsg::Viewer* viewer)
 {
     if(!m_ready || !m_device || !m_framebuffer || !m_view || !m_commandGraph || !m_task)

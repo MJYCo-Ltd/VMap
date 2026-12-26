@@ -150,6 +150,24 @@ void ReplaceDescriptorMaterial(vsg::DescriptorSet* descriptorSet, const vsg::ref
     }
 }
 
+void ReplaceGroupMaterial(vsg::StateGroup& group, const vsg::ref_ptr<vsg::PbrMaterialValue>& material)
+{
+    for(auto& command : group.stateCommands)
+    {
+        if(auto* bind = command ? command->cast<vsg::BindDescriptorSet>() : nullptr)
+        {
+            ReplaceDescriptorMaterial(bind->descriptorSet, material);
+        }
+        if(auto* binds = command ? command->cast<vsg::BindDescriptorSets>() : nullptr)
+        {
+            for(auto& descriptorSet : binds->descriptorSets)
+            {
+                ReplaceDescriptorMaterial(descriptorSet, material);
+            }
+        }
+    }
+}
+
 class PbrMaterialVisitor : public vsg::Visitor
 {
 public:
@@ -160,20 +178,7 @@ public:
 
     void apply(vsg::StateGroup& group) override
     {
-        for(auto& command : group.stateCommands)
-        {
-            if(auto* bind = command ? command->cast<vsg::BindDescriptorSet>() : nullptr)
-            {
-                ReplaceDescriptorMaterial(bind->descriptorSet, m_material);
-            }
-            if(auto* binds = command ? command->cast<vsg::BindDescriptorSets>() : nullptr)
-            {
-                for(auto& descriptorSet : binds->descriptorSets)
-                {
-                    ReplaceDescriptorMaterial(descriptorSet, m_material);
-                }
-            }
-        }
+        ReplaceGroupMaterial(group, m_material);
         group.traverse(*this);
     }
 
@@ -251,12 +256,7 @@ public:
 
     void apply(vsg::StateGroup& group) override
     {
-        for(auto& command : group.stateCommands)
-        {
-            if(auto bind = command.cast<vsg::BindDescriptorSet>()) ReplaceDescriptorMaterial(bind->descriptorSet, m_material);
-            else if(auto binds = command.cast<vsg::BindDescriptorSets>())
-                for(auto& set : binds->descriptorSets) ReplaceDescriptorMaterial(set, m_material);
-        }
+        ReplaceGroupMaterial(group, m_material);
         group.traverse(*this);
     }
 

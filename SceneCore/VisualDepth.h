@@ -20,7 +20,6 @@ public:
     static constexpr uint32_t kSize = 1024;
 
     bool Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::Node> scene);
-    void SetScene(vsg::ref_ptr<vsg::Node> scene);
     bool Compile(vsg::Viewer* viewer);
     void SetLook(const vsg::dvec3& eye, const vsg::dvec3& center, const vsg::dvec3& up,
                  double fovy, double aspect, double nearDistance, double farDistance);

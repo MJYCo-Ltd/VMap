@@ -1,4 +1,7 @@
 #include "MapRendererInternal.h"
+#include "ResourcePaths.h"
+#include "SceneTraversal.h"
+#include "RenderData.h"
 
 namespace MapRendererDetail
 {
@@ -188,9 +191,11 @@ vsg::ref_ptr<vsg::Node> CreateColorSphere(const vsg::dvec3& center, float radius
     return sphere;
 }
 
-vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, float width, const SceneColor& color)
+template<class Position>
+vsg::ref_ptr<vsg::Node> BuildRibbon(size_t count, Position position, float width, const SceneColor& color,
+                                    float metallic, float roughness, bool emissive)
 {
-    if(points.size() < 2)
+    if(count < 2)
     {
         return {};
     }
@@ -203,11 +208,11 @@ vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, 
     {
         return {};
     }
-    ApplyPbrMaterial(group, color, 0.18f, 0.38f, true);
-    for(size_t i = 0; i + 1 < points.size(); ++i)
+    ApplyPbrMaterial(group, color, metallic, roughness, emissive);
+    for(size_t i = 0; i + 1 < count; ++i)
     {
-        const auto& a = points[i];
-        const auto& b = points[i + 1];
+        const auto a = position(i);
+        const auto b = position(i + 1);
         const auto delta = b - a;
         const double length = vsg::length(delta);
         if(length < 1.0)
@@ -233,76 +238,21 @@ vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, 
         }
     }
     return group->children.empty() ? vsg::ref_ptr<vsg::Node>{} : vsg::ref_ptr<vsg::Node>(group);
+}
+
+vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, float width, const SceneColor& color)
+{
+    return BuildRibbon(points.size(), [&](size_t i) { return points[i]; }, width, color, 0.18f, 0.38f, true);
 }
 
 vsg::ref_ptr<vsg::Node> CreateRibbon(const std::vector<ScenePos>& points, float width, const SceneColor& color)
 {
-    if(points.size() < 2)
-    {
-        return {};
-    }
-    auto builder = CreatePbrBuilder();
-    vsg::StateInfo state;
-    InitPbrState(state);
-    state.blending = color.fA < 0.999f;
-    auto group = CreatePbrStateGroup(builder, state);
-    if(!group)
-    {
-        return {};
-    }
-    ApplyPbrMaterial(group, color, 0.08f, 0.46f, false);
-    for(size_t i = 0; i + 1 < points.size(); ++i)
-    {
-        const auto a = ToEcef(points[i]);
-        const auto b = ToEcef(points[i + 1]);
-        const auto delta = b - a;
-        const double length = vsg::length(delta);
-        if(length < 1.0)
-        {
-            continue;
-        }
-        const auto center = (a + b) * 0.5;
-        auto side = vsg::cross(vsg::normalize(delta), vsg::normalize(center));
-        if(vsg::length(side) < 1.0e-6)
-        {
-            side = vsg::dvec3(1.0, 0.0, 0.0);
-        }
-        side = vsg::normalize(side);
-        vsg::GeometryInfo geom;
-        geom.position = vsg::vec3(static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z));
-        geom.dx = vsg::vec3(static_cast<float>(side.x * width), static_cast<float>(side.y * width), static_cast<float>(side.z * width));
-        geom.dy = geom.dx;
-        geom.dz = vsg::vec3(static_cast<float>(delta.x), static_cast<float>(delta.y), static_cast<float>(delta.z));
-        geom.color = ToColor(color);
-        if(auto cylinder = builder->createCylinder(geom, state))
-        {
-            group->addChild(TakeGeometry(cylinder));
-        }
-    }
-    return group->children.empty() ? vsg::ref_ptr<vsg::Node>{} : vsg::ref_ptr<vsg::Node>(group);
+    return BuildRibbon(points.size(), [&](size_t i) { return ToEcef(points[i]); }, width, color, 0.08f, 0.46f, false);
 }
 
 vsg::ref_ptr<vsg::Data> CreateRgbaTexture(const QImage& picture)
 {
-    if(picture.isNull())
-    {
-        return {};
-    }
-    const QImage image = picture.convertToFormat(QImage::Format_RGBA8888);
-    auto data = vsg::ubvec4Array2D::create(static_cast<uint32_t>(image.width()),
-                                          static_cast<uint32_t>(image.height()));
-    data->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
-    data->properties.dataVariance = vsg::STATIC_DATA;
-    for(int y = 0; y < image.height(); ++y)
-    {
-        const auto* line = reinterpret_cast<const uchar*>(image.constScanLine(y));
-        for(int x = 0; x < image.width(); ++x)
-        {
-            (*data)(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) =
-                vsg::ubvec4(line[x * 4], line[x * 4 + 1], line[x * 4 + 2], line[x * 4 + 3]);
-        }
-    }
-    return data;
+    return ConvertRgbaImage(picture);
 }
 
 QImage LoadPicture(const std::string& path)
@@ -312,11 +262,7 @@ QImage LoadPicture(const std::string& path)
     {
         return picture;
     }
-    QString file = QString::fromStdString(path);
-    if(!QFileInfo(file).isAbsolute())
-    {
-        file = QString::fromStdString(GetDataPath()) + file;
-    }
+    const QString file = ResourcePaths::Resolve(path, ResourcePaths::Search::Data);
     picture.load(file);
     return picture;
 }
@@ -514,9 +460,10 @@ void MapRenderer::MatchFlatRegions()
     }
     std::string signature;
     std::vector<FlatArea> holes;
+    std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* node)
     {
-        if(!node)
+        if(!node || !visited.insert(node).second)
         {
             return;
         }
@@ -536,18 +483,15 @@ void MapRenderer::MatchFlatRegions()
                 }
             }
         }
-        if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
-        if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { for(auto* child : group->Children()) collect(child); }
-        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { for(auto* child : visual->Children()) collect(child); }
-        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { for(auto* child : env->Children()) collect(child); }
+        for(auto* child : SceneTree::Children(node)) collect(child);
     };
-    if(m_scene->mapImpl())
-    {
-        collect(m_scene->mapImpl());
-    }
     if(m_scene->userRoot())
     {
         collect(m_scene->userRoot());
+    }
+    else if(m_scene->mapImpl())
+    {
+        collect(m_scene->mapImpl());
     }
     if(signature == m_appliedFlatSignature)
     {

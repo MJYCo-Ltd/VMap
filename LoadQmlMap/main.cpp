@@ -16,7 +16,7 @@ int main(int argc, char* argv[])
     qmlRegisterType<QtOsgItem>("MyItem", 1, 0, "OsgItem");
 
     QQmlApplicationEngine engine;
-    const QUrl url = QUrl::fromLocalFile(QStringLiteral("LoadQmlMap.qml"));
+    const QUrl url = QUrl::fromLocalFile(QCoreApplication::applicationDirPath() + "/LoadQmlMap.qml");
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreated, &app,
                      [url](QObject* obj, const QUrl& objUrl)
                      {
@@ -25,6 +25,6 @@ int main(int argc, char* argv[])
                              QCoreApplication::exit(-1);
                          }
                      }, Qt::QueuedConnection);
-    engine.load(QUrl::fromLocalFile(QCoreApplication::applicationDirPath() + "/LoadQmlMap.qml"));
+    engine.load(url);
     return app.exec();
 }

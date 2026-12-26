@@ -41,7 +41,6 @@
 #include <QPainterPath>
 #include <QTextStream>
 #include <QDateTime>
-#include <QProcess>
 #include <QStandardPaths>
 
 #include <vsg/all.h>

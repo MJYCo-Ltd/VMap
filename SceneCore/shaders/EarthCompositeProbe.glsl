@@ -52,7 +52,7 @@ vec4 probeSurface(int probe, vec3 lookup, out vec3 surface, out ivec3 location)
 
 vec4 probeTexel(int probe, int face, vec2 pixel, out vec3 surface)
 {
-    float side = float(max(textureSize(reflectionProbe, 0).x / 3, 1));
+    float side = reflectionProbeSide();
     ivec3 location;
     return probeSurface(probe, probeDirection(face, (pixel + 0.5) * (2.0 / side) - 1.0), surface, location);
 }
@@ -95,7 +95,7 @@ float probePlane(int probe, vec3 surface, ivec3 location, vec3 lower, vec3 upper
 
 vec4 filteredProbe(int probe, vec3 point, float radialDepth, float tolerance, vec3 planeNormal, float planeTolerance)
 {
-    float side = float(max(textureSize(reflectionProbe, 0).x / 3, 1));
+    float side = reflectionProbeSide();
     vec3 address = probeAddress(point - probeCenter(probe));
     vec2 coordinate = address.xy * side - 0.5;
     vec2 base = floor(coordinate), f = fract(coordinate);
@@ -169,7 +169,7 @@ vec4 screenReflectionTrace(vec3 point, vec3 normal, float footprint, float rough
             return vec4(0.0);
         float depth = textureLod(sceneDepth, sampleUv, 0.0).r;
         float probeZ = 1.0 / mix(inverseZ0, inverseZ1, fraction);
-        float sampleZ = depth > 0.0 ? p[5].w / max(depth + p[5].z, 1e-10) : 1e20;
+        float sampleZ = depth > 0.0 ? linearSceneDepth(depth) : 1e20;
         float gap = probeZ - sampleZ;
         if (depth > 0.0 && gap >= 0.0 && previousGap <= 0.0)
         {
@@ -180,7 +180,7 @@ vec4 screenReflectionTrace(vec3 point, vec3 normal, float footprint, float rough
                 vec2 middleUv = firstUv + delta * middle;
                 float middleDepth = textureLod(sceneDepth, middleUv, 0.0).r;
                 float middleZ = 1.0 / mix(inverseZ0, inverseZ1, middle);
-                float surfaceZ = middleDepth > 0.0 ? p[5].w / max(middleDepth + p[5].z, 1e-10) : 1e20;
+                float surfaceZ = middleDepth > 0.0 ? linearSceneDepth(middleDepth) : 1e20;
                 if (middleZ >= surfaceZ) high = middle; else low = middle;
             }
             // D32 is nearest sampled. Unproject its actual texel center, not an unrelated subpixel ray.
@@ -218,10 +218,8 @@ vec4 screenReflectionTrace(vec3 point, vec3 normal, float footprint, float rough
                 if (dot(n, hit) > 0.0) n = -n;
                 facing = continuity * smoothstep(0.02, 0.15, area) * smoothstep(0.01, 0.18, dot(n, -direction));
             }
-            float hitEdge = min(min(hitUv.x / p[7].z, hitUv.y / p[7].w),
-                min((1.0 - hitUv.x) / p[7].z, (1.0 - hitUv.y) / p[7].w));
-            float receiverEdge = min(min(uv.x / p[7].z, uv.y / p[7].w),
-                min((1.0 - uv.x) / p[7].z, (1.0 - uv.y) / p[7].w));
+            float hitEdge = screenEdgePixels(hitUv, p[7].zw);
+            float receiverEdge = screenEdgePixels(uv, p[7].zw);
             float budgetFade = screenLimit < 0.999 ?
                 1.0 - smoothstep(screenLimit * 0.85, screenLimit, hitFraction) : 1.0;
             float confidence = materialFade * facing * budgetFade *
@@ -251,7 +249,7 @@ float probeRating(int probe, vec3 center, vec3 size, vec3 receiver)
     float major = max(projected.x, max(projected.y, projected.z));
     float area = dot(abs(view), vec3(size.y * size.z, size.x * size.z, size.x * size.y));
     float minor = area / max(major, 0.0001);
-    float side = float(max(textureSize(reflectionProbe, 0).x / 3, 1));
+    float side = reflectionProbeSide();
     float pixels = 0.5 * side * max(minor, 0.0001) / distance;
     float parallax = length(probeCenter(probe) - receiver) / distance;
     return min(pixels, 32.0) / (1.0 + 0.20 * parallax);
@@ -287,7 +285,7 @@ vec4 probeReflection(vec3 point, vec3 normal, vec3 start, vec3 direction,
         ++count;
     }
 
-    float side = float(max(textureSize(reflectionProbe, 0).x / 3, 1));
+    float side = reflectionProbeSide();
     int queries = 0;
     float bestTravel = range + 1.0;
     float blockingTravel = range + 1.0;

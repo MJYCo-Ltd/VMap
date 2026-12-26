@@ -1,4 +1,5 @@
 #include "QtWindow.h"
+#include "HostMouseInput.h"
 #include "QtSceneGraph.h"
 #include "QtViewPort.h"
 #include "QtRender.h"
@@ -10,7 +11,6 @@
 #include <QWheelEvent>
 #include <QKeyEvent>
 #include <QExposeEvent>
-#include <QResizeEvent>
 #include <QPlatformSurfaceEvent>
 #include <QCoreApplication>
 #include <algorithm>
@@ -25,30 +25,12 @@
 #include <windowsx.h>
 #endif
 
-static vsg::ButtonMask ToVsgButtons(Qt::MouseButtons buttons)
-{
-    uint16_t mask = 0;
-    if(buttons & Qt::LeftButton) mask |= vsg::BUTTON_MASK_1;
-    if(buttons & Qt::MiddleButton) mask |= vsg::BUTTON_MASK_2;
-    if(buttons & Qt::RightButton) mask |= vsg::BUTTON_MASK_3;
-    return static_cast<vsg::ButtonMask>(mask);
-}
-
 static void PushPointer(QtRender* render, vsg::ref_ptr<vsg::UIEvent> event)
 {
     if(render && event)
     {
         render->PushEvent(std::move(event));
     }
-}
-
-static MouseButtonMask ToMask(Qt::MouseButtons buttons)
-{
-    MouseButtonMask mask = UNKNOWN_BUTTON;
-    if(buttons & Qt::LeftButton) mask = static_cast<MouseButtonMask>(mask | LEFT_MOUSE_BUTTON);
-    if(buttons & Qt::MiddleButton) mask = static_cast<MouseButtonMask>(mask | MIDDLE_MOUSE_BUTTON);
-    if(buttons & Qt::RightButton) mask = static_cast<MouseButtonMask>(mask | RIGHT_MOUSE_BUTTON);
-    return mask;
 }
 
 VsgQtWindow::VsgQtWindow(QtSceneGraph* scene):
@@ -65,83 +47,18 @@ void VsgQtWindow::exposeEvent(QExposeEvent*)
     }
 }
 
-void VsgQtWindow::resizeEvent(QResizeEvent* event)
-{
-    QWindow::resizeEvent(event);
-    if(m_render)
-    {
-        const qreal ratio = devicePixelRatio();
-        const int pixelWidth = std::max(1, static_cast<int>(std::lround(event->size().width() * ratio)));
-        const int pixelHeight = std::max(1, static_cast<int>(std::lround(event->size().height() * ratio)));
-        m_render->RequestResize(pixelWidth, pixelHeight);
-    }
-}
-
 void VsgQtWindow::mousePressEvent(QMouseEvent* event)
 {
 #ifndef _WIN32
-    if(m_scene && m_scene->mainQtWindow())
-    {
-        auto* window = m_scene->mainQtWindow();
-        window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 1);
-        if(window->graphicsWindow())
-        {
-            PushPointer(m_render, vsg::ButtonPressEvent::create(window->graphicsWindow(), vsg::clock::now(),
-                event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons()), 1));
-        }
-    }
+    if(m_scene && m_scene->mainQtWindow()) m_scene->mainQtWindow()->HandleQtMouse(event);
 #else
     Q_UNUSED(event);
 #endif
 }
 
-void VsgQtWindow::mouseReleaseEvent(QMouseEvent* event)
-{
-#ifndef _WIN32
-    if(m_scene && m_scene->mainQtWindow())
-    {
-        auto* window = m_scene->mainQtWindow();
-        window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 2);
-        if(window->graphicsWindow())
-        {
-            PushPointer(m_render, vsg::ButtonReleaseEvent::create(window->graphicsWindow(), vsg::clock::now(),
-                event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons()), 1));
-        }
-    }
-#else
-    Q_UNUSED(event);
-#endif
-}
-
-void VsgQtWindow::mouseMoveEvent(QMouseEvent* event)
-{
-#ifndef _WIN32
-    if(m_scene && m_scene->mainQtWindow())
-    {
-        auto* window = m_scene->mainQtWindow();
-        window->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 0);
-        if(window->graphicsWindow())
-        {
-            PushPointer(m_render, vsg::MoveEvent::create(window->graphicsWindow(), vsg::clock::now(),
-                event->pos().x(), event->pos().y(), ToVsgButtons(event->buttons())));
-        }
-    }
-#else
-    Q_UNUSED(event);
-#endif
-}
-
-void VsgQtWindow::mouseDoubleClickEvent(QMouseEvent* event)
-{
-#ifndef _WIN32
-    if(m_scene && m_scene->mainQtWindow())
-    {
-        m_scene->mainQtWindow()->NotifyMouse(ToMask(event->buttons()), event->pos().x(), event->pos().y(), 3);
-    }
-#else
-    Q_UNUSED(event);
-#endif
-}
+void VsgQtWindow::mouseReleaseEvent(QMouseEvent* event) { mousePressEvent(event); }
+void VsgQtWindow::mouseMoveEvent(QMouseEvent* event) { mousePressEvent(event); }
+void VsgQtWindow::mouseDoubleClickEvent(QMouseEvent* event) { mousePressEvent(event); }
 
 void VsgQtWindow::wheelEvent(QWheelEvent* event)
 {
@@ -200,7 +117,7 @@ QtWindow::~QtWindow()
 
 void QtWindow::SetFrameRate(int fps)
 {
-    m_fps = fps > 0 ? fps : 60;
+    m_fps.store(fps > 0 ? fps : 60, std::memory_order_relaxed);
 }
 
 IViewPort* QtWindow::GetMainViewPoint()
@@ -275,17 +192,14 @@ bool QtWindow::eventFilter(QObject* watched, QEvent* event)
         ReleaseNativeSurface();
     }
 #ifndef _WIN32
-    if(watched == m_container || watched == m_window)
+    if(watched == m_container)
     {
         if(event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress ||
            event->type() == QEvent::MouseButtonRelease || event->type() == QEvent::MouseButtonDblClick)
         {
-            auto* mouse = static_cast<QMouseEvent*>(event);
-            int kind = 0;
-            if(event->type() == QEvent::MouseButtonPress) kind = 1;
-            else if(event->type() == QEvent::MouseButtonRelease) kind = 2;
-            else if(event->type() == QEvent::MouseButtonDblClick) kind = 3;
-            NotifyMouse(ToMask(mouse->buttons()), mouse->pos().x(), mouse->pos().y(), kind);
+            HandleQtMouse(static_cast<QMouseEvent*>(event));
+            // Consume container input so propagation cannot dispatch it twice.
+            return true;
         }
     }
 #else
@@ -293,6 +207,22 @@ bool QtWindow::eventFilter(QObject* watched, QEvent* event)
     Q_UNUSED(event);
 #endif
     return QObject::eventFilter(watched, event);
+}
+
+void QtWindow::HandleQtMouse(QMouseEvent* event)
+{
+    int kind = 0;
+    if(event->type() == QEvent::MouseButtonPress) kind = 1;
+    else if(event->type() == QEvent::MouseButtonRelease) kind = 2;
+    else if(event->type() == QEvent::MouseButtonDblClick) kind = 3;
+    DispatchMouse(event->buttons(), event->button(), event->pos().x(), event->pos().y(), kind);
+}
+
+void QtWindow::DispatchMouse(Qt::MouseButtons buttons, Qt::MouseButton button, int x, int y, int kind)
+{
+    HostMouseInput::Dispatch(m_graphics.get(), buttons, button, x, y, kind,
+        [this](MouseButtonMask mask, int px, int py, int type) { NotifyMouse(mask, px, py, type); },
+        [this](vsg::ref_ptr<vsg::UIEvent> event) { PushPointer(m_render, std::move(event)); });
 }
 
 void QtWindow::NotifyMouse(MouseButtonMask mask, int x, int y, int kind)
@@ -407,24 +337,6 @@ namespace
 {
 std::unordered_map<HWND, QtWindow*> g_nativeWindows;
 
-MouseButtonMask NativeButtons(WPARAM wParam)
-{
-    MouseButtonMask mask = UNKNOWN_BUTTON;
-    if(wParam & MK_LBUTTON) mask = static_cast<MouseButtonMask>(mask | LEFT_MOUSE_BUTTON);
-    if(wParam & MK_MBUTTON) mask = static_cast<MouseButtonMask>(mask | MIDDLE_MOUSE_BUTTON);
-    if(wParam & MK_RBUTTON) mask = static_cast<MouseButtonMask>(mask | RIGHT_MOUSE_BUTTON);
-    return mask;
-}
-
-vsg::ButtonMask NativeVsgButtons(WPARAM wParam)
-{
-    uint16_t mask = 0;
-    if(wParam & MK_LBUTTON) mask |= vsg::BUTTON_MASK_1;
-    if(wParam & MK_MBUTTON) mask |= vsg::BUTTON_MASK_2;
-    if(wParam & MK_RBUTTON) mask |= vsg::BUTTON_MASK_3;
-    return static_cast<vsg::ButtonMask>(mask);
-}
-
 LRESULT CALLBACK VMapWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // Teardown handling can remove the hook and its property. Preserve Qt's
@@ -512,18 +424,6 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
     case WM_RBUTTONDBLCLK:
         kind = 3;
         break;
-    case WM_SIZE:
-        if(m_render)
-        {
-            RECT rect{};
-            HWND hwnd = reinterpret_cast<HWND>(m_hwnd);
-            if(hwnd && GetClientRect(hwnd, &rect))
-            {
-                m_render->RequestResize(std::max(1, static_cast<int>(rect.right - rect.left)),
-                                                 std::max(1, static_cast<int>(rect.bottom - rect.top)));
-            }
-        }
-        return;
     case WM_MOUSEWHEEL:
     {
         POINT pt{x, y};
@@ -539,30 +439,13 @@ void QtWindow::HandleNativeMessage(unsigned int msg, unsigned long long wParam, 
             const vsg::vec3 motion(0.0f, GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.0f : -1.0f, 0.0f);
             PushPointer(m_render, vsg::ScrollWheelEvent::create(m_graphics.get(), vsg::clock::now(), motion));
         }
-        NotifyMouse(NativeButtons(wp), x, y, 0);
+        NotifyMouse(HostMouseInput::ToMask(HostMouseInput::NativeButtons(wp)), x, y, 0);
         return;
     }
     default:
         return;
     }
 
-    NotifyMouse(NativeButtons(wp), x, y, kind);
-    if(!m_graphics)
-    {
-        return;
-    }
-    if(kind == 0)
-    {
-        PushPointer(m_render, vsg::MoveEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp)));
-    }
-    else if(kind == 1 || kind == 3)
-    {
-        PushPointer(m_render, vsg::ButtonPressEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
-    }
-    else if(kind == 2)
-    {
-        PushPointer(m_render, vsg::ButtonReleaseEvent::create(m_graphics.get(), vsg::clock::now(), x, y, NativeVsgButtons(wp), 1));
-    }
+    DispatchMouse(HostMouseInput::NativeButtons(wp), HostMouseInput::NativeButton(msg), x, y, kind);
 }
 #endif
-

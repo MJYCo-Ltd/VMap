@@ -73,6 +73,7 @@ public:
     MapBusinessState Snapshot() const;
 
     bool AddSceneNode(ISceneNode* node) override;
+    bool ContainsSceneNode(const ISceneNode* node) const override;
     bool RemoveSceneNode(ISceneNode* node) override;
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
@@ -96,7 +97,6 @@ protected:
 
 private:
     void RequestRender();
-    std::string ResolveImageryTemplate() const;
     bool ScreenToGeo(int x, int y, ScenePos& pos);
     bool GeoToScreen(const ScenePos& pos, int& x, int& y);
 

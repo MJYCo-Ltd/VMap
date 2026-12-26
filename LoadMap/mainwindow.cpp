@@ -1,7 +1,13 @@
 #include "mainwindow.h"
+#include <Detail/UtcTime.h>
 #include <QToolBar>
 #include <QAction>
 #include <QStatusBar>
+#include <QDateTime>
+#include <QTimer>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <SceneGraph/ISceneGraph.h>
 #include <SceneGraph/ViewType.h>
 #include <Plot/Map/IMap.h>
@@ -41,6 +47,97 @@
 #include <Satellite/CoorSys.h>
 #include <Satellite/SGP4.h>
 #include <VersionMathCommon.h>
+
+struct LoadMapOrbit
+{
+    void Update(IMap* map, ISatellite* satellite)
+    {
+        const qint64 utcMs = QDateTime::currentMSecsSinceEpoch();
+        const double simulation = map->getSimulationTime();
+        const double mjd = simulation > 1.0 ? simulation
+            : VMap::Detail::ToMjd(utcMs);
+        if(!std::isfinite(mjd))
+        {
+            return;
+        }
+        if(center == 0.0 || std::abs(mjd - center) > 60.0 * SECDAY)
+        {
+            // Keep a day of orbit, with denser interpolation near the current time.
+            std::vector<double> times;
+            std::vector<Math::CVector> samples;
+            times.reserve(313);
+            samples.reserve(313);
+            for(int seconds = -43200; seconds <= 43200; seconds += 300)
+            {
+                times.push_back(mjd + seconds * SECDAY);
+            }
+            for(int seconds = -120; seconds <= 120; seconds += 10)
+            {
+                if(seconds != 0)
+                {
+                    times.push_back(mjd + seconds * SECDAY);
+                }
+            }
+            std::sort(times.begin(), times.end());
+            for(const double time : times)
+            {
+                const Math::CVector teme = sgp4.CalPV(time);
+                Math::CVector j2000;
+                if(teme.Size() < 6 || !Aerospace::CCoorSys::TEME2J2000(time, teme, j2000) || j2000.Size() < 6)
+                {
+                    break;
+                }
+                bool finite = true;
+                for(int i = 0; i < 6; ++i)
+                {
+                    finite = finite && std::isfinite(j2000(i));
+                }
+                if(!finite)
+                {
+                    break;
+                }
+                samples.push_back(j2000);
+            }
+            if(samples.size() != times.size())
+            {
+                if(!failed)
+                {
+                    qWarning("LoadMap orbit: propagation failed; waiting for a valid time");
+                    satellite->SetJ2000Oribit({}, {});
+                }
+                failed = true;
+                center = 0.0;
+                return;
+            }
+            satellite->SetJ2000Oribit(times, samples);
+            center = mjd;
+            begin = times.front();
+            end = times.back();
+            failed = false;
+        }
+        satellite->UpdateData(mjd);
+        if(trace)
+        {
+            const auto& ecef = satellite->GetSatelliteWgs84PV();
+            if(ecef.Size() >= 3)
+            {
+                std::fprintf(stderr, "LoadMap orbit: utc_ms=%lld mjd=%.10f begin=%.10f end=%.10f x=%.3f y=%.3f z=%.3f\n",
+                             static_cast<long long>(utcMs), mjd, begin, end, ecef(0), ecef(1), ecef(2));
+                std::fflush(stderr);
+            }
+        }
+    }
+
+    // TLE uses fixed columns; preserve all spaces in these 69-character lines.
+    Satellite::CSGP4 sgp4{
+        "1 24792U 97020A   15295.80870870  .00000395  00000-0  13414-3 0  9995",
+        "2 24792  86.4009 210.8757 0002055  81.6361 278.5068 14.34222478966712"};
+    double center{};
+    double begin{};
+    double end{};
+    bool failed{};
+    const bool trace = qEnvironmentVariable("VMAP_TEST_LIVE_ORBIT") == QStringLiteral("1");
+};
 
 struct LoadMapObserver : public IMapMessageObserver
 {
@@ -111,6 +208,8 @@ MainWindow::~MainWindow()
 
 void MainWindow::SetSecenGraph(ISceneGraph* scene)
 {
+    delete m_orbitTimer;
+    m_orbitTimer = nullptr;
     if(m_scene && m_scene->GetMap() && m_observer)
     {
         m_scene->GetMap()->UnSubMessage(m_observer.get());
@@ -483,28 +582,13 @@ void MainWindow::SetSecenGraph(ISceneGraph* scene)
                 satellite->SetModelPath("Model/SJ-2/shixian-2.flt");
                 satellite->SetOribitColor(SceneColor(0.15f, 1.0f, 0.25f, 1.0f));
                 satellite->SetOribitWidth(4);
-                Satellite::CSGP4 sgp4("1 24792U 97020A 15295.80870870 .00000395 00000-0 13414-3 0  9995",
-                                      "2 24792 86.4009 210.8757 0002055 81.6361 278.5068 14.34222478966712");
-                if(sgp4)
+                auto orbit = std::make_shared<LoadMapOrbit>();
+                if(orbit->sgp4)
                 {
-                    const double dMJD = sgp4.GetTLEEpoch();
-                    std::vector<double> times;
-                    std::vector<Math::CVector> samples;
-                    times.reserve(288);
-                    samples.reserve(288);
-                    for(int i = 0; i < 86400; i += 300)
+                    const auto updateOrbit = [this, satellite, orbit]
                     {
-                        const double time = dMJD + i * SECDAY;
-                        const Math::CVector teme = sgp4.CalPV(time);
-                        Math::CVector j2000;
-                        if(teme.Size() >= 3 && Aerospace::CCoorSys::TEME2J2000(time, teme, j2000) && j2000.Size() >= 3)
-                        {
-                            times.push_back(time);
-                            samples.push_back(j2000);
-                        }
-                    }
-                    satellite->SetJ2000Oribit(times, samples);
-                    satellite->UpdateData(dMJD);
+                        orbit->Update(m_scene->GetMap(), satellite);
+                    };
                     if(auto* sensor = PlotCreate::Node<IConeSensor>(plot, "IConeSensor"))
                     {
                         sensor->SetDistance(800000.0);
@@ -513,7 +597,11 @@ void MainWindow::SetSecenGraph(ISceneGraph* scene)
                         satellite->AddSensor(1, sensor);
                     }
                     spaceEnv->AddSceneNode(satellite);
-                    m_scene->GetMap()->UpdateDate(dMJD);
+                    m_orbitTimer = new QTimer(this);
+                    m_orbitTimer->setInterval(500);
+                    connect(m_orbitTimer, &QTimer::timeout, this, updateOrbit);
+                    m_orbitTimer->start();
+                    updateOrbit();
                 }
             }
         }

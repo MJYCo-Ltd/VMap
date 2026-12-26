@@ -1,4 +1,6 @@
 #include "TerrainHeight.h"
+#include "TerrainMath.h"
+#include <QtEndian>
 #include <ISceneCore.h>
 
 #include <QFile>
@@ -37,16 +39,12 @@ bool g_etopoTried{false};
 
 std::uint16_t ReadU16(const std::uint8_t* p, bool le)
 {
-    return le ? static_cast<std::uint16_t>(p[0] | (p[1] << 8))
-              : static_cast<std::uint16_t>((p[0] << 8) | p[1]);
+    return le ? qFromLittleEndian<std::uint16_t>(p) : qFromBigEndian<std::uint16_t>(p);
 }
 
 std::uint32_t ReadU32(const std::uint8_t* p, bool le)
 {
-    return le ? (static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-                 (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24))
-              : ((static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
-                 (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]));
+    return le ? qFromLittleEndian<std::uint32_t>(p) : qFromBigEndian<std::uint32_t>(p);
 }
 
 bool LoadRawGrid(const QString& path, HeightGrid& grid)
@@ -75,10 +73,11 @@ bool LoadRawGrid(const QString& path, HeightGrid& grid)
     grid.dx = 360.0 / static_cast<double>(width);
     grid.dy = 180.0 / static_cast<double>(height);
     grid.samples.resize(static_cast<std::size_t>(width * height));
-    const auto* values = reinterpret_cast<const float*>(data + 16);
+    const auto* values = data + 16;
     for(int i = 0; i < width * height; ++i)
     {
-        grid.samples[static_cast<std::size_t>(i)] = values[i];
+        const std::uint32_t bits = ReadU32(values + static_cast<std::size_t>(i) * 4, true);
+        std::memcpy(&grid.samples[static_cast<std::size_t>(i)], &bits, sizeof(float));
     }
     grid.ready = true;
     return true;
@@ -119,15 +118,7 @@ bool ReadTiffMetadata(const std::uint8_t* data, std::size_t size, TiffMetadata& 
     const std::uint16_t entries = ReadU16(data + ifd, info.le);
     if(static_cast<std::uint64_t>(ifd) + 2 + entries * 12ULL > size) return false;
     const auto readDouble = [&](const std::uint8_t* p) {
-        std::uint64_t bits = 0;
-        if(info.le)
-        {
-            for(int b = 0; b < 8; ++b) bits |= static_cast<std::uint64_t>(p[b]) << (8 * b);
-        }
-        else
-        {
-            for(int b = 0; b < 8; ++b) bits = (bits << 8) | p[b];
-        }
+        const std::uint64_t bits = info.le ? qFromLittleEndian<std::uint64_t>(p) : qFromBigEndian<std::uint64_t>(p);
         double value;
         std::memcpy(&value, &bits, sizeof(value));
         return value;
@@ -285,7 +276,7 @@ void EnsureGrid(bool allowFallback = true)
                     for(int x = 0; x < width; ++x)
                     {
                         const int srcIndex = (y * width + x) * 2;
-                        const auto value = static_cast<std::int16_t>(src[srcIndex] | (src[srcIndex + 1] << 8));
+                        const auto value = static_cast<std::int16_t>(ReadU16(src + srcIndex, true));
                         g_grid.samples[static_cast<std::size_t>(y * width + x)] = value == -32768 ? 0.0f : static_cast<float>(value);
                     }
                 }
@@ -355,8 +346,7 @@ bool ReadTerrainWindow(double west, double north, double step, int columns, int 
         std::vector<double> fractions(columns);
         for(int x = 0; x < columns; ++x)
         {
-            double lon = std::fmod(west + x * step + 180.0, 360.0);
-            if(lon < 0.0) lon += 360.0;
+            const double lon = TerrainMath::Wrap(west + x * step + 180.0, 360.0);
             const double sx = std::clamp((lon - 180.0 - firstLon) / info.dx, 0.0, static_cast<double>(info.width - 1));
             x0s[x] = static_cast<int>(sx);
             x1s[x] = std::min(x0s[x] + 1, info.width - 1);
@@ -378,9 +368,8 @@ bool ReadTerrainWindow(double west, double north, double step, int columns, int 
                 const auto h01 = static_cast<std::int16_t>(ReadU16(lower + x0s[x] * 2, info.le));
                 const auto h11 = static_cast<std::int16_t>(ReadU16(lower + x1s[x] * 2, info.le));
                 if(h00 == -32768 || h10 == -32768 || h01 == -32768 || h11 == -32768) return false;
-                const double h0 = h00 + fractions[x] * (h10 - h00);
-                const double h1 = h01 + fractions[x] * (h11 - h01);
-                output[static_cast<std::size_t>(y) * columns + x] = static_cast<float>(h0 + fy * (h1 - h0));
+                output[static_cast<std::size_t>(y) * columns + x] = static_cast<float>(
+                    TerrainMath::Bilinear(h00,h10,h01,h11,fractions[x],fy));
             }
         }
         meters.swap(output);
@@ -414,13 +403,6 @@ bool ReadEarthSurfaceTerrain(TerrainHeightGridView& view)
     return true;
 }
 
-bool TerrainHeightReady()
-{
-    EnsureGrid();
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_grid.ready;
-}
-
 double SampleTerrainHeight(double lonDeg, double latDeg)
 {
     EnsureGrid();
@@ -435,28 +417,5 @@ double SampleTerrainHeight(double lonDeg, double latDeg)
 
 double SampleTerrainHeight(const TerrainHeightGridView& grid, double lonDeg, double latDeg)
 {
-    // All longitudes describe the same point at a pole; keep the mesh watertight there.
-    double lon = std::abs(latDeg) >= 90.0 ? grid.west : lonDeg;
-    while(lon < grid.west)
-    {
-        lon += 360.0;
-    }
-    while(lon >= grid.west + 360.0)
-    {
-        lon -= 360.0;
-    }
-    const double x = (lon - grid.west) / grid.dx;
-    const double y = (grid.north - latDeg) / grid.dy;
-    const int x0 = std::clamp(static_cast<int>(std::floor(x)), 0, grid.width - 1);
-    const int y0 = std::clamp(static_cast<int>(std::floor(y)), 0, grid.height - 1);
-    const int x1 = std::min(x0 + 1, grid.width - 1);
-    const int y1 = std::min(y0 + 1, grid.height - 1);
-    const double tx = std::clamp(x - x0, 0.0, 1.0);
-    const double ty = std::clamp(y - y0, 0.0, 1.0);
-    const auto at = [&](int ix, int iy) {
-        return static_cast<double>(grid.samples[static_cast<std::size_t>(iy * grid.width + ix)]);
-    };
-    const double h0 = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
-    const double h1 = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
-    return h0 * (1.0 - ty) + h1 * ty;
+    return TerrainMath::SampleHeightGrid(grid,lonDeg,latDeg);
 }

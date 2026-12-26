@@ -1,4 +1,6 @@
 #include "EarthLightingTest.h"
+#include "EarthLightingCamera.h"
+#include "EarthLightingSky.h"
 #include <QApplication>
 #include <QDir>
 #include <QImage>
@@ -54,6 +56,46 @@ int main(int argc, char** argv)
     const bool models = !fixture.isEmpty();
     const bool benchmark = models && qEnvironmentVariableIsSet("VMAP_TEST_MODEL_FPS");
     const bool instancePages = qEnvironmentVariable("VMAP_TEST_INSTANCE_PAGES") == "1";
+    const bool tiandituCases = qEnvironmentVariable("VMAP_TEST_TIANDITU_SCENE") == "1";
+    const bool terrainLodCases = qEnvironmentVariable("VMAP_TEST_TERRAIN_LOD") == "1";
+    const bool cameraCases = qEnvironmentVariable("VMAP_TEST_CAMERA") == "1" && !tiandituCases && !terrainLodCases;
+    const bool skyCases = qEnvironmentVariable("VMAP_TEST_SKY") == "1";
+    const bool skyBenchmark = qEnvironmentVariable("VMAP_TEST_SKY") == "fps";
+    const bool weatherCases = qEnvironmentVariable("VMAP_TEST_WEATHER") == "1";
+    const bool weatherBenchmark = qEnvironmentVariable("VMAP_TEST_WEATHER") == "fps";
+    const bool checkGfs = qEnvironmentVariable("VMAP_TEST_GFS") == "1";
+    const bool checkGfsProfile = qEnvironmentVariable("VMAP_TEST_GFS_PROFILE") == "1";
+    if (checkGfsProfile && !checkGfs)
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_GFS_PROFILE requires VMAP_TEST_GFS=1\n");
+        return 2;
+    }
+    if (((skyCases || skyBenchmark) && (weatherCases || weatherBenchmark)) ||
+        ((weatherCases || weatherBenchmark) && (models || benchmark || instancePages || cameraCases || tiandituCases || terrainLodCases)))
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_WEATHER requires a standalone weather scene\n");
+        return 2;
+    }
+    if ((skyCases || skyBenchmark) && (models || benchmark || instancePages || cameraCases || tiandituCases || terrainLodCases))
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_SKY requires a standalone sky scene\n");
+        return 2;
+    }
+    if (cameraCases && (models || benchmark || instancePages || tiandituCases || terrainLodCases))
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_CAMERA=1 requires the standalone camera sequence\n");
+        return 2;
+    }
+    if (tiandituCases && (models || benchmark || instancePages || skyCases || skyBenchmark || weatherCases || weatherBenchmark))
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_TIANDITU_SCENE=1 requires the standalone Tianditu sequence\n");
+        return 2;
+    }
+    if (terrainLodCases && (models || benchmark || instancePages || skyCases || skyBenchmark || weatherCases || weatherBenchmark || tiandituCases))
+    {
+        std::fprintf(stderr, "FAIL: VMAP_TEST_TERRAIN_LOD=1 requires the standalone terrain LOD sequence\n");
+        return 2;
+    }
     if (instancePages && (!models || benchmark))
     {
         std::fprintf(stderr, "FAIL: VMAP_TEST_INSTANCE_PAGES=1 requires VMAP_TEST_MODEL and no FPS mode\n");
@@ -64,8 +106,8 @@ int main(int argc, char** argv)
     const bool movingBenchmark = denseBenchmark || oversizeBenchmark || (benchmark && qEnvironmentVariable("VMAP_TEST_MODEL_FPS") == "moving");
     const bool limitedStorage = qEnvironmentVariable("VMAP_TEST_STORAGE_LIMIT") == "4";
     const bool reflectionBenchmark = movingBenchmark || (benchmark && qEnvironmentVariable("VMAP_TEST_MODEL_FPS") == "reflections");
-    const int captureCount = benchmark ? 0 : instancePages ? int(instanceLabels.size()) : models ? int(modelLabels.size()) : CAPTURE_COUNT;
-    const auto frameNumbers = benchmark ? QStringList{} : qEnvironmentVariable("VK_SCREENSHOT_FRAMES").split(',');
+    const int captureCount = benchmark || skyBenchmark || weatherBenchmark ? 0 : terrainLodCases ? TerrainLodCaptureCount : tiandituCases ? TiandituCaptureCount : weatherCases ? (checkGfsProfile ? GfsProfileWeatherCaptureCount : checkGfs ? GfsWeatherCaptureCount : WeatherCaptureCount) : skyCases ? SkyCaptureCount : cameraCases ? CameraCaptureCount : instancePages ? int(instanceLabels.size()) : models ? int(modelLabels.size()) : CAPTURE_COUNT;
+    const auto frameNumbers = benchmark || skyBenchmark || weatherBenchmark ? QStringList{} : qEnvironmentVariable("VK_SCREENSHOT_FRAMES").split(',');
     constexpr auto maxFrames = std::max(size_t(CAPTURE_COUNT), modelLabels.size());
     static_assert(maxFrames == CaptureResults::Capacity);
     CaptureResults captures;
@@ -90,7 +132,7 @@ int main(int argc, char** argv)
     std::printf("Screenshot frames: %s\n", qPrintable(frameNumbers.join(',')));
     const QString directory = qEnvironmentVariable("VK_SCREENSHOT_DIR");
     const QDir output(directory);
-    if (!benchmark && (directory.isEmpty() || !output.exists() ||
+    if (!benchmark && !skyBenchmark && !weatherBenchmark && (directory.isEmpty() || !output.exists() ||
         !output.entryList({QStringLiteral("*.ppm")}, QDir::Files).isEmpty()))
     {
         std::fprintf(stderr, "FAIL: VK_SCREENSHOT_DIR must name an existing directory without PPM files\n");
@@ -114,7 +156,7 @@ int main(int argc, char** argv)
     auto* window = scene->GetMainWindow()->ToWidget();
     auto* map = scene->GetMap();
     window->resize(1000, 700);
-    if (benchmark)
+    if (benchmark || skyBenchmark || weatherBenchmark)
     {
         window->setWindowTitle("VMap VMapEarthLighting");
         app.setQuitOnLastWindowClosed(true);
@@ -134,6 +176,7 @@ int main(int argc, char** argv)
         point.fAzimuth = azimuth;
         view->SetViewPoint(point, 0);
     };
+    IMapPoint* cameraTracked = nullptr;
     IMapLocation* location = nullptr;
     ISceneNode* board = nullptr;
     ISceneNode* metals = nullptr;
@@ -286,6 +329,42 @@ int main(int argc, char** argv)
         }
         layer->AddSceneNode(location);
     }
+    else if (weatherCases || weatherBenchmark)
+    {
+        ApplyWeatherCase(weatherBenchmark ? 5 : 0, map, view);
+        if (weatherBenchmark)
+        {
+            std::printf("VMapWeather FPS scene: realtime sunlit sea-level clouds atmosphere on\n");
+            std::fflush(stdout);
+        }
+    }
+    else if (skyCases || skyBenchmark)
+    {
+        ApplySkyCase(0, map, view);
+        if (skyBenchmark)
+        {
+            std::printf("VMapSky FPS scene: sea-level daylight longitude 91.85 latitude -0.1 distance 20 elevation 0 MJD 61119.25 atmosphere on\n");
+            std::fflush(stdout);
+        }
+    }
+    else if (cameraCases)
+    {
+        map->SetShowAtmosphere(false);
+        if (!ApplyCameraCase(0, map, view, scene->GetPlot(), cameraTracked, scene->GetMainWindow()->ToWindow()))
+        {
+            std::fprintf(stderr, "FAIL: camera sequence initialization\n");
+            CloseSceneCore();
+            return 2;
+        }
+    }
+    else if (tiandituCases)
+    {
+        ApplyTiandituCase(0, map, view);
+    }
+    else if (terrainLodCases)
+    {
+        ApplyTerrainLodCase(0, map, view);
+    }
     else
         angle(115, 18, 23000000, 89.9f);
 
@@ -329,7 +408,7 @@ int main(int argc, char** argv)
         const qreal scale = window->devicePixelRatioF();
         const QSize expected(qRound(window->width() * scale), qRound(window->height() * scale));
         std::printf("frame %d %-21s image=%dx%d expected=%dx%d DPR=%.2f\n", frame,
-            instancePages ? instanceLabels[stage] : models ? modelLabels[stage] : labels[stage],
+        weatherCases ? WeatherCaseLabel(stage) : skyCases ? SkyCaseLabel(stage) : terrainLodCases ? TerrainLodCaseLabel(stage) : tiandituCases ? TiandituCaseLabel(stage) : cameraCases ? CameraCaseLabel(stage) : instancePages ? instanceLabels[stage] : models ? modelLabels[stage] : labels[stage],
             image.width(), image.height(), expected.width(), expected.height(), double(scale));
         if (image.size() != expected)
         {
@@ -343,6 +422,83 @@ int main(int argc, char** argv)
         means[stage] = centralLuminance(images[stage]);
         std::printf("  central40 luminance=%.4f /255\n", means[stage]);
         std::fflush(stdout);
+        if (weatherCases)
+        {
+            ++stage;
+            if (stage == captureCount)
+            {
+                monitor.stop();
+                timeout.stop();
+                CheckWeatherImages(captures, checkGfs, checkGfsProfile);
+                QTimer::singleShot(350, &app, [&] { app.exit(failures ? 1 : 0); });
+            }
+            else ApplyWeatherCase(stage, map, view);
+            return;
+        }
+        if (skyCases)
+        {
+            ++stage;
+            if (stage == SkyCaptureCount)
+            {
+                monitor.stop();
+                timeout.stop();
+                CheckSkyImages(captures);
+                QTimer::singleShot(350, &app, [&] { app.exit(failures ? 1 : 0); });
+            }
+            else ApplySkyCase(stage, map, view);
+            return;
+        }
+        if (cameraCases)
+        {
+            // The renderer writes the completed frame's ground/projection facts
+            // before this boundary. Keep these markers in the same stderr stream.
+            std::fprintf(stderr, "Camera capture: index %d frame %d label %s\n", stage, frame, CameraCaseLabel(stage));
+            std::fflush(stderr);
+            ++stage;
+            if (stage == CameraCaptureCount)
+            {
+                monitor.stop();
+                timeout.stop();
+                CheckCameraImages(captures);
+                QTimer::singleShot(350, &app, [&] { app.exit(failures ? 1 : 0); });
+            }
+            else if (!ApplyCameraCase(stage, map, view, scene->GetPlot(), cameraTracked, scene->GetMainWindow()->ToWindow()))
+            {
+                std::fprintf(stderr, "FAIL: camera tracking fixture\n");
+                app.exit(1);
+            }
+            return;
+        }
+        if (tiandituCases)
+        {
+            std::fprintf(stderr, "Tianditu capture: index %d frame %d label %s\n", stage, frame, TiandituCaseLabel(stage));
+            std::fflush(stderr);
+            ++stage;
+            if (stage == TiandituCaptureCount)
+            {
+                monitor.stop();
+                timeout.stop();
+                CheckTiandituImages(captures);
+                QTimer::singleShot(350, &app, [&] { app.exit(failures ? 1 : 0); });
+            }
+            else ApplyTiandituCase(stage, map, view);
+            return;
+        }
+        if (terrainLodCases)
+        {
+            std::fprintf(stderr, "Terrain LOD capture: index %d frame %d label %s\n", stage, frame, TerrainLodCaseLabel(stage));
+            std::fflush(stderr);
+            ++stage;
+            if (stage == TerrainLodCaptureCount)
+            {
+                monitor.stop();
+                timeout.stop();
+                CheckTerrainLodImages(captures);
+                QTimer::singleShot(350, &app, [&] { app.exit(failures ? 1 : 0); });
+            }
+            else ApplyTerrainLodCase(stage, map, view);
+            return;
+        }
         if (instancePages)
         {
             // Populate the first instance page before appending the receiver,
@@ -607,7 +763,7 @@ int main(int argc, char** argv)
         }
         }
     });
-    if (!benchmark)
+    if (!benchmark && !skyBenchmark && !weatherBenchmark)
     {
         timeout.start(60000);
         monitor.start(12);

@@ -5,7 +5,6 @@
 #include <vector>
 
 double SampleTerrainHeight(double lonDeg, double latDeg);
-bool TerrainHeightReady();
 
 // Immutable view of the terrain module's ETOPO grid, valid for the process lifetime.
 // Surface generation never triggers the potentially large GeoTIFF fallback.

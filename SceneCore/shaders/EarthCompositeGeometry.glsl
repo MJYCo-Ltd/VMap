@@ -1,6 +1,6 @@
 vec3 relativeDepthPoint(vec2 sampleUv, float depth)
 {
-    float axialDistance = p[5].w / max(depth + p[5].z, 1e-10);
+    float axialDistance = linearSceneDepth(depth);
     return axialDistance * (p[3].xyz + (2.0 * sampleUv.x - 1.0) * p[1].xyz * p[1].w +
         (2.0 * sampleUv.y - 1.0) * p[2].xyz * p[2].w);
 }

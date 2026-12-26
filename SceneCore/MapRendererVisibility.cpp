@@ -1,4 +1,8 @@
 #include "MapRendererInternal.h"
+#include "RenderView.h"
+#include "FlashTiming.h"
+#include "RenderMetadata.h"
+#include "SceneTraversal.h"
 
 namespace MapRendererDetail
 {
@@ -8,7 +12,7 @@ public:
     vsg::StateCommands commands;
 };
 
-vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthOffPipeline(const vsg::GraphicsPipeline* source)
+vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthReadOnlyPipeline(const vsg::GraphicsPipeline* source, bool alwaysOnTop)
 {
     if(!source)
     {
@@ -21,9 +25,12 @@ vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthOffPipeline(const vsg::GraphicsPip
         if(auto* depth = state ? state->cast<vsg::DepthStencilState>() : nullptr)
         {
             auto cloned = vsg::DepthStencilState::create(*depth);
-            cloned->depthTestEnable = VK_TRUE;
             cloned->depthWriteEnable = VK_FALSE;
-            cloned->depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            if(alwaysOnTop)
+            {
+                cloned->depthTestEnable = VK_TRUE;
+                cloned->depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            }
             state = cloned;
             found = true;
         }
@@ -33,7 +40,7 @@ vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthOffPipeline(const vsg::GraphicsPip
         auto depth = vsg::DepthStencilState::create();
         depth->depthTestEnable = VK_TRUE;
         depth->depthWriteEnable = VK_FALSE;
-        depth->depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        if(alwaysOnTop) depth->depthCompareOp = VK_COMPARE_OP_ALWAYS;
         states.push_back(depth);
     }
     return vsg::GraphicsPipeline::create(source->layout, ModelIbl::ForDepthReadOnly(*source), states, source->subpass);
@@ -49,19 +56,19 @@ public:
 
     void apply(vsg::StateGroup& group) override
     {
-        auto* original = group.getObject<DepthOriginalCommands>("vmapDepthOriginal");
+        auto* original = group.getObject<DepthOriginalCommands>(RenderMetadata::DepthOriginal);
         if(m_onTop)
         {
             if(!original)
             {
                 auto stored = DepthOriginalCommands::create();
                 stored->commands = group.stateCommands;
-                group.setObject("vmapDepthOriginal", stored);
+                group.setObject(RenderMetadata::DepthOriginal, stored);
                 for(auto& command : group.stateCommands)
                 {
                     if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
                     {
-                        command = vsg::BindGraphicsPipeline::create(CloneDepthOffPipeline(bind->pipeline));
+                        command = vsg::BindGraphicsPipeline::create(CloneDepthReadOnlyPipeline(bind->pipeline, true));
                         changed = true;
                         ++pipelines;
                     }
@@ -71,7 +78,7 @@ public:
         else if(original)
         {
             group.stateCommands = original->commands;
-            group.setObject("vmapDepthOriginal", {});
+            group.setObject(RenderMetadata::DepthOriginal, {});
             changed = true;
         }
         group.traverse(*this);
@@ -89,49 +96,21 @@ private:
     bool m_onTop{false};
 };
 
-vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthWriteOffPipeline(const vsg::GraphicsPipeline* source)
-{
-    if(!source)
-    {
-        return {};
-    }
-    auto states = source->pipelineStates;
-    bool found = false;
-    for(auto& state : states)
-    {
-        if(auto* depth = state ? state->cast<vsg::DepthStencilState>() : nullptr)
-        {
-            auto cloned = vsg::DepthStencilState::create(*depth);
-            cloned->depthWriteEnable = VK_FALSE;
-            state = cloned;
-            found = true;
-        }
-    }
-    if(!found)
-    {
-        auto depth = vsg::DepthStencilState::create();
-        depth->depthTestEnable = VK_TRUE;
-        depth->depthWriteEnable = VK_FALSE;
-        states.push_back(depth);
-    }
-    return vsg::GraphicsPipeline::create(source->layout, ModelIbl::ForDepthReadOnly(*source), states, source->subpass);
-}
-
 class ApplyDepthWriteOffVisitor : public vsg::Visitor
 {
 public:
     void apply(vsg::StateGroup& group) override
     {
-        if(!group.getObject<DepthOriginalCommands>("vmapDepthWriteOff"))
+        if(!group.getObject<DepthOriginalCommands>(RenderMetadata::DepthWriteOff))
         {
             auto stored = DepthOriginalCommands::create();
             stored->commands = group.stateCommands;
-            group.setObject("vmapDepthWriteOff", stored);
+            group.setObject(RenderMetadata::DepthWriteOff, stored);
             for(auto& command : group.stateCommands)
             {
                 if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
                 {
-                    command = vsg::BindGraphicsPipeline::create(CloneDepthWriteOffPipeline(bind->pipeline));
+                    command = vsg::BindGraphicsPipeline::create(CloneDepthReadOnlyPipeline(bind->pipeline, false));
                 }
             }
         }
@@ -169,6 +148,9 @@ void MapRenderer::ApplyAlwaysOnTop(vsg::Node* node, bool onTop)
 
 void MapRenderer::MatchNodeAbilities(ISceneNode* node)
 {
+    struct MatchNodeAbilitiesVisit;
+    SceneTree::Visit<MatchNodeAbilitiesVisit> visit(node);
+    if(!visit) return;
     if(!node)
     {
         return;
@@ -208,14 +190,12 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
                     else
                     {
                         auto start = m_flashStartTime.find(node);
-                        const float now = std::chrono::duration<float>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                        const double now = m_frameMonotonicSeconds;
                         if(start == m_flashStartTime.end())
                         {
                             start = m_flashStartTime.emplace(node, now).first;
                         }
-                        const float interval = 1.0f / static_cast<float>(std::min(60, frequency));
-                        const float duration = 0.5f * interval;
-                        flashOn = std::fmod(now - start->second, interval) < duration;
+                        flashOn = FlashTiming::IsOn(now - start->second, std::min(60, frequency));
                     }
                 }
                 const int phase = flashOn ? 1 : 0;
@@ -251,29 +231,7 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
             }
         }
     }
-    auto matchChildren = [this](const std::vector<ISceneNode*>& children)
-    {
-        for(auto* child : children)
-        {
-            MatchNodeAbilities(child);
-        }
-    };
-    if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { matchChildren(mapNode->Snapshot().children); return; }
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { matchChildren(group->Children()); return; }
-    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node)) { matchChildren(flash->Children()); return; }
-    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node)) { matchChildren(scale->Children()); return; }
-    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node)) { matchChildren(lod->Children()); return; }
-    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node)) { matchChildren(camera->Children()); return; }
-    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node)) { matchChildren(attitude->Children()); return; }
-    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node)) { matchChildren(screen->Children()); return; }
-    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { matchChildren(visual->Children()); return; }
-    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node)) { matchChildren(satellite->Children()); return; }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { matchChildren(env->Children()); return; }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node)) { MatchNodeAbilities(location->SceneNode()); }
-    if(auto* point = dynamic_cast<CMapPointImpl*>(node)) { MatchNodeAbilities(point->DrawPoint()); }
-    if(auto* line = dynamic_cast<CMapLineImpl*>(node)) { MatchNodeAbilities(line->DrawLine()); }
-    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node)) { MatchNodeAbilities(polygon->DrawPolygon()); }
-    if(auto* polygon3d = dynamic_cast<CMapPolygon3DImpl*>(node)) { MatchNodeAbilities(polygon3d->DrawPolygon()); }
+    for(auto* child : SceneTree::Children(node)) MatchNodeAbilities(child);
 }
 
 void MapRenderer::MatchVisualGroups(ISceneNode* node)
@@ -283,9 +241,10 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
         return;
     }
     std::unordered_set<ISceneNode*> tinted;
+    std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
     {
-        if(!current)
+        if(!current || !visited.insert(current).second)
         {
             return;
         }
@@ -294,32 +253,12 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
             const auto view = visual->ViewPoint();
             const auto eye = visual->PosIsGeo() ? ToEcef(view.stPos) : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
             const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
-            constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
-            vsg::dvec3 look = eye;
-            vsg::dvec3 up(0.0, 0.0, 1.0);
-            auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
-            if(!polar)
-            {
-                polar = Math::CVector(0.0, 0.0, distance);
-            }
-            if(visual->PosIsGeo())
-            {
-                const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
-                const vsg::dvec3 offset(
-                    local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
-                    local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
-                    local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
-                look = eye + offset;
-                up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
-            }
-            else
-            {
-                look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
-            }
+            vsg::dvec3 look, up;
+            VisualLook(view, visual->PosIsGeo(), eye, distance, look, up);
             m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
                                   std::max(1.0, distance * 1.0e-4),
                                   distance + 2.0 * GeoMath::SemiMajorAxis());
-            for(auto* child : visual->Children())
+            for(auto* child : SceneTree::Children(current))
             {
                 vsg::dvec3 target;
                 bool haveTarget = false;
@@ -392,18 +331,7 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
                 m_appliedVisualTint[child] = visible ? 1 : 0;
             }
         }
-        if(auto* mapNode = dynamic_cast<CMapImpl*>(current)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
-        if(auto* group = dynamic_cast<CSceneGroupImpl*>(current)) { for(auto* child : group->Children()) collect(child); }
-        if(auto* flash = dynamic_cast<CFlashGroupImpl*>(current)) { for(auto* child : flash->Children()) collect(child); }
-        if(auto* scale = dynamic_cast<CScaleGroupImpl*>(current)) { for(auto* child : scale->Children()) collect(child); }
-        if(auto* lod = dynamic_cast<CLodGroupImpl*>(current)) { for(auto* child : lod->Children()) collect(child); }
-        if(auto* camera = dynamic_cast<CCameraGroupImpl*>(current)) { for(auto* child : camera->Children()) collect(child); }
-        if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(current)) { for(auto* child : attitude->Children()) collect(child); }
-        if(auto* screen = dynamic_cast<CScreenGroupImpl*>(current)) { for(auto* child : screen->Children()) collect(child); }
-        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current)) { for(auto* child : visual->Children()) collect(child); }
-        if(auto* satellite = dynamic_cast<CSatelliteImpl*>(current)) { for(auto* child : satellite->Children()) collect(child); }
-        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(current)) { for(auto* child : env->Children()) collect(child); }
-        if(auto* location = dynamic_cast<CMapLocationImpl*>(current)) { collect(location->SceneNode()); }
+        for(auto* child : SceneTree::Children(current)) collect(child);
     };
     collect(node);
     for(auto it = m_appliedVisualTint.begin(); it != m_appliedVisualTint.end();)
@@ -438,6 +366,9 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
 
 void MapRenderer::MatchCameraClip(ISceneNode* node, double& nearest, double& farthest)
 {
+    struct MatchCameraClipVisit;
+    SceneTree::Visit<MatchCameraClipVisit> visit(node);
+    if(!visit) return;
     if(!node || !m_camera)
     {
         return;
@@ -473,23 +404,8 @@ void MapRenderer::MatchCameraClip(ISceneNode* node, double& nearest, double& far
                 }
             }
         }
-        for(auto* child : cameraGroup->Children())
-        {
-            MatchCameraClip(child, nearest, farthest);
-        }
-        return;
     }
-    if(auto* mapNode = dynamic_cast<CMapImpl*>(node)) { for(auto* child : mapNode->Snapshot().children) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) { for(auto* child : group->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node)) { for(auto* child : flash->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node)) { for(auto* child : scale->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node)) { for(auto* child : lod->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node)) { for(auto* child : attitude->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node)) { for(auto* child : screen->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) { for(auto* child : visual->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node)) { for(auto* child : satellite->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) { for(auto* child : env->Children()) MatchCameraClip(child, nearest, farthest); return; }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node)) { MatchCameraClip(location->SceneNode(), nearest, farthest); }
+    for(auto* child : SceneTree::Children(node)) MatchCameraClip(child, nearest, farthest);
 }
 
 void MapRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
@@ -503,111 +419,15 @@ void MapRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
     {
         onTop = onTop || common->IsAlwasOnTop();
     }
+    struct MatchAlwaysOnTopVisit;
+    SceneTree::Visit<MatchAlwaysOnTopVisit> visit(node, onTop);
+    if(!visit) return;
     if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
     {
         osg->Init();
         ApplyAlwaysOnTop(osg->GetRealNode(), onTop);
     }
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
-    {
-        for(auto* child : group->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
-    {
-        for(auto* child : flash->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
-    {
-        for(auto* child : scale->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
-    {
-        for(auto* child : lod->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
-    {
-        for(auto* child : camera->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
-    {
-        for(auto* child : attitude->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
-    {
-        for(auto* child : screen->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
-    {
-        for(auto* child : visual->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
-    {
-        for(auto* child : satellite->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
-    {
-        for(auto* child : env->Children())
-        {
-            MatchAlwaysOnTop(child, onTop);
-        }
-        return;
-    }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
-    {
-        MatchAlwaysOnTop(location->SceneNode(), onTop);
-    }
-    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
-    {
-        MatchAlwaysOnTop(point->DrawPoint(), onTop);
-    }
-    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
-    {
-        MatchAlwaysOnTop(line->DrawLine(), onTop);
-    }
-    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
-    {
-        MatchAlwaysOnTop(polygon->DrawPolygon(), onTop);
-    }
-    if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
-    {
-        MatchAlwaysOnTop(mapPolygon3d->DrawPolygon(), onTop);
-    }
+    for(auto* child : SceneTree::Children(node)) MatchAlwaysOnTop(child, onTop);
 }
 
 void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
@@ -621,6 +441,9 @@ void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
     {
         onTop = onTop || common->IsAlwasOnTop();
     }
+    struct CollectAlwaysOnTopVisit;
+    SceneTree::Visit<CollectAlwaysOnTopVisit> visit(node, onTop);
+    if(!visit) return;
     if(onTop && !inherited)
     {
         if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
@@ -633,83 +456,7 @@ void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
         }
         return;
     }
-    auto collectChildren = [this, onTop](const std::vector<ISceneNode*>& children)
-    {
-        for(auto* child : children)
-        {
-            CollectAlwaysOnTop(child, onTop);
-        }
-    };
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
-    {
-        collectChildren(group->Children());
-        return;
-    }
-    if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
-    {
-        collectChildren(flash->Children());
-        return;
-    }
-    if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
-    {
-        collectChildren(scale->Children());
-        return;
-    }
-    if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
-    {
-        collectChildren(lod->Children());
-        return;
-    }
-    if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
-    {
-        collectChildren(camera->Children());
-        return;
-    }
-    if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
-    {
-        collectChildren(attitude->Children());
-        return;
-    }
-    if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
-    {
-        collectChildren(screen->Children());
-        return;
-    }
-    if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
-    {
-        collectChildren(visual->Children());
-        return;
-    }
-    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
-    {
-        collectChildren(satellite->Children());
-        return;
-    }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
-    {
-        collectChildren(env->Children());
-        return;
-    }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
-    {
-        CollectAlwaysOnTop(location->SceneNode(), onTop);
-    }
-    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
-    {
-        CollectAlwaysOnTop(point->DrawPoint(), onTop);
-    }
-    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
-    {
-        CollectAlwaysOnTop(line->DrawLine(), onTop);
-    }
-    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
-    {
-        CollectAlwaysOnTop(polygon->DrawPolygon(), onTop);
-    }
-    if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
-    {
-        CollectAlwaysOnTop(mapPolygon3d->DrawPolygon(), onTop);
-    }
+    for(auto* child : SceneTree::Children(node)) CollectAlwaysOnTop(child, onTop);
 }
 
 void MapRenderer::SyncAlwaysOnTopOverlay()
@@ -720,16 +467,13 @@ void MapRenderer::SyncAlwaysOnTopOverlay()
     }
     vsg::Group::Children previous = m_onTopRoot->children;
     m_onTopRoot->children.clear();
-    if(m_scene && m_scene->mapImpl())
-    {
-        for(auto* child : m_scene->mapImpl()->Snapshot().children)
-        {
-            CollectAlwaysOnTop(child, false);
-        }
-    }
     if(m_scene && m_scene->userRoot())
     {
         CollectAlwaysOnTop(m_scene->userRoot(), false);
+    }
+    else if(m_scene && m_scene->mapImpl())
+    {
+        CollectAlwaysOnTop(m_scene->mapImpl(), false);
     }
     auto& roots = m_sceneRoot->children;
     if(roots.empty() || roots.back() != m_onTopRoot)

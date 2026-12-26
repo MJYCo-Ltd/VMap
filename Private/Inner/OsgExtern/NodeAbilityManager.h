@@ -1,11 +1,11 @@
-#ifndef SPLITRECTANGLE_HEADER_H
-#define SPLITRECTANGLE_HEADER_H
+#ifndef NODEABILITYMANAGER_HEADER_H
+#define NODEABILITYMANAGER_HEADER_H
 
 #include <SceneGraph/SceneType.h>
 #include <SceneGraph/INodeAbility.h>
 
 /**
- * @brief将矩形划分成点序列
+ * @brief 根据能力类型创建和移除节点能力
  */
 class CNodeAbilityManager
 {
@@ -29,4 +29,4 @@ protected:
     CNodeAbilityManager(){}
 };
 
-#endif // SPLITRECTANGLE_HEADER_H
+#endif // NODEABILITYMANAGER_HEADER_H

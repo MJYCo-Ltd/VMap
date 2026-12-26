@@ -1,4 +1,5 @@
 #include "ProbeScene.h"
+#include "SceneConstants.h"
 #include "ProbeSceneInternal.h"
 #include "MapRenderer.h"
 #include <vsg/all.h>
@@ -105,7 +106,7 @@ vsg::vec3 Radiance(const Surface& surface,const vsg::dvec3& normal,const vsg::ve
     const float nl=std::max(0.0f,static_cast<float>(vsg::dot(normal,vsg::dvec3(sun))));
     vsg::vec3 result;
     for(int i=0;i<3;++i)
-        result[i]=surface.diffuse[i]*(direct[i]*(nl/3.141592654f)+ambient[i]*surface.ao)+
+        result[i]=surface.diffuse[i]*(direct[i]*(nl/static_cast<float>(VMapConstants::Pi))+ambient[i]*surface.ao)+
             surface.specular[i]*ambient[i]*surface.ao*(1.0f-0.4f*surface.rough)+surface.emission[i];
     return result;
 }

@@ -66,7 +66,7 @@ void CheckEarth(CaptureResults& captures)
         for (int y = 0; y < mountain.height(); ++y)
         {
             const auto* pixel = mountain.constScanLine(y) + 3 * x;
-            const double luminance = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+            const double luminance = rec709(pixel[0], pixel[1], pixel[2]);
             run = luminance > 18.0 ? run + 1 : 0;
             if (run == 3) { skyline = y - 2; break; }
         }
@@ -107,7 +107,7 @@ void CheckEarth(CaptureResults& captures)
         for (int x = 0; x < ocean.width(); ++x)
             if (x < ocean.width() / 5 || x >= ocean.width() * 4 / 5)
             {
-                edgeSum += 0.2126 * row[3 * x] + 0.7152 * row[3 * x + 1] + 0.0722 * row[3 * x + 2];
+                edgeSum += rec709(row[3 * x], row[3 * x + 1], row[3 * x + 2]);
                 ++edgeCount;
             }
     }

@@ -227,6 +227,7 @@ public:
     explicit CMapLocationImpl(ISceneGraph* scene);
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void SetSceneNode(ISceneNode* node) override;
+    ISceneNode* SceneNode() override;
     void BindVisualOverlay(vsg::StateGroup*) override {}
     void UnbindVisualOverlay(vsg::StateGroup*) override {}
 

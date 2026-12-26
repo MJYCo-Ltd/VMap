@@ -43,7 +43,6 @@ public:
     void ResetupThread() override {}
     void SubMessage(RenderCall* call) override;
     void UpdateRender() override;
-    void RequestRender() override;
     void Start();
     void Stop();
     vsg::ref_ptr<vsg::Viewer> viewer() const { return m_viewer; }
@@ -52,14 +51,13 @@ public:
     bool IsRenderThread() const;
     void PushEvent(vsg::ref_ptr<vsg::UIEvent> event);
     bool DrainEvents(vsg::UIEvents& events);
-    void RequestResize(int width, int height);
     CameraSnapshot cameraSnapshot() const;
     MapRenderer* mapRenderer() const { return m_mapRenderer.get(); }
 
 private:
     void RenderLoop();
     void Frame();
-    void ApplyPendingResize();
+    void SyncSurfaceSize();
     void SyncRenderArea(uint32_t width, uint32_t height);
     void SyncManipulatorToView();
     void EnsureManipulator();
@@ -73,7 +71,6 @@ private:
     std::unique_ptr<HdrPass> m_hdrPass;
     vsg::ref_ptr<vsg::Viewer> m_viewer;
     vsg::ref_ptr<vsg::RenderGraph> m_renderGraph;
-    vsg::ref_ptr<vsg::RenderGraph> m_skyGraph;
     vsg::ref_ptr<vsg::RenderGraph> m_hudGraph;
     vsg::ref_ptr<MapControl> m_manipulator;
     vsg::ref_ptr<vsg::Visitor> m_fallbackControl;
@@ -90,9 +87,6 @@ private:
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_ready{false};
-    std::atomic<int> m_pendingWidth{0};
-    std::atomic<int> m_pendingHeight{0};
-    std::atomic<bool> m_syncRequested{false};
     std::thread::id m_renderThreadId{};
 };
 

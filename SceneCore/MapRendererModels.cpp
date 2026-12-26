@@ -1,4 +1,6 @@
 #include "MapRendererInternal.h"
+#include "ResourcePaths.h"
+#include "SceneConstants.h"
 
 namespace MapRendererDetail
 {
@@ -6,36 +8,6 @@ bool UnsupportedModelExtension(const QString& path)
 {
     const QString suffix = QFileInfo(path).suffix().toLower();
     return suffix == "ive" || suffix == "flt";
-}
-
-QString FindOsgConv()
-{
-    const QStringList candidates{
-        QString::fromStdString(GetExePath()) + "osgconv.exe",
-        QString::fromStdString(GetExePath()) + "tools/osgconv.exe",
-        "E:/Code/Git/MJY/NewGL3/bin/osgconv.exe"
-    };
-    for(const auto& candidate : candidates)
-    {
-        if(QFileInfo::exists(candidate))
-        {
-            return candidate;
-        }
-    }
-    return {};
-}
-
-bool ConvertModelWithOsgConv(const QString& source, const QString& dest)
-{
-    const QString tool = FindOsgConv();
-    if(tool.isEmpty() || !QFileInfo::exists(source))
-    {
-        return false;
-    }
-    QDir().mkpath(QFileInfo(dest).absolutePath());
-    QProcess process;
-    process.start(tool, {source, dest});
-    return process.waitForFinished(30000) && process.exitCode() == 0 && QFileInfo::exists(dest);
 }
 
 vsg::dmat4 SatelliteLocalToWorld(const vsg::dvec3& ecef)
@@ -69,12 +41,7 @@ vsg::ref_ptr<vsg::Node> LoadReadableModel(const std::string& path)
     {
         return {};
     }
-    QString requested = QString::fromStdString(path);
-    if(QFileInfo(requested).isRelative() && !QFileInfo::exists(requested) &&
-        QFileInfo::exists(QString::fromStdString(GetDataPath()) + requested))
-    {
-        requested = QString::fromStdString(GetDataPath()) + requested;
-    }
+    const QString requested = ResourcePaths::Resolve(path, ResourcePaths::Search::ExistingThenData);
     const QFileInfo info(requested);
     const std::string key = info.absoluteFilePath().toStdString();
     static std::mutex cacheMutex;
@@ -118,7 +85,8 @@ vsg::ref_ptr<vsg::Node> LoadReadableModel(const std::string& path)
         }
         if(!loaded && (UnsupportedModelExtension(info.filePath()) || info.suffix().toLower() == "osg" ||
             info.suffix().toLower() == "osgb" || info.suffix().toLower() == "osgt") &&
-            !QFileInfo::exists(cacheObj) && ConvertModelWithOsgConv(info.absoluteFilePath(), cacheObj))
+            !QFileInfo::exists(cacheObj) && ModelSupport::ConvertModelWithOsgConv(info.absoluteFilePath(), cacheObj,
+                QString::fromStdString(GetExePath())))
         {
             loaded = vsg::read_cast<vsg::Node>(cacheObj.toStdString(), options);
             loadedPath = cacheObj;
@@ -327,7 +295,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     {
         const float distance = static_cast<float>(std::max(1.0, sensor->DrawDistance()));
         const SceneColor color = sensor->DrawColor();
-        constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+        constexpr double kDeg2Rad = VMapConstants::DegToRad;
         auto* cone = dynamic_cast<CConeSensorImpl*>(node);
         if(cone || dynamic_cast<CBeamSensorImpl*>(node) || dynamic_cast<CRadarSensorImpl*>(node))
         {
@@ -336,7 +304,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
             std::vector<vsg::vec3> base;
             for(int i = 0; i < 120; ++i)
             {
-                const float a = static_cast<float>(i) * 3.14159265f / 60.0f;
+                const float a = static_cast<float>(i) * static_cast<float>(VMapConstants::Pi) / 60.0f;
                 base.emplace_back(radius * std::cos(a), radius * std::sin(a), distance);
             }
             if(auto geom = CreateSensorFrustum(base, color))
@@ -441,11 +409,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
         transform->matrix = SatelliteLocalToWorld(ecef);
         if(!modelPath.empty())
         {
-            std::string resolved = modelPath;
-            if(QFileInfo(QString::fromStdString(resolved)).isRelative())
-            {
-                resolved = GetDataPath() + modelPath;
-            }
+            const std::string resolved = ResourcePaths::Resolve(modelPath, ResourcePaths::Search::Data).toStdString();
             if(auto model = LoadReadableModel(resolved))
             {
                 BindModelEnvironment(*model);

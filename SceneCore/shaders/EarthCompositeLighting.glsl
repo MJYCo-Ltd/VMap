@@ -6,7 +6,7 @@ float contactSample(vec2 sampleUv, float probeZ, vec3 point, vec3 normal,
     float depth = textureLod(sceneDepth, sampleUv, 0.0).r;
     if (depth <= 0.0)
         return 0.0;
-    float sampleZ = p[5].w / max(depth + p[5].z, 1e-10);
+    float sampleZ = linearSceneDepth(depth);
     float gap = probeZ - sampleZ;
     if (gap <= bias || gap >= thickness * 2.0)
         return 0.0;
@@ -28,8 +28,7 @@ float contactVisibility(vec3 point, vec3 normal, vec3 sunDirection, float footpr
     vec3 start = point + normal * bias;
     float occlusion = 0.0;
     vec2 pixel = p[7].zw;
-    float receiverEdge = min(min(uv.x / pixel.x, uv.y / pixel.y),
-        min((1.0 - uv.x) / pixel.x, (1.0 - uv.y) / pixel.y));
+    float receiverEdge = screenEdgePixels(uv, pixel);
     vec2 sunScreen = vec2(dot(sunDirection, p[1].xyz) / p[1].w,
         dot(sunDirection, p[2].xyz) / p[2].w);
     vec2 perpendicular = length(sunScreen) > 1e-5 ? normalize(vec2(-sunScreen.y, sunScreen.x)) : vec2(1.0, 0.0);
@@ -55,8 +54,7 @@ float contactVisibility(vec3 point, vec3 normal, vec3 sunDirection, float footpr
         coverage = 0.5 * coverage + 0.25 *
             (contactSample(sampleUv - width, z, point, normal, bias, penumbra, thickness) +
              contactSample(sampleUv + width, z, point, normal, bias, penumbra, thickness));
-        float edge = min(min(sampleUv.x / pixel.x, sampleUv.y / pixel.y),
-            min((1.0 - sampleUv.x) / pixel.x, (1.0 - sampleUv.y) / pixel.y));
+        float edge = screenEdgePixels(sampleUv, pixel);
         coverage *= smoothstep(1.0, 8.0, edge) * (1.0 - 0.55 * fraction);
         occlusion = coverage;
         break;
@@ -102,7 +100,7 @@ vec3 toneMap(vec3 color)
 {
     color = max(color * max(p[4].w, 0.0), vec3(0.0));
     // Filmic luminance shoulder preserves material hue and keeps a nonzero toe.
-    float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    float luminance = rec709Luminance(color);
     float mapped = clamp((luminance * (2.51 * luminance + 0.03)) /
         (luminance * (2.43 * luminance + 0.59) + 0.14), 0.0, 1.0);
     color *= mapped / max(luminance, 1e-7);

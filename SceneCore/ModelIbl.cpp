@@ -1,4 +1,5 @@
 #include "ModelIbl.h"
+#include "RenderMetadata.h"
 #include "ModelSupport.h"
 
 #include <vsg/all.h>
@@ -501,7 +502,7 @@ bool ModelIbl::Bind(vsg::Node& root, vsg::ref_ptr<vsg::DescriptorSet> environmen
                     if(owned) { existingEnvironment=command; continue; }
                     valid = Retarget(command,active) && valid;
                 }
-                auto* saved = group.getObject<ModelSupport::OriginalCommands>("vmapModelOriginalMaterial");
+                auto* saved = group.getObject<ModelSupport::OriginalCommands>(RenderMetadata::ModelOriginalMaterial);
                 vsg::ref_ptr<ModelSupport::OriginalCommands> savedCopy;
                 if(saved)
                 {
@@ -549,7 +550,7 @@ bool ModelIbl::Bind(vsg::Node& root, vsg::ref_ptr<vsg::DescriptorSet> environmen
     for(auto& change : visitor.changes)
     {
         change.group->stateCommands=std::move(change.commands);
-        if(change.saved) change.group->setObject("vmapModelOriginalMaterial",change.saved);
+        if(change.saved) change.group->setObject(RenderMetadata::ModelOriginalMaterial,change.saved);
     }
     if(visitor.changed)
         qInfo() << "Model IBL:" << visitor.bound << "PBR groups, scoped pipelines=" << cache->pipelines.size()-cache->skipped

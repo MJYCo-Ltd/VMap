@@ -2,9 +2,12 @@
 #define VMAP_MODELSUPPORT_H
 
 #include <vsg/all.h>
+#include "RenderMetadata.h"
 #include <QDebug>
 #include <QFile>
 #include <QFileInfo>
+#include <QDir>
+#include <QProcess>
 #include <algorithm>
 #include <cstdint>
 #include <mutex>
@@ -15,6 +18,44 @@
 // remain immutable and shared; model container nodes and temporary uniforms do not.
 namespace ModelSupport
 {
+// Shared private implementation; callers supply the application directory so
+// tests can exercise lookup without modifying the installed tools.
+inline QString FindOsgConv(const QString& executableDirectory)
+{
+    const QDir directory(executableDirectory);
+    const QStringList candidates{directory.filePath("osgconv.exe"),
+        directory.filePath("tools/osgconv.exe"), qEnvironmentVariable("VMAP_OSGCONV")};
+    for(const auto& candidate : candidates)
+    {
+        const QFileInfo info(candidate);
+#ifdef Q_OS_WIN
+        const QString path = QDir::fromNativeSeparators(candidate);
+        const bool absolute = path.startsWith("//") ||
+            (path.size() >= 3 && path[0].isLetter() && path[1] == ':' && path[2] == '/');
+        if(!absolute) continue; // Qt may report C:tool.exe as absolute.
+#endif
+        if(info.isAbsolute() && info.isFile() && info.isExecutable()) return info.absoluteFilePath();
+    }
+    return {};
+}
+
+inline bool ConvertModelWithOsgConv(const QString& source, const QString& dest,
+    const QString& executableDirectory)
+{
+    const QString tool = FindOsgConv(executableDirectory);
+    if(tool.isEmpty() || !QFileInfo(source).isFile()) return false;
+    if(!QDir().mkpath(QFileInfo(dest).absolutePath())) return false;
+    QProcess process;
+    process.start(tool, {source, dest});
+    if(!process.waitForFinished(30000))
+    {
+        process.kill();
+        process.waitForFinished();
+        return false;
+    }
+    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 && QFileInfo(dest).isFile();
+}
+
 class SgiReader : public vsg::Inherit<vsg::ReaderWriter, SgiReader>
 {
 public:
@@ -158,7 +199,7 @@ public:
     vsg::StateCommands tinted;
 };
 
-inline bool IsInstance(vsg::Node& node) { return node.getObject<InstanceState>("vmapModelInstance") != nullptr; }
+inline bool IsInstance(vsg::Node& node) { return node.getObject<InstanceState>(RenderMetadata::ModelInstance) != nullptr; }
 
 inline vsg::ref_ptr<vsg::Node> Instantiate(vsg::ref_ptr<vsg::Node> source)
 {
@@ -197,7 +238,7 @@ inline vsg::ref_ptr<vsg::Node> Instantiate(vsg::ref_ptr<vsg::Node> source)
         }
     }
     auto root = vsg::Group::create();
-    root->setObject("vmapModelInstance", InstanceState::create());
+    root->setObject(RenderMetadata::ModelInstance, InstanceState::create());
     root->addChild(instance);
     return root;
 }
@@ -254,7 +295,7 @@ inline vsg::ref_ptr<vsg::DescriptorSet> TintedSet(vsg::ref_ptr<vsg::DescriptorSe
 
 inline bool Tint(vsg::Node& root, const vsg::vec4& color, bool emissive)
 {
-    auto* state = root.getObject<InstanceState>("vmapModelInstance");
+    auto* state = root.getObject<InstanceState>(RenderMetadata::ModelInstance);
     if(!state) return false;
     struct TintMaterials : vsg::Visitor
     {
@@ -266,12 +307,12 @@ inline bool Tint(vsg::Node& root, const vsg::vec4& color, bool emissive)
         void apply(vsg::Node& node) override { node.traverse(*this); }
         void apply(vsg::StateGroup& group) override
         {
-            auto* original = group.getObject<OriginalCommands>("vmapModelOriginalMaterial");
+            auto* original = group.getObject<OriginalCommands>(RenderMetadata::ModelOriginalMaterial);
             if(!original)
             {
                 auto saved = OriginalCommands::create();
                 saved->commands = group.stateCommands;
-                group.setObject("vmapModelOriginalMaterial", saved);
+                group.setObject(RenderMetadata::ModelOriginalMaterial, saved);
                 original = saved;
             }
             if(sameColor && group.stateCommands == original->tinted)
@@ -322,12 +363,12 @@ inline bool Restore(vsg::Node* root)
         bool changed{false};
         void apply(vsg::Node& node) override
         {
-            if(auto* state = node.getObject<InstanceState>("vmapModelInstance")) state->tinted = false;
+            if(auto* state = node.getObject<InstanceState>(RenderMetadata::ModelInstance)) state->tinted = false;
             node.traverse(*this);
         }
         void apply(vsg::StateGroup& group) override
         {
-            if(auto* original = group.getObject<OriginalCommands>("vmapModelOriginalMaterial"))
+            if(auto* original = group.getObject<OriginalCommands>(RenderMetadata::ModelOriginalMaterial))
             {
                 for(std::size_t i = 0; i < group.stateCommands.size() && i < original->commands.size(); ++i)
                 {
@@ -335,7 +376,7 @@ inline bool Restore(vsg::Node* root)
                     if(source->cast<vsg::BindDescriptorSet>() || source->cast<vsg::BindDescriptorSets>())
                         group.stateCommands[i] = source;
                 }
-                group.removeObject("vmapModelOriginalMaterial");
+                group.removeObject(RenderMetadata::ModelOriginalMaterial);
                 changed = true;
             }
             group.traverse(*this);

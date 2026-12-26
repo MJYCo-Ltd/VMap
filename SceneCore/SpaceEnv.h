@@ -75,6 +75,7 @@ public:
         std::vector<Math::CVector> planets;
         // Current simulation instant; mjd above remains the throttled ephemeris epoch.
         double simulationMjd{-1.0};
+        bool realtime{false};
     };
     SkySnapshot SnapshotSky();
 

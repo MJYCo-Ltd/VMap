@@ -1,4 +1,7 @@
 #include "HdrPass.h"
+#include "CloudWeather.h"
+#include "NoaaGfs.h"
+#include <cstdio>
 #include "GeoMath.h"
 #include "MapRenderer.h"
 #include "TerrainHeight.h"
@@ -6,6 +9,7 @@
 #include "EarthCompositeFrag.h"
 
 #include <QDebug>
+#include <QDateTime>
 #include <QImage>
 #include <algorithm>
 #include <cmath>
@@ -16,6 +20,24 @@ namespace
 {
 constexpr VkFormat kColorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+}
+
+HdrPass::~HdrPass()
+{
+    SetWeatherConsumer(false);
+}
+
+void HdrPass::SetWeatherConsumer(bool active)
+{
+    if(active == m_weatherConsumer) return;
+    if(active)
+    {
+        if(!m_weather) m_weather = CloudWeather::Acquire();
+        m_weather->AddConsumer();
+    }
+    else
+        m_weather->RemoveConsumer();
+    m_weatherConsumer = active;
 }
 
 bool HdrPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::RenderGraph> sceneGraph,
@@ -83,7 +105,7 @@ bool HdrPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::RenderGr
     m_scenePass = vsg::RenderPass::create(window->getDevice(),
         vsg::RenderPass::Attachments{color, depth}, vsg::RenderPass::Subpasses{subpass},
         vsg::RenderPass::Dependencies{incoming, outgoing});
-    m_parameters = vsg::vec4Array::create(28, vsg::vec4{});
+    m_parameters = vsg::vec4Array::create(30, vsg::vec4{});
     m_parameters->properties.dataVariance = vsg::DYNAMIC_DATA;
     CreateLightingTextures();
     m_reflectionProbe = std::make_unique<ReflectionProbe>();
@@ -116,6 +138,38 @@ bool HdrPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::RenderGr
 
 void HdrPass::CreateLightingTextures()
 {
+    // RG retains the preceding observation; BA receives the arriving frame.
+    m_weatherPixels = vsg::ubvec4Array2D::create(CloudWeather::Width, CloudWeather::Height, vsg::ubvec4{});
+    m_weatherPixels->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+    m_weatherPixels->properties.dataVariance = vsg::DYNAMIC_DATA;
+    m_weatherPixels->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D;
+    m_weatherPixels->properties.mipLevels = 1;
+    auto weatherSampler = vsg::Sampler::create();
+    weatherSampler->minFilter = weatherSampler->magFilter = VK_FILTER_LINEAR;
+    weatherSampler->addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    weatherSampler->addressModeV = weatherSampler->addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    weatherSampler->maxLod = 0.0f;
+    m_weatherTexture = vsg::DescriptorImage::create(weatherSampler, m_weatherPixels, 11);
+    // A one-texel fallback avoids uploading 12 MiB of empty forecast before the
+    // first presentation. Full-sized plates are created only when data arrives.
+    for(unsigned plate = 0; plate < 3; ++plate)
+    {
+        m_gfsPixels[plate] = vsg::ubvec4Array2D::create(1, 1, vsg::ubvec4{});
+        m_gfsPixels[plate]->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+        m_gfsPixels[plate]->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D;
+        m_gfsPixels[plate]->properties.mipLevels = 1;
+        m_gfsTextures[plate] = vsg::DescriptorImage::create(weatherSampler, m_gfsPixels[plate], 12 + plate);
+    }
+    m_gfsEnvelopePixels = vsg::ubvec4Array2D::create(1, 1, vsg::ubvec4{});
+    m_gfsEnvelopePixels->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+    m_gfsEnvelopePixels->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D;
+    m_gfsEnvelopePixels->properties.mipLevels = 1;
+    m_gfsEnvelopeTexture = vsg::DescriptorImage::create(weatherSampler, m_gfsEnvelopePixels, 15);
+    m_gfsProfilePixels = vsg::ubyteArray3D::create(1, 1, 1, uint8_t(0));
+    m_gfsProfilePixels->properties.format = VK_FORMAT_R8_UNORM;
+    m_gfsProfilePixels->properties.imageViewType = VK_IMAGE_VIEW_TYPE_3D;
+    m_gfsProfilePixels->properties.mipLevels = 1;
+    m_gfsProfileTexture = vsg::DescriptorImage::create(weatherSampler, m_gfsProfilePixels, 16);
     const QString nightPath = QStringLiteral(":/vmap/BlackMarble_2016_01deg_gray.jpg");
     QImage nightImage(nightPath);
     m_nightTextureValid = !nightImage.isNull();
@@ -267,7 +321,13 @@ bool HdrPass::BuildTargets(uint32_t width, uint32_t height)
         {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}});
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}});
     auto layout = vsg::PipelineLayout::create(vsg::DescriptorSetLayouts{descriptorLayout}, vsg::PushConstantRanges{});
     auto rasterization = vsg::RasterizationState::create();
     rasterization->cullMode = VK_CULL_MODE_NONE;
@@ -286,7 +346,8 @@ bool HdrPass::BuildTargets(uint32_t width, uint32_t height)
     m_compositeSet = vsg::DescriptorSet::create(descriptorLayout,
         vsg::Descriptors{colorTexture, depthTexture, parameters, m_nightTexture, m_cloudNoise, m_waterMask,
             m_reflectionProbe->texture(), m_reflectionProbe->geometryBuffer(), m_reflectionProbe->instanceBuffer(),
-            m_reflectionProbe->geometryBuffer(1), m_reflectionProbe->instanceBuffer(1)});
+            m_reflectionProbe->geometryBuffer(1), m_reflectionProbe->instanceBuffer(1), m_weatherTexture,
+            m_gfsTextures[0], m_gfsTextures[1], m_gfsTextures[2], m_gfsEnvelopeTexture, m_gfsProfileTexture});
     m_compositeBinding = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, m_compositeSet);
     m_compositeState->add(m_compositeBinding);
     m_compositeState->addChild(vsg::Draw::create(3, 1, 0, 0));
@@ -328,6 +389,11 @@ bool HdrPass::Resize(uint32_t width, uint32_t height)
 
 void HdrPass::RestoreDirectRendering()
 {
+    SetWeatherConsumer(false);
+    if(m_weatherEnabled) std::fprintf(stderr, "Cloud weather: disabled (direct rendering)\n");
+    m_weatherEnabled = false;
+    m_gfsEnabled = false;
+    m_gfsProfileEnabled = false;
     m_reflectionProbe->Reset();
     struct ReleaseScenePipelines : vsg::Visitor
     {
@@ -365,14 +431,21 @@ bool HdrPass::Update(const MapRenderer& renderer)
 {
     if(!m_compositeGraph)
     {
+        SetWeatherConsumer(false);
         return false;
     }
     const auto camera = renderer.camera();
     if(!camera || !camera->viewMatrix || !camera->projectionMatrix)
     {
+        SetWeatherConsumer(false);
+        if(m_weatherEnabled) std::fprintf(stderr, "Cloud weather: disabled (camera unavailable)\n");
+        m_weatherEnabled = false;
+        m_gfsEnabled = false;
+        m_gfsProfileEnabled = false;
         m_reflectionProbe->Reset();
         auto& p = *m_parameters;
         p[8] = vsg::vec4{};
+        p[28] = vsg::vec4{};
         m_reflectionProbe->WriteParameters(p, {});
         p.dirty();
         return false;
@@ -398,18 +471,131 @@ bool HdrPass::Update(const MapRenderer& renderer)
         std::abs(projection[2][3] + 1.0) < 1.0e-6 ? 1.0f : 0.0f);
     p[7].set(renderer.waterWavePhase(), m_waterMaskValid ? 1.0f : 0.0f,
         1.0f / static_cast<float>(m_width), 1.0f / static_cast<float>(m_height));
+    const bool eligible = m_framePresented && p[0].w > 0.5f && p[6].x > 0.5f && renderer.realtimeSky();
+    SetWeatherConsumer(eligible);
+    const auto frame = eligible && m_weather ? m_weather->Latest() : nullptr;
+    const bool enabled = frame && frame->cells.size() == CloudWeather::Width * CloudWeather::Height * 2;
+    const auto now = std::chrono::steady_clock::now();
+    float blend = m_weatherUtc ? std::clamp(std::chrono::duration<float>(now - m_weatherBlendStart).count() / 2.0f, 0.0f, 1.0f) : 0.0f;
+    if(enabled && frame->observedUtc != m_weatherUtc)
+    {
+        const auto* cells = reinterpret_cast<const unsigned char*>(frame->cells.constData());
+        size_t i = 0;
+        for(auto& pixel : *m_weatherPixels)
+        {
+            // Fold an interrupted transition only on arrival, never each frame.
+            pixel.r = static_cast<unsigned char>(pixel.r * (1.0f - blend) + pixel.b * blend);
+            pixel.g = static_cast<unsigned char>(pixel.g * (1.0f - blend) + pixel.a * blend);
+            // Premultiply before GPU bilinear filtering, including missing-cell edges.
+            pixel.b = static_cast<unsigned char>((unsigned(cells[i]) * cells[i + 1] + 127) / 255);
+            pixel.a = cells[i + 1];
+            i += 2;
+        }
+        m_weatherPixels->dirty();
+        m_weatherUtc = frame->observedUtc;
+        m_weatherBlendStart = now;
+        blend = 0.0f;
+        m_weatherBlending = true;
+        std::fprintf(stderr, "Cloud weather: blend utc %lld\n", m_weatherUtc);
+    }
+    if(enabled && m_weatherBlending && blend >= 1.0f)
+    {
+        m_weatherBlending = false;
+        std::fprintf(stderr, "Cloud weather: active utc %lld\n", m_weatherUtc);
+    }
+    if(m_weatherEnabled && !enabled)
+        std::fprintf(stderr, "Cloud weather: disabled (%s)\n", renderer.realtimeSky() ? "view or data unavailable" : "fixed simulation time");
+    m_weatherEnabled = enabled;
+    p[28].set(enabled ? 1.0f : 0.0f, blend, 0.0f, 0.0f);
+    const auto gfs = eligible && m_weather ? m_weather->LatestGfs() : nullptr;
+    constexpr size_t gfsPlateBytes = size_t(GfsFrame::Width) * GfsFrame::Height * 4;
+    const bool gfsEnabled = gfs && gfs->cycleUtc > 0 && gfs->validUtc > 0 &&
+        size_t(gfs->cells.size()) == 3 * gfsPlateBytes;
+    const bool newGfs = gfsEnabled && (gfs->cycleUtc != m_gfsCycleUtc || gfs->validUtc != m_gfsValidUtc);
+    if(newGfs)
+    {
+        for(unsigned plate = 0; plate < 3; ++plate)
+        {
+            if(m_gfsPixels[plate]->width() != GfsFrame::Width)
+            {
+                m_gfsPixels[plate] = vsg::ubvec4Array2D::create(GfsFrame::Width, GfsFrame::Height);
+                m_gfsPixels[plate]->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+                m_gfsPixels[plate]->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D;
+                m_gfsPixels[plate]->properties.mipLevels = 1;
+                m_gfsPixels[plate]->properties.dataVariance = vsg::DYNAMIC_DATA;
+                m_gfsTextures[plate] = vsg::DescriptorImage::create(
+                    m_weatherTexture->imageInfoList.front()->sampler, m_gfsPixels[plate], 12 + plate);
+            }
+            std::memcpy(m_gfsPixels[plate]->dataPointer(), gfs->cells.constData() + plate * gfsPlateBytes, gfsPlateBytes);
+            m_gfsPixels[plate]->dirty();
+        }
+        m_gfsCycleUtc = gfs->cycleUtc;
+        m_gfsValidUtc = gfs->validUtc;
+    }
+    if(gfsEnabled && (!m_gfsEnabled || newGfs))
+        std::fprintf(stderr, "GFS weather: active cycle %lld valid %lld\n", m_gfsCycleUtc, m_gfsValidUtc);
+    m_gfsEnabled = gfsEnabled;
+    p[28].z = gfsEnabled ? 1.0f : 0.0f;
+    const bool profileEnabled = gfsEnabled && gfs->profile.size() == GfsFrame::ProfileBytes;
+    // The optional extension can arrive after its base frame, without changing
+    // either timestamp. Track its upload independently of the eleven fields.
+    const bool newProfile = profileEnabled && (gfs->cycleUtc != m_gfsProfileCycleUtc ||
+        gfs->validUtc != m_gfsProfileValidUtc);
+    if(newProfile)
+    {
+        if(m_gfsEnvelopePixels->width() != GfsFrame::Width)
+        {
+            m_gfsEnvelopePixels = vsg::ubvec4Array2D::create(GfsFrame::Width, GfsFrame::Height);
+            m_gfsEnvelopePixels->properties.format = VK_FORMAT_R8G8B8A8_UNORM;
+            m_gfsEnvelopePixels->properties.imageViewType = VK_IMAGE_VIEW_TYPE_2D;
+            m_gfsEnvelopePixels->properties.mipLevels = 1;
+            m_gfsEnvelopePixels->properties.dataVariance = vsg::DYNAMIC_DATA;
+            m_gfsProfilePixels = vsg::ubyteArray3D::create(GfsFrame::Width, GfsFrame::Height, GfsFrame::ProfileSlices);
+            m_gfsProfilePixels->properties.format = VK_FORMAT_R8_UNORM;
+            m_gfsProfilePixels->properties.imageViewType = VK_IMAGE_VIEW_TYPE_3D;
+            m_gfsProfilePixels->properties.mipLevels = 1;
+            m_gfsProfilePixels->properties.dataVariance = vsg::DYNAMIC_DATA;
+            const auto sampler = m_weatherTexture->imageInfoList.front()->sampler;
+            m_gfsEnvelopeTexture = vsg::DescriptorImage::create(sampler, m_gfsEnvelopePixels, 15);
+            m_gfsProfileTexture = vsg::DescriptorImage::create(sampler, m_gfsProfilePixels, 16);
+        }
+        std::memcpy(m_gfsEnvelopePixels->dataPointer(), gfs->profile.constData(), gfsPlateBytes);
+        std::memcpy(m_gfsProfilePixels->dataPointer(), gfs->profile.constData() + gfsPlateBytes,
+            size_t(GfsFrame::Width) * GfsFrame::Height * GfsFrame::ProfileSlices);
+        m_gfsEnvelopePixels->dirty();
+        m_gfsProfilePixels->dirty();
+        m_gfsProfileCycleUtc = gfs->cycleUtc;
+        m_gfsProfileValidUtc = gfs->validUtc;
+    }
+    if(profileEnabled && (!m_gfsProfileEnabled || newProfile))
+        std::fprintf(stderr, "GFS profile: active cycle %lld valid %lld\n", m_gfsProfileCycleUtc, m_gfsProfileValidUtc);
+    m_gfsProfileEnabled = profileEnabled;
+    p[28].w = profileEnabled ? 1.0f : 0.0f;
+    // Both flow phases share wall-clock UTC across views and process restarts.
+    // Reset each phase only while its weight is zero; displacement remains
+    // bounded to ten minutes instead of stretching local flow for hours.
+    const double flowPhase = double(QDateTime::currentMSecsSinceEpoch() % 600000) / 600000.0;
+    const float flowBlend = static_cast<float>(std::abs(2.0 * flowPhase - 1.0));
+    p[29].set(static_cast<float>(flowPhase * 600.0),
+        static_cast<float>(std::fmod(flowPhase + 0.5, 1.0) * 600.0),
+        flowBlend * flowBlend * (3.0f - 2.0f * flowBlend), 0.0f);
     p[8].set(renderer.reflectionWeight(), 0.0f, 0.0f, 0.0f);
     const vsg::dvec3 eye(inverseView[3][0], inverseView[3][1], inverseView[3][2]);
     m_reflectionProbe->Update(renderer, eye, forward, m_compositeSet);
     m_reflectionProbe->WriteParameters(p, eye);
     p.dirty();
     const auto texture = m_reflectionProbe->texture();
-    if(m_compositeSet->descriptors[6] == texture) return false;
+    if(m_compositeSet->descriptors[6] == texture && m_compositeSet->descriptors[12] == m_gfsTextures[0] &&
+        m_compositeSet->descriptors[15] == m_gfsEnvelopeTexture &&
+        m_compositeSet->descriptors[16] == m_gfsProfileTexture) return false;
 
     // ProbeScene's capacity callback above updated the currently compiled set.
     // The replacement keeps those same SSBO descriptors and all HDR attachments.
     auto descriptors = m_compositeSet->descriptors;
     descriptors[6] = texture;
+    for(unsigned plate = 0; plate < 3; ++plate) descriptors[12 + plate] = m_gfsTextures[plate];
+    descriptors[15] = m_gfsEnvelopeTexture;
+    descriptors[16] = m_gfsProfileTexture;
     auto set = vsg::DescriptorSet::create(m_compositeSet->setLayout, descriptors);
     auto binding = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, m_compositeBinding->layout, 0, set);
     // Recreate the command as well: VSG caches its compiled VkDescriptorSet.

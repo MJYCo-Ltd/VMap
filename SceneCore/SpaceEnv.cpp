@@ -1,3 +1,6 @@
+#include "SceneChildren.h"
+#include <Detail/UtcTime.h>
+#include "SceneConstants.h"
 #include "SpaceEnv.h"
 #include "QtSceneGraph.h"
 #include <Inner/IOsgSceneNode.h>
@@ -16,16 +19,16 @@ namespace
 double CurrentMjd()
 {
     const qint64 msecs = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
-    return 40587.0 + static_cast<double>(msecs) / 86400000.0;
+    return VMap::Detail::ToMjd(msecs);
 }
 
 Math::CVector ApproximateSunJ2000(double mjd)
 {
     const double n = mjd - 51544.5;
-    const double meanLong = (280.460 + 0.9856474 * n) * 0.017453292519943295;
-    const double meanAnom = (357.528 + 0.9856003 * n) * 0.017453292519943295;
-    const double lambda = meanLong + (1.915 * std::sin(meanAnom) + 0.020 * std::sin(2.0 * meanAnom)) * 0.017453292519943295;
-    const double eps = 23.439 * 0.017453292519943295;
+    const double meanLong = (280.460 + 0.9856474 * n) * VMapConstants::DegToRad;
+    const double meanAnom = (357.528 + 0.9856003 * n) * VMapConstants::DegToRad;
+    const double lambda = meanLong + (1.915 * std::sin(meanAnom) + 0.020 * std::sin(2.0 * meanAnom)) * VMapConstants::DegToRad;
+    const double eps = 23.439 * VMapConstants::DegToRad;
     const double dist = 1.495978707e11;
     return Math::CVector(dist * std::cos(lambda),
                          dist * std::cos(eps) * std::sin(lambda),
@@ -330,54 +333,29 @@ CSpaceEnvImpl::SkySnapshot CSpaceEnvImpl::SnapshotSky()
     std::lock_guard<std::mutex> lock(m_skyMutex);
     const double instant = RefreshSun();
     // Rendering consumes one coherent copy, never the mutable legacy reference.
-    return {m_sun, m_sunMjd, m_background ? m_background->PlanetPositions() : std::vector<Math::CVector>(), instant};
+    return {m_sun, m_sunMjd, m_background ? m_background->PlanetPositions() : std::vector<Math::CVector>(), instant, !(m_requestedSkyMjd > 1.0)};
 }
 
 bool CSpaceEnvImpl::AddSceneNode(ISceneNode* node)
 {
-    if(node == nullptr || ContainsSceneNode(node))
-    {
-        return false;
-    }
-    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
-    {
-        osg->Init();
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_children.push_back(node);
-    }
+    if(!SceneTree::Add(this, m_stateMutex, m_children, node)) return false;
     RequestRender();
     return true;
 }
 
 bool CSpaceEnvImpl::ContainsSceneNode(const ISceneNode* node) const
 {
-    if(node == this)
-    {
-        return true;
-    }
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return std::find(m_children.begin(), m_children.end(), node) != m_children.end();
+    return SceneTree::Contains(this, m_stateMutex, m_children, node);
 }
 
 bool CSpaceEnvImpl::RemoveSceneNode(ISceneNode* node)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        auto it = std::find(m_children.begin(), m_children.end(), node);
-        if(it == m_children.end())
-        {
-            return false;
-        }
-        m_children.erase(it);
-    }
+    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
     RequestRender();
     return true;
 }
 
 std::vector<ISceneNode*> CSpaceEnvImpl::Children() const
 {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return m_children;
+    return SceneTree::Copy(m_stateMutex, m_children);
 }

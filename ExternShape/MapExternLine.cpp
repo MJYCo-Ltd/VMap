@@ -1,4 +1,5 @@
 #include <VersionMathCommon.h>
+#include <Inner/PointSequence.h>
 #include <GisMath/GisMath.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <Plot/IPlot.h>
@@ -17,18 +18,7 @@ bool CMapExternLine::AddPoint(int nIndex, const ScenePos& rScenePos)
     {
         return false;
     }
-    if(nIndex <= 0)
-    {
-        m_listAllPos.insert(m_listAllPos.begin(), rScenePos);
-    }
-    else if(nIndex >= static_cast<int>(m_listAllPos.size()))
-    {
-        m_listAllPos.push_back(rScenePos);
-    }
-    else
-    {
-        m_listAllPos.insert(m_listAllPos.begin() + nIndex, rScenePos);
-    }
+    PointSequence::InsertPoint(m_listAllPos, nIndex, rScenePos, PointSequence::NegativeIndex::Prepend);
     PointUpdate();
     return true;
 }
@@ -59,33 +49,27 @@ void CMapExternLine::SetVisible(bool bVisible)
 
 bool CMapExternLine::UpdatePoint(int nIndex, const ScenePos& rPos)
 {
-    if(!m_pMapLine || nIndex < 0 || nIndex >= static_cast<int>(m_listAllPos.size()))
+    if(!m_pMapLine || !PointSequence::ReplacePoint(m_listAllPos, nIndex, rPos))
     {
         return false;
     }
-    m_listAllPos[static_cast<size_t>(nIndex)] = rPos;
     PointUpdate();
     return true;
 }
 
 bool CMapExternLine::DelPoint(int nIndex)
 {
-    if(!m_pMapLine || nIndex < 0 || nIndex >= static_cast<int>(m_listAllPos.size()))
+    if(!m_pMapLine || !PointSequence::ErasePoint(m_listAllPos, nIndex))
     {
         return false;
     }
-    m_listAllPos.erase(m_listAllPos.begin() + nIndex);
     PointUpdate();
     return true;
 }
 
 ScenePos CMapExternLine::GetPoint(int nIndex)
 {
-    if(nIndex < 0 || nIndex >= static_cast<int>(m_listAllPos.size()))
-    {
-        return {};
-    }
-    return m_listAllPos[static_cast<size_t>(nIndex)];
+    return PointSequence::PointAt(m_listAllPos, nIndex);
 }
 
 void CMapExternLine::SetTerrainType(IMapSceneNode::MAP_TERRAIN type)

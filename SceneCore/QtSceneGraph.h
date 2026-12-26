@@ -12,7 +12,6 @@ class QtRender;
 class CMapImpl;
 class CPlot;
 class CTool;
-class CResourceLod;
 class CSceneGroupImpl;
 
 class QtSceneGraph : public ISceneGraph
@@ -45,7 +44,6 @@ private:
     CMapImpl* m_map{};
     CPlot* m_plotImpl{};
     CTool* m_toolImpl{};
-    CResourceLod* m_loader{};
     CSceneGroupImpl* m_userRoot{};
     QQuickItem* m_quickItem{};
     bool m_running{false};

@@ -1,3 +1,4 @@
+#include "SceneChildren.h"
 #include "SatelliteNodes.h"
 #include "GeoMath.h"
 #include <Satellite/CoorSys.h>
@@ -194,17 +195,12 @@ void CSatelliteImpl::UpdateJ2000OribitShow(double beginTime, double duration)
 
 void CSatelliteImpl::AddSensor(int id, ISensor* sensor)
 {
-    if(!sensor)
-    {
-        return;
-    }
+    if(!sensor) return;
+    const bool added = SceneTree::Add(this, m_stateMutex, m_children, sensor);
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(!added && std::find(m_children.begin(), m_children.end(), sensor) == m_children.end()) return;
         m_sensors[id] = sensor;
-        if(std::find(m_children.begin(), m_children.end(), sensor) == m_children.end())
-        {
-            m_children.push_back(sensor);
-        }
     }
     Touch();
 }
@@ -250,51 +246,26 @@ void CSatelliteImpl::SetOribitWidth(int width)
 
 bool CSatelliteImpl::AddSceneNode(ISceneNode* node)
 {
-    if(!node)
-    {
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        if(std::find(m_children.begin(), m_children.end(), node) != m_children.end())
-        {
-            return false;
-        }
-        m_children.push_back(node);
-    }
+    if(!SceneTree::Add(this, m_stateMutex, m_children, node)) return false;
     Touch();
     return true;
 }
 
 bool CSatelliteImpl::ContainsSceneNode(const ISceneNode* node) const
 {
-    if(node == this)
-    {
-        return true;
-    }
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return std::find(m_children.begin(), m_children.end(), node) != m_children.end();
+    return SceneTree::Contains(this, m_stateMutex, m_children, node);
 }
 
 bool CSatelliteImpl::RemoveSceneNode(ISceneNode* node)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        auto it = std::find(m_children.begin(), m_children.end(), node);
-        if(it == m_children.end())
-        {
-            return false;
-        }
-        m_children.erase(it);
-    }
+    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
     Touch();
     return true;
 }
 
 std::vector<ISceneNode*> CSatelliteImpl::Children() const
 {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return m_children;
+    return SceneTree::Copy(m_stateMutex, m_children);
 }
 
 std::string CSatelliteImpl::Name() const

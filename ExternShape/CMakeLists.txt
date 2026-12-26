@@ -11,6 +11,8 @@ target_include_directories(ExternShape
         ${CMAKE_SOURCE_DIR}/Inc
         ${VMAP_VERSIONMATH_ROOT}/Inc
         ${VMAP_VERSIONMATH_ROOT}/Inc/Math
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/Private
 )
 
 target_compile_definitions(ExternShape PRIVATE EXTERNMAPSHAPE_LIBRARY)
@@ -24,13 +26,4 @@ target_link_libraries(ExternShape
         ${VMAP_VERSIONMATH_ROOT}/Lib/GisMath.lib
 )
 
-set_target_properties(ExternShape PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Bin
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Bin
-    LIBRARY_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Lib
-    LIBRARY_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Lib
-    ARCHIVE_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/Lib
-    ARCHIVE_OUTPUT_DIRECTORY_RELEASE ${CMAKE_SOURCE_DIR}/Lib
-    OUTPUT_NAME ExternShape
-    DEBUG_POSTFIX d
-)
+vmap_output(ExternShape)

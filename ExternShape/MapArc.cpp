@@ -1,3 +1,4 @@
+#include <Inner/GisInitialization.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <Plot/IPlot.h>
 #include <ExternShape/MapArc.h>
@@ -6,18 +7,6 @@
 #include <GisMath/GisMath.h>
 #include <cmath>
 
-namespace
-{
-void EnsureGis()
-{
-    static bool ready = false;
-    if(!ready)
-    {
-        GisMath::InitGis(GisMath::WGS_84);
-        ready = true;
-    }
-}
-}
 
 CMapArc::CMapArc(ISceneGraph* pSceneGraph)
 {
@@ -80,7 +69,7 @@ void CMapArc::UpdateNode()
     {
         return;
     }
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     double start = std::fmod(m_dStartAngle + DPI * 1.5, D2PI);
     double end = std::fmod(m_dEndAngle + DPI * 1.5, D2PI);
     if(end <= start)

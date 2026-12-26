@@ -1,4 +1,6 @@
 #include "GeoMath.h"
+#include "SceneConstants.h"
+#include <Inner/GisInitialization.h>
 
 #include <GisMath/GisMath.h>
 #include <Math/Matrix.h>
@@ -9,14 +11,15 @@
 
 namespace
 {
-constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
-constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
+constexpr double kDeg2Rad = VMapConstants::DegToRad;
+constexpr double kRad2Deg = VMapConstants::RadToDeg;
 
-void EnsureGis()
+}
+
+void VMapGis::EnsureWgs84()
 {
     static std::once_flag flag;
     std::call_once(flag, []() { GisMath::InitGis(GisMath::WGS_84); });
-}
 }
 
 namespace GeoMath
@@ -35,7 +38,7 @@ double SemiMinorAxis()
 
 vsg::dvec3 GeodeticToEcef(double lonDeg, double latDeg, double height)
 {
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     double x = 0.0;
     double y = 0.0;
     double z = 0.0;
@@ -45,7 +48,7 @@ vsg::dvec3 GeodeticToEcef(double lonDeg, double latDeg, double height)
 
 void EcefToGeodetic(const vsg::dvec3& ecef, double& lonDeg, double& latDeg, double& height)
 {
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     double lonRad = 0.0;
     double latRad = 0.0;
     height = 0.0;
@@ -62,7 +65,7 @@ void EcefToGeodetic(const vsg::dvec3& ecef, double& lonDeg, double& latDeg, doub
 
 std::optional<vsg::dvec3> IntersectEllipsoid(const vsg::dvec3& origin, const vsg::dvec3& direction)
 {
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     Math::CVector start(origin.x, origin.y, origin.z);
     Math::CVector dir(direction.x, direction.y, direction.z);
     Math::CVector hit;
@@ -75,7 +78,7 @@ std::optional<vsg::dvec3> IntersectEllipsoid(const vsg::dvec3& origin, const vsg
 
 vsg::dmat4 LocalToWorldMatrix(double lonDeg, double latDeg, const vsg::dvec3& origin)
 {
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     const Math::CMatrix rotation = GisMath::LOCAL2GLOBAL(lonDeg * kDeg2Rad, latDeg * kDeg2Rad);
     vsg::dmat4 matrix;
     for(unsigned int col = 0; col < 3; ++col)

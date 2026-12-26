@@ -15,7 +15,6 @@ vec3 oceanNoiseSlope(vec3 q)
 vec3 oceanRadiance(vec3 base, vec3 position, vec3 normal, vec3 view, vec3 sunDirection,
     vec3 axes, float footprint, float distance, vec3 relativePoint)
 {
-    const mat3 turn = mat3(0.00, 0.80, 0.60, -0.80, -0.36, 0.48, 0.60, -0.48, 0.64);
     vec3 resolved = vec3(1.0) - smoothstep(vec3(0.20), vec3(0.90),
         vec3(footprint) / vec3(0.45, 0.090, 0.018));
     // Closed orbits in noise space retain exact date repeatability and a continuous 120s wrap.
@@ -23,16 +22,58 @@ vec3 oceanRadiance(vec3 base, vec3 position, vec3 normal, vec3 view, vec3 sunDir
     vec3 gradient = vec3(0.0);
     if (resolved.x > 0.001)
     {
-        vec3 coarse = turn * position / 28.8 + 0.018 * flow;
+        // Reduce the camera origin modulo the repeat period before adding the
+        // relative hit. Centimetre-scale waves must not disappear in ECEF floats.
+        float local = p[0].w * (1.0 - smoothstep(0.05, 0.50,
+            max(ellipsoidHeight(p[0].xyz, axes), 0.0)));
+        vec3 coarse = COMPOSITE_NOISE_TURN * position / 28.8;
+        vec3 middle = position / 5.76;
+        vec3 fine = transpose(COMPOSITE_NOISE_TURN) * position / 1.152;
+        if (local > 0.0)
+        {
+            // Both interpolation endpoints use the same integer texture period.
+            // Blending an unwrapped ECEF coordinate with a fractional one would
+            // move the waves through thousands of periods while gaining height.
+            vec3 coarseOrigin = COMPOSITE_NOISE_TURN * p[0].xyz / 28.8;
+            vec3 middleOrigin = p[0].xyz / 5.76;
+            vec3 fineOrigin = transpose(COMPOSITE_NOISE_TURN) * p[0].xyz / 1.152;
+            coarse = mix(coarse - floor(coarseOrigin),
+                fract(coarseOrigin) + COMPOSITE_NOISE_TURN * relativePoint / 28.8, local);
+            middle = mix(middle - floor(middleOrigin),
+                fract(middleOrigin) + relativePoint / 5.76, local);
+            fine = mix(fine - floor(fineOrigin),
+                fract(fineOrigin) + transpose(COMPOSITE_NOISE_TURN) * relativePoint / 1.152, local);
+        }
+        coarse += 0.018 * flow;
         vec3 warp = vec3(textureLod(cloudNoise, coarse + vec3(0.17), 0.0).r,
             textureLod(cloudNoise, coarse + vec3(0.43, 0.11, 0.71), 0.0).r,
             textureLod(cloudNoise, coarse + vec3(0.79, 0.61, 0.29), 0.0).r) - 0.5;
-        gradient = transpose(turn) * oceanNoiseSlope(coarse + 0.035 * warp) * (0.26 * resolved.x);
+        gradient = transpose(COMPOSITE_NOISE_TURN) * oceanNoiseSlope(coarse + 0.035 * warp) * (0.26 * resolved.x);
         if (resolved.y > 0.001)
-            gradient += oceanNoiseSlope(position / 5.76 + 0.040 * flow + 0.06 * warp) * (0.18 * resolved.y);
+            gradient += oceanNoiseSlope(middle + 0.040 * flow + 0.06 * warp) * (0.18 * resolved.y);
         if (resolved.z > 0.001)
-            gradient += turn * oceanNoiseSlope(transpose(turn) * position / 1.152 +
+            gradient += COMPOSITE_NOISE_TURN * oceanNoiseSlope(fine +
                 0.085 * flow + 0.08 * warp) * (0.085 * resolved.z);
+    }
+    float nearSea = p[0].w * (1.0 - smoothstep(0.02, 0.20,
+        max(ellipsoidHeight(p[0].xyz, axes), 0.0)));
+    if (nearSea > 0.001)
+    {
+        // An isotropic noise gradient has no aligned crest rows. Translation
+        // follows the same closed noise-space orbit as the larger waves.
+        float metreWeight = nearSea * (1.0 - smoothstep(0.00018, 0.00065, footprint));
+        if (metreWeight > 0.001)
+        {
+            vec3 metre = fract(COMPOSITE_NOISE_TURN * p[0].xyz / 0.064) + COMPOSITE_NOISE_TURN * relativePoint / 0.064;
+            gradient += 0.12 * metreWeight * transpose(COMPOSITE_NOISE_TURN) * oceanNoiseSlope(metre + 0.15 * flow);
+        }
+        float rippleWeight = nearSea * (1.0 - smoothstep(0.00003, 0.00012, footprint));
+        if (rippleWeight > 0.001)
+        {
+            vec3 ripple = fract(transpose(COMPOSITE_NOISE_TURN) * p[0].xyz / 0.0128) +
+                transpose(COMPOSITE_NOISE_TURN) * relativePoint / 0.0128;
+            gradient += 0.035 * rippleWeight * COMPOSITE_NOISE_TURN * oceanNoiseSlope(ripple + 0.23 * flow);
+        }
     }
     gradient -= normal * dot(normal, gradient);
     gradient *= mix(0.45, 1.0, smoothstep(0.015, 0.25, max(dot(normal, view), 0.0)));
@@ -80,13 +121,25 @@ vec3 oceanRadiance(vec3 base, vec3 position, vec3 normal, vec3 view, vec3 sunDir
         if (intersectEllipsoid(position, reflection, axes + vec3(4.0), cloudHit) && cloudHit.y > 0.0)
         {
             vec3 reflectedPoint = position + reflection * cloudHit.y;
+            float reflectedThickness = 4.5;
+            if (p[28].w > 0.5)
+            {
+                vec3 bounds = cloudColumnBounds(reflectedPoint, axes);
+                reflectedThickness = max(bounds.g - bounds.r, 0.0);
+                if (reflectedThickness > 0.0 &&
+                    intersectEllipsoid(position, reflection, axes + vec3(bounds.b), cloudHit))
+                    reflectedPoint = position + reflection * max(cloudHit.y, 0.0);
+            }
             float reflectedFootprint = max(0.05, footprint * (1.0 + cloudHit.y / max(distance, 0.5)));
+            reflectedFootprint = max(reflectedFootprint, 1.2 * nearSea);
             float density = cloudDensity(reflectedPoint, axes, reflectedFootprint);
-            float cloudT = exp(-CLOUD_EXTINCTION * density * 4.5 / max(dot(reflection, normal), 0.20));
+            float cloudT = exp(-CLOUD_EXTINCTION * density * reflectedThickness / max(dot(reflection, normal), 0.20));
             float illumination = 0.45 + 0.55 * exp(-2.0 * density);
             vec3 cloudColor = mix(vec3(0.014, 0.018, 0.023), vec3(0.14, 0.18, 0.23), day) +
                 solarColor * (0.35 + 0.45 * towardSun * towardSun) * illumination;
-            sky = mix(sky, cloudColor, (1.0 - cloudT) * reflectedCloudWeight);
+            // A rough ocean integrates a broad reflection lobe. The cloud
+            // brightness remains, while the sharp outline loses contrast.
+            sky = mix(sky, cloudColor, (1.0 - cloudT) * reflectedCloudWeight * mix(1.0, 0.65, nearSea));
         }
     }
 
@@ -100,7 +153,7 @@ vec3 oceanRadiance(vec3 base, vec3 position, vec3 normal, vec3 view, vec3 sunDir
     }
 
     // Retain the imagery's water color, while replacing its broad, featureless material highlight.
-    float baseLuminance = dot(max(base, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    float baseLuminance = rec709Luminance(max(base, vec3(0.0)));
     // Transmission is independent of object coverage; SSR only replaces the Fresnel-weighted reflection.
     vec3 body = base / (1.0 + 12.0 * baseLuminance) * vec3(0.16, 0.44, 0.62);
     body += vec3(0.002, 0.012, 0.020) * day;

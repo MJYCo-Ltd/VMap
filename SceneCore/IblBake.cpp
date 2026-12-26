@@ -1,4 +1,5 @@
 #include "IblFormat.h"
+#include "SceneConstants.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@
 
 namespace
 {
-constexpr double Pi = 3.14159265358979323846;
+constexpr double Pi = VMapConstants::Pi;
 constexpr unsigned SourceSize = 256;
 constexpr unsigned DiffuseSamples = 1024;
 constexpr unsigned BrdfSamples = 2048;

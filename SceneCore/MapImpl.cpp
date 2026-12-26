@@ -1,3 +1,5 @@
+#include "SceneChildren.h"
+#include "ResourcePaths.h"
 #include "MapImpl.h"
 #include <Inner/IOsgSceneNode.h>
 #include "QtSceneGraph.h"
@@ -74,7 +76,7 @@ CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
 {
     Init();
     m_state.type = type;
-    m_state.imageryDir = ResolveImageryTemplate();
+    m_state.imageryDir = ResourcePaths::ImageryTemplate();
     m_state.layers.push_back({"earth-image", true});
     m_state.worldRevision = 1;
     m_spaceEnv.EnsureBackground();
@@ -144,63 +146,29 @@ MapType CMapImpl::GetMapType() const
 
 bool CMapImpl::AddSceneNode(ISceneNode* node)
 {
-    if(node == nullptr) return false;
-    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
-    {
-        osg->Init();
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        if(std::find(m_state.children.begin(), m_state.children.end(), node) != m_state.children.end())
-        {
-            return false;
-        }
-        m_state.children.push_back(node);
-    }
+    if(!SceneTree::Add(this, m_stateMutex, m_state.children, node)) return false;
     RequestRender();
     return true;
+}
+
+bool CMapImpl::ContainsSceneNode(const ISceneNode* node) const
+{
+    return SceneTree::Contains(this, m_stateMutex, m_state.children, node);
 }
 
 bool CMapImpl::RemoveSceneNode(ISceneNode* node)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        auto it = std::find(m_state.children.begin(), m_state.children.end(), node);
-        if(it == m_state.children.end())
-        {
-            return false;
-        }
-        m_state.children.erase(it);
-    }
+    if(!SceneTree::Remove(m_stateMutex, m_state.children, node)) return false;
     RequestRender();
     return true;
 }
 
-std::string CMapImpl::ResolveImageryTemplate() const
-{
-    const std::string candidates[] = {
-        GetDataPath() + "Earth\\earth-image",
-        GetDataPath() + "Earth/earth-image"
-    };
-    for(const auto& path : candidates)
-    {
-        if(QFileInfo::exists(QString::fromStdString(path + "/tms.xml")) ||
-           QFileInfo::exists(QString::fromStdString(path + "\\tms.xml")))
-        {
-            return path;
-        }
-    }
-    return candidates[0];
-}
 
 bool CMapImpl::LoadUserMap(const std::string& sFileName, bool bRef, bool)
 {
-    std::string path = sFileName;
-    if(bRef)
-    {
-        path = GetDataPath() + sFileName;
-    }
-    if(path.size() >= 6 && (path.rfind(".earth") == path.size() - 6 || path.rfind(".EARTH") == path.size() - 6))
+    if(sFileName.empty()) return false;
+    const std::string path = ResourcePaths::Resolve(sFileName, bRef ? ResourcePaths::Search::Data : ResourcePaths::Search::Direct).toStdString();
+    if(QFileInfo(QString::fromStdString(path)).suffix().compare("earth", Qt::CaseInsensitive) == 0)
     {
         return false;
     }

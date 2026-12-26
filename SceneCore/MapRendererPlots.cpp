@@ -1,4 +1,8 @@
 #include "MapRendererInternal.h"
+#include "SceneConstants.h"
+#include "FlashTiming.h"
+#include "RenderView.h"
+#include "SceneTraversal.h"
 
 using namespace MapRendererDetail;
 
@@ -25,7 +29,7 @@ public:
         size_t index = 0;
         if(screenPixel)
         {
-            const double halfFov = std::max(1.0e-4, fovY * 0.5 * 3.14159265358979323846 / 180.0);
+            const double halfFov = std::max(1.0e-4, fovY * 0.5 * VMapConstants::DegToRad);
             const double pixels = boundRadius / distance * viewportHeight / std::tan(halfFov);
             for(size_t i = 0; i < levels.size() && i + 1 < children.size(); ++i)
             {
@@ -67,14 +71,14 @@ void MapRenderer::MatchPlots()
             m_worldGroup->children.front()->getValue(kModelFlags, flags);
             m_sceneModelFlags |= flags;
         }
-        for(auto* child : m_scene->mapImpl()->Snapshot().children)
-        {
-            MatchPlotNode(child, visible);
-        }
     }
     if(m_scene->userRoot())
     {
         MatchPlotNode(m_scene->userRoot());
+    }
+    else if(m_scene->mapImpl())
+    {
+        MatchPlotNode(m_scene->mapImpl());
     }
 }
 
@@ -85,6 +89,10 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
         return;
     }
     const bool visible = ancestorsVisible && node->IsVisible();
+    struct PlotVisit;
+    SceneTree::Visit<PlotVisit> visit(node, visible);
+    if(!visit) return;
+    const auto children = SceneTree::Children(node);
     auto matchGroup = [this, visible](ISceneNode* groupNode, const std::vector<ISceneNode*>& children)
     {
         if(auto* osg = dynamic_cast<IOsgSceneNode*>(groupNode))
@@ -97,16 +105,20 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             MatchPlotNode(child, visible);
         }
     };
-    if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
+    if(dynamic_cast<CMapImpl*>(node))
     {
-        matchGroup(group, group->Children());
+        // MatchMap owns the world child; do not resynchronize its VSG group.
+        for(auto* child : children) MatchPlotNode(child, visible);
+    }
+    else if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
+    {
+        matchGroup(group, children);
     }
     else if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
     {
         const double hz = std::max(0.1f, flash->GetFlashFreq());
-        const auto tick = static_cast<long long>(QDateTime::currentMSecsSinceEpoch() * hz / 500.0);
-        const bool on = !flash->IsFlash() || (tick % 2 == 0);
-        matchGroup(flash, on ? flash->Children() : std::vector<ISceneNode*>{});
+        const bool on = !flash->IsFlash() || FlashTiming::IsOn(m_frameMonotonicSeconds, hz);
+        matchGroup(flash, on ? children : std::vector<ISceneNode*>{});
         const int state = on ? 1 : 0;
         if(m_appliedGroupState[flash] != state)
         {
@@ -149,7 +161,6 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_compileNeeded = true;
             }
             transform->matrix = vsg::scale(factor, factor, factor);
-            const auto children = scale->Children();
             if(transform->children.size() != children.size())
             {
                 transform->children.clear();
@@ -160,7 +171,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_compileNeeded = true;
             }
         }
-        for(auto* child : scale->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -189,15 +200,15 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             switcher->fovY = 30.0;
             const bool compileBefore = m_compileNeeded;
             m_compileNeeded = false;
-            SyncGroup(switcher, lod->Children(), nullptr);
-            for(auto* child : lod->Children())
+            SyncGroup(switcher, children, nullptr);
+            for(auto* child : children)
             {
                 MatchPlotNode(child, visible);
             }
             vsg::dvec3 sum;
             int count = 0;
             std::vector<vsg::dvec3> centers;
-            for(auto* child : lod->Children())
+            for(auto* child : children)
             {
                 vsg::dvec3 center;
                 if(TrackCenter(child, center))
@@ -255,9 +266,9 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 layer = created.get();
                 m_compileNeeded = true;
             }
-            SyncGroup(content, camera->Children(), nullptr);
+            SyncGroup(content, children, nullptr);
         }
-        for(auto* child : camera->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -291,7 +302,6 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             const auto pivotPos = attitude->PivotPos();
             const vsg::dvec3 pivot(pivotPos.dX, pivotPos.dY, pivotPos.dZ);
             transform->matrix = local * vsg::translate(pivot) * ToVsgMatrix(attitude->Attitude()) * vsg::translate(-pivot);
-            const auto children = attitude->Children();
             if(transform->children.size() != children.size())
             {
                 transform->children.clear();
@@ -302,7 +312,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_compileNeeded = true;
             }
         }
-        for(auto* child : attitude->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -344,7 +354,6 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                         0.0, 0.0, 0.0, 1.0);
                 }
             }
-            const auto children = screen->Children();
             if(transform->children.size() != children.size())
             {
                 transform->children.clear();
@@ -355,7 +364,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_compileNeeded = true;
             }
         }
-        for(auto* child : screen->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -382,28 +391,8 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 const bool geo = visual->PosIsGeo();
                 const auto eye = geo ? ToEcef(view.stPos) : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
                 const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
-                constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
-                vsg::dvec3 look = eye;
-                vsg::dvec3 up(0.0, 0.0, 1.0);
-                auto polar = Math::CVecMat::VecPolar((90.0 - view.fAzimuth) * kDeg2Rad, view.fElev * kDeg2Rad, distance);
-                if(!polar)
-                {
-                    polar = Math::CVector(0.0, 0.0, distance);
-                }
-                if(geo)
-                {
-                    const auto local = GeoMath::LocalToWorldMatrix(view.stPos.dX, view.stPos.dY, eye);
-                    const vsg::dvec3 offset(
-                        local[0][0] * polar.GetX() + local[1][0] * polar.GetY() + local[2][0] * polar.GetZ(),
-                        local[0][1] * polar.GetX() + local[1][1] * polar.GetY() + local[2][1] * polar.GetZ(),
-                        local[0][2] * polar.GetX() + local[1][2] * polar.GetY() + local[2][2] * polar.GetZ());
-                    look = eye + offset;
-                    up = vsg::dvec3(local[2][0], local[2][1], local[2][2]);
-                }
-                else
-                {
-                    look = eye + vsg::dvec3(polar.GetX(), polar.GetY(), polar.GetZ());
-                }
+                vsg::dvec3 look, up;
+                VisualLook(view, visual->PosIsGeo(), eye, distance, look, up);
                 auto forward = look - eye;
                 if(vsg::length(forward) < 1.0)
                 {
@@ -417,7 +406,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 }
                 right = vsg::normalize(right);
                 up = vsg::normalize(vsg::cross(right, forward));
-                const double halfH = distance * std::tan(std::max(1.0, visual->Fovy()) * 0.5 * kDeg2Rad);
+                const double halfH = distance * std::tan(std::max(1.0, visual->Fovy()) * 0.5 * VMapConstants::DegToRad);
                 const double halfW = halfH * std::max(0.1, visual->Aspect());
                 const vsg::dvec3 c0 = look - right * halfW + up * halfH;
                 const vsg::dvec3 c1 = look + right * halfW + up * halfH;
@@ -436,9 +425,9 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_appliedGroupState[visual] = signature;
                 m_compileNeeded = true;
             }
-            SyncGroup(group, visual->Children(), keep);
+            SyncGroup(group, children, keep);
         }
-        for(auto* child : visual->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -447,8 +436,8 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     {
         env->EnsureBackground();
         env->Init();
-        SyncGroup(dynamic_cast<vsg::Group*>(env->GetRealNode()), env->Children(), nullptr);
-        for(auto* child : env->Children())
+        SyncGroup(dynamic_cast<vsg::Group*>(env->GetRealNode()), children, nullptr);
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
@@ -483,33 +472,19 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             }
             if(attach)
             {
-                SyncGroup(attach, satellite->Children(), nullptr);
+                SyncGroup(attach, children, nullptr);
             }
         }
-        for(auto* child : satellite->Children())
+        for(auto* child : children)
         {
             MatchPlotNode(child, visible);
         }
     }
-    if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
+    if(dynamic_cast<CMapLocationImpl*>(node) || dynamic_cast<CMapPointImpl*>(node) ||
+       dynamic_cast<CMapLineImpl*>(node) || dynamic_cast<CMapPolygonImpl*>(node) ||
+       dynamic_cast<CMapPolygon3DImpl*>(node))
     {
-        MatchPlotNode(location->SceneNode(), visible);
-    }
-    if(auto* point = dynamic_cast<CMapPointImpl*>(node))
-    {
-        MatchPlotNode(point->DrawPoint(), visible);
-    }
-    if(auto* line = dynamic_cast<CMapLineImpl*>(node))
-    {
-        MatchPlotNode(line->DrawLine(), visible);
-    }
-    if(auto* polygon = dynamic_cast<CMapPolygonImpl*>(node))
-    {
-        MatchPlotNode(polygon->DrawPolygon(), visible);
-    }
-    if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
-    {
-        MatchPlotNode(mapPolygon3d->DrawPolygon(), visible);
+        for(auto* child : children) MatchPlotNode(child, visible);
     }
     if(auto* actual = dynamic_cast<IOsgSceneNode*>(node); actual && actual->GetRealNode())
         actual->GetRealNode()->setValue(MapModelState::kProbeVisible,visible);

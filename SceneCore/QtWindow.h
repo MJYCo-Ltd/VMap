@@ -7,6 +7,7 @@
 #include <QWidget>
 #include <QEvent>
 #include <QPointer>
+#include <atomic>
 #include <vsg/app/Window.h>
 #include <vsg/app/WindowTraits.h>
 
@@ -26,7 +27,6 @@ signals:
 
 protected:
     void exposeEvent(QExposeEvent* event) override;
-    void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -49,7 +49,7 @@ public:
     ~QtWindow() override;
 
     void SetFrameRate(int fps) override;
-    int GetFrameRate() override { return m_fps; }
+    int GetFrameRate() override { return m_fps.load(std::memory_order_relaxed); }
     IViewPort* GetMainViewPoint() override;
     IViewPort* CreateViewPoint() override;
     bool DeleteViewPoint(IViewPort*& view) override;
@@ -61,6 +61,7 @@ public:
     VsgQtWindow* vsgWindow() const { return m_window; }
     QtSceneGraph* scene() const { return m_scene; }
     QtViewPort* mainView() const { return m_mainView; }
+    void HandleQtMouse(QMouseEvent* event);
     void NotifyMouse(MouseButtonMask mask, int x, int y, int kind);
     void EnsureVsgWindow();
     vsg::ref_ptr<vsg::Window> graphicsWindow() const { return m_graphics; }
@@ -73,6 +74,7 @@ public:
 #endif
 
 private:
+    void DispatchMouse(Qt::MouseButtons buttons, Qt::MouseButton button, int x, int y, int kind);
     void ReleaseNativeSurface();
     QtSceneGraph* m_scene{};
     QPointer<VsgQtWindow> m_window;
@@ -81,7 +83,7 @@ private:
     QtViewPort* m_mainView{};
     vsg::ref_ptr<vsg::Window> m_graphics;
     ObserverList<IWindowMessageObserver> m_observers;
-    int m_fps{60};
+    std::atomic_int m_fps{60};
 #ifdef _WIN32
     void* m_hwnd{};
     void* m_oldProc{};

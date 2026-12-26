@@ -1,5 +1,9 @@
 #include "MapRendererInternal.h"
+#include "SceneConstants.h"
+#include "FlashTiming.h"
+#include "RenderView.h"
 #include "MapRendererText.h"
+#include <cstdio>
 
 using namespace MapRendererDetail;
 
@@ -30,6 +34,7 @@ public:
 
 MapRenderer::MapRenderer(QtSceneGraph* scene):
     m_scene(scene),
+    m_testCamera(qEnvironmentVariable("VMAP_TEST_CAMERA") == "1"),
     m_textCache(std::make_unique<TextCache>())
 {
 }
@@ -54,7 +59,9 @@ bool MapRenderer::Setup(vsg::ref_ptr<vsg::Window> window)
     m_hudRoot->addChild(m_labelRoot);
     m_skyRoot = EyeLockedSky::create();
     m_skyTransform = vsg::MatrixTransform::create();
-    m_skyRoot->addChild(m_skyTransform);
+    m_deepSkyDraw = vsg::Switch::create();
+    m_deepSkyDraw->addChild(true, m_skyTransform);
+    m_skyRoot->addChild(m_deepSkyDraw);
     auto colorOnly = vsg::Switch::create();
     colorOnly->addChild(kColorOnlyMask, m_skyRoot);
     m_sceneRoot->addChild(colorOnly);
@@ -78,6 +85,8 @@ bool MapRenderer::Setup(vsg::ref_ptr<vsg::Window> window)
     m_fillDraw->addChild(false, m_groundFill);
     m_sceneRoot->addChild(m_fillDraw);
     m_planetRoot = vsg::Group::create();
+    m_deepPlanetDraw = vsg::Switch::create();
+    m_planetRoot->addChild(m_deepPlanetDraw);
     m_flatRoot = vsg::Group::create();
     colorOnly->addChild(kColorOnlyMask, m_planetRoot);
     m_sceneRoot->addChild(m_flatRoot);
@@ -118,6 +127,7 @@ bool MapRenderer::TakeWorldInitRequest()
 
 void MapRenderer::Match()
 {
+    m_frameMonotonicSeconds = FlashTiming::MonotonicSeconds();
     m_sceneModelFlags = 0;
     m_atmosphereEnabled = false;
     m_sunVisible = false;
@@ -138,26 +148,7 @@ void MapRenderer::Match()
         MatchPlots();
         if(m_scene->userRoot())
         {
-            double nearest = 1.0e30;
-            double farthest = 0.0;
-            MatchCameraClip(m_scene->userRoot(), nearest, farthest);
-            if(nearest < 1.0e29 && m_camera)
-            {
-                if(auto* perspective = dynamic_cast<vsg::Perspective*>(m_camera->projectionMatrix.get()))
-                {
-                    perspective->nearDistance = std::min(perspective->nearDistance, std::max(1.0, nearest * 0.5));
-                    perspective->farDistance = std::max(perspective->farDistance, farthest * 1.5);
-                }
-            }
             MatchAlwaysOnTop(m_scene->userRoot(), false);
-        }
-        if(m_scene->mapImpl())
-        {
-            const bool mapOnTop = m_scene->mapImpl()->IsAlwasOnTop();
-            for(auto* child : m_scene->mapImpl()->Snapshot().children)
-            {
-                MatchAlwaysOnTop(child, mapOnTop);
-            }
         }
         SyncAlwaysOnTopOverlay();
         if(m_scene->userRoot())
@@ -174,14 +165,7 @@ void MapRenderer::Match()
     m_hudTextDirty |= (textReady & TextCache::Hud) != 0;
     m_labelTextDirty |= (textReady & TextCache::Labels) != 0;
     MatchHud();
-    MatchScreenLabels();
     m_textCache->Trim();
-    // Native-globe fallback uses Trackball rather than MapControl, so it has no
-    // post-event UpdateViewDependent call in QtRender. Keep its switch in sync too.
-    if(!m_worldNode)
-    {
-        UpdateLocalTerrain();
-    }
 }
 
 void MapRenderer::MatchScene()
@@ -317,7 +301,7 @@ void MapRenderer::LookAt(const SceneViewPoint& point, bool map2d)
     const vsg::dvec3 east(local[0][0], local[0][1], local[0][2]);
     const vsg::dvec3 north(local[1][0], local[1][1], local[1][2]);
     const vsg::dvec3 up(local[2][0], local[2][1], local[2][2]);
-    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    constexpr double kDeg2Rad = VMapConstants::DegToRad;
     const double elev = map2d ? 90.0 : std::clamp(static_cast<double>(point.fElev), -89.9, 90.0);
     const double az = static_cast<double>(point.fAzimuth) * kDeg2Rad;
     const double distance = std::max(1.0, static_cast<double>(point.fDistance));
@@ -334,6 +318,114 @@ void MapRenderer::LookAt(const SceneViewPoint& point, bool map2d)
     lookAt->up = elev > 89.0 ? heading : up;
 }
 
+bool MapRenderer::ConstrainCamera()
+{
+    m_cameraTerrainAdjusted=false;
+    if(!m_camera || !m_camera->viewMatrix)
+    {
+        return false;
+    }
+    bool constrained = false;
+    auto perspective = m_camera->projectionMatrix.cast<vsg::Perspective>();
+    const bool groundEnabled = perspective && m_defaultEarthVisible && m_appliedType == MAP_3D;
+    double longitude = 0.0, latitude = 0.0, rawHeight = 0.0, ground = 0.0, eyeHeight = 0.0;
+    if(groundEnabled)
+    {
+        auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>();
+        if(!lookAt)
+        {
+            lookAt = vsg::LookAt::create();
+            lookAt->set(m_camera->viewMatrix->inverse());
+            m_camera->viewMatrix = lookAt;
+        }
+        const auto finite = [](const vsg::dvec3& value)
+        {
+            return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+        };
+        if(!finite(lookAt->eye) || !finite(lookAt->center) || !finite(lookAt->up)
+            || vsg::length2(lookAt->center - lookAt->eye) < 1.0e-16
+            || vsg::length2(vsg::cross(lookAt->center - lookAt->eye, lookAt->up)) < 1.0e-16)
+        {
+            lookAt->eye = m_lastCameraEye;
+            lookAt->center = m_lastCameraCenter;
+            lookAt->up = m_lastCameraUp;
+            constrained = true;
+        }
+        // Select the same patch that will be drawn before querying its triangles.
+        // This path also runs for Trackball when Cesium world creation failed.
+        const auto eyeBeforeTerrain=lookAt->eye;
+        UpdateLocalTerrain();
+        // A completed terrain patch can remove an earlier conservative lift.
+        // The manipulator must retain that corrected visible pose as well.
+        m_cameraTerrainAdjusted=lookAt->eye!=eyeBeforeTerrain;
+        constrained=constrained || m_cameraTerrainAdjusted;
+        if(vsg::length2(lookAt->eye) > 1.0)
+        {
+            GeoMath::EcefToGeodetic(lookAt->eye, longitude, latitude, rawHeight);
+        }
+        else
+        {
+            // Geodetic coordinates are undefined at the Earth centre. Use the
+            // current focus to choose a surface normal for a safe recovery.
+            double focusHeight = 0.0;
+            GeoMath::EcefToGeodetic(lookAt->center, longitude, latitude, focusHeight);
+            rawHeight = -GeoMath::SemiMajorAxis();
+        }
+        // Above the whole terrain envelope, the original 100 m near plane is
+        // already safe. Avoid sampling or preparing terrain for distant views.
+        if(rawHeight < 35000.0)
+        {
+            ground = GroundHeightAt(longitude, latitude);
+        }
+        eyeHeight = rawHeight;
+        if(rawHeight < ground + 2.0)
+        {
+            const auto lifted = GeoMath::GeodeticToEcef(longitude, latitude, ground + 2.0001);
+            const auto displacement = lifted - lookAt->eye;
+            lookAt->eye = lifted;
+            // vsgCs stores eye + unit forward as the centre. Moving both points
+            // preserves heading, pitch and up, including a nearly level view.
+            lookAt->center += displacement;
+            constrained = true;
+            GeoMath::EcefToGeodetic(lookAt->eye, longitude, latitude, eyeHeight);
+        }
+        perspective->nearDistance = std::clamp((eyeHeight - ground) * 0.25, 0.1, 100.0);
+        m_lastCameraEye = lookAt->eye;
+        m_lastCameraCenter = lookAt->center;
+        m_lastCameraUp = lookAt->up;
+    }
+    else
+    {
+        UpdateLocalTerrain();
+        if(perspective && m_groundNearActive)
+        {
+            perspective->nearDistance = 100.0;
+        }
+    }
+    m_groundNearActive = groundEnabled;
+    // CameraGroup limits are evaluated with the final eye position and can
+    // retain an even closer near plane. The far plane is never shortened.
+    if(perspective && m_scene && m_scene->userRoot())
+    {
+        double nearest = 1.0e30, farthest = 0.0;
+        MatchCameraClip(m_scene->userRoot(), nearest, farthest);
+        if(nearest < 1.0e29)
+        {
+            perspective->nearDistance = std::min(perspective->nearDistance, std::max(1.0, nearest * 0.5));
+            perspective->farDistance = std::max(perspective->farDistance, farthest * 1.5);
+        }
+    }
+    SyncSkyCamera();
+    UpdateDeepSkyVisibility();
+    MatchScreenLabels();
+    if(m_testCamera && groundEnabled)
+    {
+        std::fprintf(stderr, "Camera ground: lon %.12g lat %.12g raw %.12g ground %.12g eye %.12g near %.12g\n",
+            longitude, latitude, rawHeight, ground, eyeHeight, perspective->nearDistance);
+    }
+    return constrained;
+}
+
 double MapRenderer::MetersPerPixel(const vsg::dvec3& ecef) const
 {
     const double height = std::max(1, m_appliedHeight);
@@ -347,7 +439,7 @@ double MapRenderer::MetersPerPixel(const vsg::dvec3& ecef) const
     }
     if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
     {
-        constexpr double kTanHalfFov = 0.2679491924311228;
+        constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
         return vsg::length(lookAt->eye - ecef) * 2.0 * kTanHalfFov / height;
     }
     return 1.0;
@@ -359,7 +451,6 @@ void MapRenderer::UpdateViewDependent(double distance)
     {
         return;
     }
-    UpdateLocalTerrain();
     if(distance <= 0.0)
     {
         if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
@@ -370,7 +461,7 @@ void MapRenderer::UpdateViewDependent(double distance)
     distance = std::max(1.0, distance);
     if(auto ortho = m_camera->projectionMatrix.cast<vsg::Orthographic>())
     {
-        constexpr double kTanHalfFov = 0.2679491924311228;
+        constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
         const double aspect = static_cast<double>(std::max(1, m_appliedWidth)) / std::max(1, m_appliedHeight);
         const double halfH = distance * kTanHalfFov;
         ortho->left = -halfH * aspect;
@@ -381,34 +472,11 @@ void MapRenderer::UpdateViewDependent(double distance)
         ortho->farDistance = distance + 4.0 * GeoMath::SemiMajorAxis();
     }
 
+    const auto billboardLookAt = m_camera ? m_camera->viewMatrix.cast<vsg::LookAt>() : vsg::ref_ptr<vsg::LookAt>{};
     for(auto& [node, sized] : m_screenSized)
     {
         const double radius = sized.pixels * MetersPerPixel(sized.ecef);
-        vsg::dmat4 billboard;
-        if(m_camera)
-        {
-            if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
-            {
-                auto zAxis = lookAt->eye - sized.ecef;
-                if(vsg::length(zAxis) < 1.0e-6)
-                {
-                    zAxis = vsg::dvec3(0.0, 0.0, 1.0);
-                }
-                zAxis = vsg::normalize(zAxis);
-                auto xAxis = vsg::cross(lookAt->up, zAxis);
-                if(vsg::length(xAxis) < 1.0e-6)
-                {
-                    xAxis = vsg::dvec3(1.0, 0.0, 0.0);
-                }
-                xAxis = vsg::normalize(xAxis);
-                const auto yAxis = vsg::normalize(vsg::cross(zAxis, xAxis));
-                billboard = vsg::dmat4(
-                    xAxis.x, xAxis.y, xAxis.z, 0.0,
-                    yAxis.x, yAxis.y, yAxis.z, 0.0,
-                    zAxis.x, zAxis.y, zAxis.z, 0.0,
-                    0.0, 0.0, 0.0, 1.0);
-            }
-        }
+        const auto billboard = BillboardMatrix(billboardLookAt.get(), sized.ecef);
         sized.transform->matrix = vsg::translate(sized.ecef) * billboard * vsg::scale(radius, radius, radius);
     }
     for(auto& sized : m_planetStars)
@@ -418,32 +486,11 @@ void MapRenderer::UpdateViewDependent(double distance)
             continue;
         }
         const double radius = sized.pixels * MetersPerPixel(sized.ecef);
-        vsg::dmat4 billboard;
-        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
-        {
-            auto zAxis = lookAt->eye - sized.ecef;
-            if(vsg::length(zAxis) < 1.0e-6)
-            {
-                zAxis = vsg::dvec3(0.0, 0.0, 1.0);
-            }
-            zAxis = vsg::normalize(zAxis);
-            auto xAxis = vsg::cross(lookAt->up, zAxis);
-            if(vsg::length(xAxis) < 1.0e-6)
-            {
-                xAxis = vsg::dvec3(1.0, 0.0, 0.0);
-            }
-            xAxis = vsg::normalize(xAxis);
-            const auto yAxis = vsg::normalize(vsg::cross(zAxis, xAxis));
-            billboard = vsg::dmat4(
-                xAxis.x, xAxis.y, xAxis.z, 0.0,
-                yAxis.x, yAxis.y, yAxis.z, 0.0,
-                zAxis.x, zAxis.y, zAxis.z, 0.0,
-                0.0, 0.0, 0.0, 1.0);
-        }
+        const auto billboard = BillboardMatrix(billboardLookAt.get(), sized.ecef);
         sized.transform->matrix = vsg::translate(sized.ecef) * billboard * vsg::scale(radius, radius, radius);
     }
 
-    constexpr double kTanHalfFov = 0.2679491924311228;
+    constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
     const double centerMeters = distance * 2.0 * kTanHalfFov / std::max(1, m_appliedHeight);
     const int bucket = static_cast<int>(std::floor(std::log2(centerMeters) * 2.0));
     if(bucket != m_lineBucket)

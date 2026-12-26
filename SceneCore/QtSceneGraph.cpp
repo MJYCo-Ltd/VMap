@@ -4,15 +4,12 @@
 #include "MapImpl.h"
 #include "PlotNodes.h"
 #include "Tool.h"
-#include "ResourceLod.h"
 #include "SceneGroupImpl.h"
 #include <ISceneCore.h>
 
 QtSceneGraph::QtSceneGraph(SceneGraphType type):
     ISceneGraph(type)
 {
-    m_loader = new CResourceLod;
-    m_loader->InitPath(GetDataPath());
     m_userRoot = new CSceneGroupImpl(this);
     m_plotImpl = new CPlot(this);
     m_toolImpl = new CTool(this);
@@ -40,7 +37,6 @@ QtSceneGraph::~QtSceneGraph()
     delete m_map;
     Relase();
     delete m_userRoot;
-    delete m_loader;
 }
 
 IWindow* QtSceneGraph::GetMainWindow()

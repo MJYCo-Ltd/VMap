@@ -1,3 +1,4 @@
+#include <Inner/GisInitialization.h>
 #include <SceneGraph/ISceneGraph.h>
 #include <Plot/IPlot.h>
 #include <ExternShape/MapCircle.h>
@@ -5,18 +6,6 @@
 #include <VersionMathCommon.h>
 #include <GisMath/GisMath.h>
 
-namespace
-{
-void EnsureGis()
-{
-    static bool ready = false;
-    if(!ready)
-    {
-        GisMath::InitGis(GisMath::WGS_84);
-        ready = true;
-    }
-}
-}
 
 CMapCircle::CMapCircle(ISceneGraph* pSceneGraph)
 {
@@ -70,7 +59,7 @@ void CMapCircle::UpdateNode()
     {
         return;
     }
-    EnsureGis();
+    VMapGis::EnsureWgs84();
     const double offset = D2PI / m_nFineness;
     ScenePos pos;
     std::vector<ScenePos> points;

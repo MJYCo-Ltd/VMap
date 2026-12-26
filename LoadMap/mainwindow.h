@@ -11,6 +11,7 @@
 #include <memory>
 
 class ISceneGraph;
+class QTimer;
 struct IMapMessageObserver;
 struct PickMessage;
 struct LoadMapHudObserver;
@@ -28,6 +29,7 @@ private slots:
 
 private:
     ISceneGraph* m_scene{};
+    QTimer* m_orbitTimer{};
     QLabel* m_status{};
     std::unique_ptr<IMapMessageObserver> m_observer;
     std::unique_ptr<PickMessage> m_pickObserver;

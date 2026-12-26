@@ -1,10 +1,13 @@
 #include "QtRender.h"
+#include <Detail/UtcTime.h>
+#include "SceneConstants.h"
 #include "QtSceneGraph.h"
 #include "QtWindow.h"
 #include "QtViewPort.h"
 #include "MapImpl.h"
 #include "MapRenderer.h"
 #include "HdrPass.h"
+#include "EarthSurface.h"
 #include "GeoMath.h"
 #include "WinCapture.h"
 
@@ -105,6 +108,19 @@ private:
 };
 }
 
+namespace
+{
+void InitializeWorld(vsgCs::WorldNode& world, vsg::ref_ptr<vsg::Viewer> viewer)
+{
+    world.initialize(viewer);
+    for(const auto& node : world.tilesetNodes())
+    {
+        if(auto* tilesetNode = dynamic_cast<vsgCs::TilesetNode*>(node.get()))
+            tilesetNode->updateViews(viewer);
+    }
+}
+}
+
 QtRender::QtRender(QtSceneGraph* scene):
     m_scene(scene)
 {
@@ -149,11 +165,6 @@ void QtRender::UpdateRender()
     m_queue.Dispatch();
 }
 
-void QtRender::RequestRender()
-{
-    m_syncRequested.store(true);
-}
-
 bool QtRender::IsRenderThread() const
 {
     return m_renderThreadId != std::thread::id{} && std::this_thread::get_id() == m_renderThreadId;
@@ -178,12 +189,6 @@ bool QtRender::DrainEvents(vsg::UIEvents& events)
     }
     events.splice(events.end(), m_pendingEvents);
     return true;
-}
-
-void QtRender::RequestResize(int width, int height)
-{
-    m_pendingWidth.store(std::max(1, width));
-    m_pendingHeight.store(std::max(1, height));
 }
 
 CameraSnapshot QtRender::cameraSnapshot() const
@@ -222,6 +227,7 @@ bool QtRender::SetupViewer()
         env->options->paths.insert(env->options->paths.end(), extraPaths.begin(), extraPaths.end());
     }
     env->initializeFromWindow(window, env->options);
+    PrepareEarthSurfaceShaders();
 
     m_viewer = QtViewer::create(this);
     m_viewer->addWindow(window);
@@ -284,21 +290,14 @@ bool QtRender::SetupViewer()
     m_viewer->assignRecordAndSubmitTaskAndPresentation({commandGraph});
     // Align the native extent before Match initializes cameras and map views;
     // the first compile below includes any HDR targets rebuilt by this call.
-    ApplyPendingResize();
+    SyncSurfaceSize();
     m_mapRenderer->Match();
 
     if(m_mapRenderer->TakeWorldInitRequest())
     {
         if(auto world = m_mapRenderer->worldNode())
         {
-            world->initialize(m_viewer);
-            for(const auto& node : world->tilesetNodes())
-            {
-                if(auto* tilesetNode = dynamic_cast<vsgCs::TilesetNode*>(node.get()))
-                {
-                    tilesetNode->updateViews(m_viewer);
-                }
-            }
+            InitializeWorld(*world, m_viewer);
         }
     }
     m_mapRenderer->PrepareLightingCompile();
@@ -312,6 +311,16 @@ bool QtRender::SetupViewer()
     }
     m_mapRenderer->Match();
     SyncManipulatorToView();
+    if(m_manipulator)
+    {
+        m_manipulator->RefreshCamera();
+    }
+    const bool cameraConstrained = m_mapRenderer->ConstrainCamera();
+    if(m_manipulator)
+    {
+        m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->m_cameraTerrainAdjusted);
+    }
+    m_mapRenderer->UpdateViewDependent(m_manipulator ? m_manipulator->Distance() : 0.0);
     m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
     const bool hdrNeedsCompile = m_hdrPass && m_hdrPass->Update(*m_mapRenderer);
     if(m_mapRenderer->TakeCompileRequest() || hdrNeedsCompile)
@@ -425,10 +434,8 @@ void QtRender::SyncRenderArea(uint32_t width, uint32_t height)
     apply(m_hudGraph);
 }
 
-void QtRender::ApplyPendingResize()
+void QtRender::SyncSurfaceSize()
 {
-    m_pendingWidth.exchange(0);
-    m_pendingHeight.exchange(0);
     if(!m_scene || !m_scene->mainQtWindow())
     {
         return;
@@ -481,16 +488,9 @@ void QtRender::SyncManipulatorToView()
     }
     const bool map2d = m_scene->mapImpl() && m_scene->mapImpl()->GetMapType() == MAP_2D;
     const auto& point = view.viewPoint;
-    if(m_manipulator)
-    {
-        const auto center = GeoMath::GeodeticToEcef(point.stPos.dX, point.stPos.dY, point.stPos.dZ);
-        m_manipulator->ApplyViewPoint(center, std::max(1.0, static_cast<double>(point.fDistance)),
-                                      point.fAzimuth, point.fElev, map2d);
-    }
-    else if(m_mapRenderer)
-    {
-        m_mapRenderer->LookAt(point, map2d);
-    }
+    const auto center = GeoMath::GeodeticToEcef(point.stPos.dX, point.stPos.dY, point.stPos.dZ);
+    m_manipulator->ApplyViewPoint(center, std::max(1.0, static_cast<double>(point.fDistance)),
+                                  point.fAzimuth, point.fElev, map2d);
     m_appliedHomeRevision = view.homeRevision;
 }
 
@@ -538,6 +538,8 @@ void QtRender::MatchViewControl()
     const auto state = map->Snapshot();
     const bool map2d = state.type == MAP_2D;
     m_manipulator->SetMode(map2d, state.lockView);
+    const auto* mainWindow = m_scene->mainQtWindow();
+    m_manipulator->SetTracking(mainWindow && mainWindow->mainView() && mainWindow->mainView()->GetTrackNode());
     if(!state.selfRotate || map2d)
     {
         m_rotateMjd = 0.0;
@@ -546,11 +548,11 @@ void QtRender::MatchViewControl()
     const double simulation = map->getSimulationTime();
     const double mjd = simulation > 1.0
         ? simulation
-        : 40587.0 + static_cast<double>(QDateTime::currentMSecsSinceEpoch()) / 86400000.0;
+        : VMap::Detail::ToMjd(QDateTime::currentMSecsSinceEpoch());
     if(m_rotateMjd > 0.0)
     {
         constexpr double kEarthTurnsPerDay = 1.00273781191135448;
-        const double delta = 2.0 * 3.14159265358979323846 * kEarthTurnsPerDay * (mjd - m_rotateMjd);
+        const double delta = 2.0 * VMapConstants::Pi * kEarthTurnsPerDay * (mjd - m_rotateMjd);
         m_manipulator->RotateAboutEarthAxis(-delta);
     }
     m_rotateMjd = mjd;
@@ -636,7 +638,7 @@ void QtRender::Frame()
     {
         return;
     }
-    ApplyPendingResize();
+    SyncSurfaceSize();
     UpdateRender();
     if(m_mapRenderer)
     {
@@ -646,27 +648,28 @@ void QtRender::Frame()
     {
         if(auto world = m_mapRenderer->worldNode())
         {
-            world->initialize(m_viewer);
-            for(const auto& node : world->tilesetNodes())
-            {
-                if(auto* tilesetNode = dynamic_cast<vsgCs::TilesetNode*>(node.get()))
-                {
-                    tilesetNode->updateViews(m_viewer);
-                }
-            }
+            InitializeWorld(*world, m_viewer);
             m_mapRenderer->PrepareLightingCompile();
             m_viewer->compile();
         }
     }
     EnsureManipulator();
     SyncManipulatorToView();
-    m_syncRequested.store(false);
     MatchViewControl();
     m_viewer->handleEvents();
     ApplyTrackNode();
-    if(m_mapRenderer && m_manipulator)
+    if(m_manipulator)
     {
-        m_mapRenderer->UpdateViewDependent(m_manipulator->Distance());
+        m_manipulator->RefreshCamera();
+    }
+    if(m_mapRenderer)
+    {
+        const bool cameraConstrained = m_mapRenderer->ConstrainCamera();
+        if(m_manipulator)
+        {
+            m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->m_cameraTerrainAdjusted);
+        }
+        m_mapRenderer->UpdateViewDependent(m_manipulator ? m_manipulator->Distance() : 0.0);
     }
     if(m_mapRenderer && m_mapRenderer->TakeCompileRequest())
     {
@@ -687,6 +690,7 @@ void QtRender::Frame()
     PublishCameraSnapshot();
     m_viewer->recordAndSubmit();
     m_viewer->present();
+    if(m_hdrPass) m_hdrPass->OnPresented();
     if(m_mapRenderer)
     {
         if(m_viewer)

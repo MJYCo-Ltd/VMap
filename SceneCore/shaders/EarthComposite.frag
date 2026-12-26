@@ -8,7 +8,7 @@ layout(set = 0, binding = 0) uniform sampler2D sceneHdr;
 layout(set = 0, binding = 1) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 2, std140) uniform CompositeParameters
 {
-    vec4 p[28];
+    vec4 p[30];
 };
 layout(set = 0, binding = 3) uniform sampler2D cityLights;
 layout(set = 0, binding = 4) uniform sampler3D cloudNoise;
@@ -18,6 +18,12 @@ layout(set = 0, binding = 7, std430) readonly buffer RayGeometry { vec4 rayGeome
 layout(set = 0, binding = 8, std430) readonly buffer RayInstances { vec4 rayInstances[]; };
 layout(set = 0, binding = 9, std430) readonly buffer RayGeometryPage1 { vec4 rayGeometryPage1[]; };
 layout(set = 0, binding = 10, std430) readonly buffer RayInstancesPage1 { vec4 rayInstancesPage1[]; };
+layout(set = 0, binding = 11) uniform sampler2D cloudWeather;
+layout(set = 0, binding = 12) uniform sampler2D gfsCloudCover;
+layout(set = 0, binding = 13) uniform sampler2D gfsWaterWind;
+layout(set = 0, binding = 14) uniform sampler2D gfsUpperWind;
+layout(set = 0, binding = 15) uniform sampler2D gfsCloudEnvelope;
+layout(set = 0, binding = 16) uniform sampler3D gfsCloudProfile;
 
 const float PI = 3.14159265359;
 const float SUN_RADIUS = 0.00465047;
@@ -51,6 +57,7 @@ vec4 nearestScene(vec2 sampleUv)
 
 vec4 screenReflection(vec3 point, vec3 normal, float footprint, float roughness);
 
+#include "EarthCompositeCommon.glsl"
 #include "EarthCompositeAtmosphere.glsl"
 #include "EarthCompositeOcean.glsl"
 #include "EarthCompositeGeometry.glsl"
@@ -82,7 +89,7 @@ void main()
     float depth = texture(sceneDepth, uv).r;
     float sceneDistance = 1e20;
     if (depth > 0.0)
-        sceneDistance = p[5].w / max(depth + p[5].z, 1e-10) /
+        sceneDistance = linearSceneDepth(depth) /
             max(dot(direction, forward), 1e-5);
 
     vec2 groundRoots;
@@ -107,6 +114,16 @@ void main()
     float surfaceFootprint = max(footprintX, footprintY);
     float narrowFootprint = min(footprintX, footprintY);
     float oceanFootprint = 1.20 * sqrt(max(narrowFootprint * min(surfaceFootprint, 16.0 * narrowFootprint), 1e-8));
+    // The ECEF sum quantizes sub-metre sea hits. Filter close waves with the
+    // same camera-relative position used by their coordinates and reflections.
+    float relativeFootprintX = length(dFdx(relativePosition));
+    float relativeFootprintY = length(dFdy(relativePosition));
+    float relativeWide = max(relativeFootprintX, relativeFootprintY);
+    float relativeNarrow = min(relativeFootprintX, relativeFootprintY);
+    float nearWater = p[0].w * (1.0 - smoothstep(0.05, 0.50,
+        max(ellipsoidHeight(origin, axes), 0.0)));
+    oceanFootprint = mix(oceanFootprint, 1.20 * sqrt(max(relativeNarrow *
+        min(relativeWide, 16.0 * relativeNarrow), 1e-12)), nearWater);
     float rayCone = 2.0 * max(abs(p[1].w) * p[7].z, abs(p[2].w) * p[7].w);
     bool earthSurface = !modelSurface && depth > 0.0 && surfaceHeight >= -0.8 && surfaceHeight <= 10.5;
     float materialPeak = max(scene.r, max(scene.g, scene.b));
@@ -148,7 +165,7 @@ void main()
         float nearFade = 1.0 - smoothstep(18.0, 50.0, sceneDistance);
         if (localDay > 0.001 && luminousMark < 0.999 && geometryFootprint < 0.08)
         {
-            float luminance = dot(max(scene.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float luminance = rec709Luminance(max(scene.rgb, vec3(0.0)));
             float visibility = contactVisibility(relativePosition, geometryNormal, sunDirection, geometryFootprint);
             float lit = smoothstep(0.015, 0.20, luminance);
             float contactStrength = 0.30 * nearFade * localDay * lit * (1.0 - luminousMark);
@@ -188,7 +205,7 @@ void main()
         }
         // Night adaptation scales existing surface light; zero light remains black.
         float night = 1.0 - smoothstep(-0.20, 0.08, sunElevation);
-        float luminance = dot(max(scene.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) *
+        float luminance = rec709Luminance(max(scene.rgb, vec3(0.0))) *
             max(p[4].w, 0.0);
         // Cubic taper keeps the luminance response monotonic and leaves bright markings intact.
         float shadows = max(1.0 - luminance / 0.16, 0.0);
@@ -233,6 +250,7 @@ void main()
         axes + vec3(ATMOSPHERE_HEIGHT), atmosphereRoots);
     float start = max(atmosphereRoots.x, 0.0);
     float end = min(atmosphereRoots.y, min(sceneDistance, groundDistance));
+    float lowDay = groundDaylight(axes, sunDirection);
     if (p[0].w > 0.5 && atmosphereHit && end > start)
     {
         float cosine = clamp(dot(direction, sunDirection), -1.0, 1.0);
@@ -256,12 +274,14 @@ void main()
             float height = max(ellipsoidHeight(position, axes), 0.0);
             float fade = 1.0 - smoothstep(70.0, ATMOSPHERE_HEIGHT, height);
             float densityR = exp(-height / RAYLEIGH_HEIGHT) * fade;
-            float densityM = exp(-height / MIE_HEIGHT) * fade;
+            float densityM = exp(-height / MIE_HEIGHT) * fade * mix(1.0, 0.45, lowDay);
             float ozoneDensity = max(1.0 - abs(height - 25.0) / 15.0, 0.0);
             vec3 extinction = RAYLEIGH * densityR + MIE_EXTINCTION * densityM + OZONE_ABSORPTION * ozoneDensity;
             vec3 stepTransmittance = exp(-extinction * stepLength);
             vec3 integral = (vec3(1.0) - stepTransmittance) / max(extinction, vec3(1e-8));
-            vec3 source = (RAYLEIGH * densityR * rayleighPhase +
+            // Clear low-altitude daylight includes the diffuse blue sky from
+            // repeated molecular scattering. Keep the orbital and dusk paths.
+            vec3 source = (RAYLEIGH * densityR * (rayleighPhase + 0.085 * lowDay) +
                 MIE_SCATTERING * densityM * miePhase) * SOLAR_IRRADIANCE;
             float cloudOcclusion = mix(1.0, clouds.a,
                 smoothstep(cloudRange.x, max(cloudRange.y, cloudRange.x + 1e-4), distance));

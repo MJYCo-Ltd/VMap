@@ -1,4 +1,5 @@
 #include "ExtraNodes.h"
+#include <Inner/PointSequence.h>
 #include <algorithm>
 
 CImageImpl::CImageImpl(ISceneGraph* scene):
@@ -127,102 +128,25 @@ CPolygon3DImpl::CPolygon3DImpl(ISceneGraph* scene):
 }
 
 void CPolygon3DImpl::AddPoint(int index, const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        if(index < 0 || index > static_cast<int>(m_points.size()))
-        {
-            m_points.push_back(pos);
-        }
-        else
-        {
-            m_points.insert(m_points.begin() + index, pos);
-        }
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(index, pos); }
 void CPolygon3DImpl::AddPoint(const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.push_back(pos);
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Add(-1, pos); }
 bool CPolygon3DImpl::RemovePoint(int index)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        if(index < 0 || index >= static_cast<int>(m_points.size()))
-        {
-            return false;
-        }
-        m_points.erase(m_points.begin() + index);
-    }
-    Touch();
-    return true;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Remove(index); }
 bool CPolygon3DImpl::UpdatePoint(int index, const ScenePos& pos)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        if(index < 0 || index >= static_cast<int>(m_points.size()))
-        {
-            return false;
-        }
-        m_points[static_cast<size_t>(index)] = pos;
-    }
-    Touch();
-    return true;
-}
-
+{ return PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Update(index, pos); }
 void CPolygon3DImpl::SetMultPos(const std::vector<ScenePos>& positions)
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points = positions;
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Set(positions); }
 std::vector<ScenePos> CPolygon3DImpl::GetMulPos() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_points;
-}
-
+{ return PointSequence::Snapshot(m_points, m_plotMutex); }
 int CPolygon3DImpl::GetCount() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return static_cast<int>(m_points.size());
-}
-
+{ return PointSequence::Count(m_points, m_plotMutex); }
 ScenePos CPolygon3DImpl::GetPoint(int index) const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    if(index < 0 || index >= static_cast<int>(m_points.size()))
-    {
-        return {};
-    }
-    return m_points[static_cast<size_t>(index)];
-}
-
+{ return PointSequence::Read(m_points, m_plotMutex, index); }
 void CPolygon3DImpl::Clear()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        m_points.clear();
-    }
-    Touch();
-}
-
+{ PointSequence::Operations(m_points, m_plotMutex, [this]{ Touch(); }).Clear(); }
 void CPolygon3DImpl::NeedUpdate()
-{
-    Touch();
-}
+{ Touch(); }
 
 CMapPolygon3DImpl::CMapPolygon3DImpl(ISceneGraph* scene):
     IMapPolygon3D(scene),

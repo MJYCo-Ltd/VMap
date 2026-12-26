@@ -2,6 +2,8 @@
 #include "ModelIbl.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <QTextStream>
+#include <cmath>
 #include <iostream>
 
 namespace
@@ -57,6 +59,147 @@ bool Check(bool condition, const char* description)
     return condition;
 }
 
+bool CheckConversion()
+{
+    struct Environment
+    {
+        bool set = qEnvironmentVariableIsSet("VMAP_OSGCONV");
+        QByteArray value = qgetenv("VMAP_OSGCONV");
+        ~Environment()
+        {
+            if(set) qputenv("VMAP_OSGCONV", value);
+            else qunsetenv("VMAP_OSGCONV");
+        }
+    } environment;
+    const QString realTool = QString::fromLocal8Bit(environment.value);
+    QTemporaryDir directory;
+    if(!Check(directory.isValid(), "conversion temporary directory")) return false;
+    const QString root = directory.path();
+    const QString bundled = directory.filePath("osgconv.exe");
+    const QString tools = directory.filePath("tools/osgconv.exe");
+    const QString external = directory.filePath("external tool/osgconv.exe");
+    if(!Check(QDir().mkpath(QFileInfo(tools).absolutePath()) &&
+        QDir().mkpath(QFileInfo(external).absolutePath()), "tool fixture directories")) return false;
+    qunsetenv("VMAP_OSGCONV");
+    if(!Check(ModelSupport::FindOsgConv(root).isEmpty(), "no tool without PATH fallback")) return false;
+    const QString source = directory.filePath("source model.osgt");
+    const QString dest = directory.filePath("output model.obj");
+    if(!Check(Save(source, "unused") && !ModelSupport::ConvertModelWithOsgConv(source, dest, root) &&
+        !QFileInfo::exists(dest), "conversion without tool fails without output")) return false;
+    for(const QString& invalid : QStringList{"osgconv.exe", "tools/osgconv.exe", "C:osgconv.exe",
+        directory.filePath("missing.exe"), root})
+    {
+        qputenv("VMAP_OSGCONV", invalid.toLocal8Bit());
+        if(!Check(ModelSupport::FindOsgConv(root).isEmpty(), "reject relative, missing and directory tool paths")) return false;
+    }
+    // Empty executable fixtures test only discovery; they are never launched.
+    for(const auto& fixture : {external, tools, bundled})
+    {
+        if(!Check(Save(fixture, {}) && QFile::setPermissions(fixture,
+            QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner), "tool lookup fixture")) return false;
+    }
+#ifdef Q_OS_WIN
+    {
+        struct CurrentDirectory
+        {
+            QString previous = QDir::currentPath();
+            ~CurrentDirectory() { QDir::setCurrent(previous); }
+        } currentDirectory;
+        const QString externalDirectory = QFileInfo(external).absolutePath();
+        if(!Check(QDir::setCurrent(externalDirectory), "set drive-relative tool fixture directory")) return false;
+        const QString driveRelative = externalDirectory.left(2) + "osgconv.exe";
+        const QString emptyApplicationDirectory = directory.filePath("empty application");
+        if(!Check(QDir().mkpath(emptyApplicationDirectory) && QFileInfo(driveRelative).isFile(),
+            "drive-relative executable fixture actually exists")) return false;
+        qputenv("VMAP_OSGCONV", driveRelative.toLocal8Bit());
+        if(!Check(ModelSupport::FindOsgConv(emptyApplicationDirectory).isEmpty(),
+            "reject existing drive-relative executable")) return false;
+    }
+#endif
+    qputenv("VMAP_OSGCONV", external.toLocal8Bit());
+    if(!Check(ModelSupport::FindOsgConv(root) == bundled, "application tool has highest priority")) return false;
+    if(!Check(QFile::remove(bundled) && ModelSupport::FindOsgConv(root) == tools,
+        "tools subdirectory precedes environment")) return false;
+    if(!Check(QFile::remove(tools) && ModelSupport::FindOsgConv(root) == external,
+        "absolute environment tool with spaces")) return false;
+
+    if(realTool.isEmpty())
+    {
+        std::cout << "ModelSupport: real osgconv conversion not requested (set VMAP_OSGCONV to enable)\n";
+        return true;
+    }
+    qputenv("VMAP_OSGCONV", environment.value);
+    if(!Check(!ModelSupport::FindOsgConv(root).isEmpty() &&
+        ModelSupport::FindOsgConv(root) == QFileInfo(realTool).absoluteFilePath(),
+        "explicit integration tool must be an absolute executable file")) return false;
+    const QByteArray triangle = R"(#Ascii Scene
+#Version 202
+#Generator OpenSceneGraph 3.7.0
+osg::Geode {
+  UniqueID 1
+  Drawables 1 {
+    osg::Geometry {
+      UniqueID 2
+      PrimitiveSetList 1 {
+        osg::DrawElementsUShort {
+          UniqueID 3
+          Mode TRIANGLES
+          vector 3 { 0 1 2 }
+        }
+      }
+      VertexArray TRUE {
+        osg::Vec3Array {
+          UniqueID 4
+          Binding BIND_PER_VERTEX
+          vector 3 {
+            0 0 0
+            1 0 0
+            0 0 1
+          }
+        }
+      }
+    }
+  }
+}
+)";
+    if(!Check(Save(source, triangle) && ModelSupport::ConvertModelWithOsgConv(source, dest, root),
+        "real osgconv converts temporary triangle using paths with spaces")) return false;
+    QFile obj(dest);
+    if(!Check(obj.open(QIODevice::ReadOnly), "open converted OBJ")) return false;
+    QTextStream input(&obj);
+    int vertices = 0, faces = 0;
+    while(!input.atEnd())
+    {
+        const auto fields = input.readLine().simplified().split(' ');
+        if(fields.front() == "v")
+        {
+            if(!Check(fields.size() >= 4, "OBJ vertex coordinates")) return false;
+            for(int i = 1; i <= 3; ++i)
+            {
+                bool valid = false;
+                const double value = fields[i].toDouble(&valid);
+                if(!Check(valid && std::isfinite(value), "OBJ finite vertex coordinates")) return false;
+            }
+            ++vertices;
+        }
+        else if(fields.front() == "f")
+        {
+            if(!Check(fields.size() >= 4, "OBJ triangle face")) return false;
+            for(int i = 1; i < fields.size(); ++i)
+            {
+                bool valid = false;
+                const int index = fields[i].section('/', 0, 0).toInt(&valid);
+                if(!Check(valid && index != 0 && std::abs(index) <= vertices, "OBJ face references valid vertices")) return false;
+            }
+            ++faces;
+        }
+    }
+    if(!Check(vertices >= 3 && faces >= 1, "converted OBJ contains vertices and faces")) return false;
+    std::cout << "ModelSupport: real osgconv OSGT -> OBJ conversion PASS (vertices="
+        << vertices << ", faces=" << faces << ")\n";
+    return true;
+}
+
 struct Inspect : vsg::Visitor
 {
     vsg::ref_ptr<vsg::PbrMaterialValue> material;
@@ -85,6 +228,7 @@ bool Same(const vsg::PbrMaterial& a, const vsg::PbrMaterial& b)
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
+    if(!CheckConversion()) return 1;
     QTemporaryDir directory;
     if(!Check(directory.isValid(), "temporary directory")) return 1;
     auto reader = ModelSupport::SgiReader::create();

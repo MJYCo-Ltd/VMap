@@ -1,3 +1,4 @@
+#include "SceneChildren.h"
 #include "SceneGroupImpl.h"
 #include "QtSceneGraph.h"
 #include <Inner/IOsgSceneNode.h>
@@ -18,48 +19,26 @@ void CSceneGroupImpl::InitNode()
 
 bool CSceneGroupImpl::AddSceneNode(ISceneNode* node)
 {
-    if(node == nullptr || ContainsSceneNode(node))
-    {
-        return false;
-    }
-    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
-    {
-        osg->Init();
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_children.push_back(node);
-    }
+    if(!SceneTree::Add(this, m_stateMutex, m_children, node)) return false;
     QtSceneGraph::RequestRender(m_pSceneGraph);
     return true;
 }
 
 bool CSceneGroupImpl::ContainsSceneNode(const ISceneNode* node) const
 {
-    if(node == this) return true;
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return std::find(m_children.begin(), m_children.end(), node) != m_children.end();
+    return SceneTree::Contains(this, m_stateMutex, m_children, node);
 }
 
 bool CSceneGroupImpl::RemoveSceneNode(ISceneNode* node)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        auto it = std::find(m_children.begin(), m_children.end(), node);
-        if(it == m_children.end())
-        {
-            return false;
-        }
-        m_children.erase(it);
-    }
+    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
     QtSceneGraph::RequestRender(m_pSceneGraph);
     return true;
 }
 
 std::vector<ISceneNode*> CSceneGroupImpl::Children() const
 {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return m_children;
+    return SceneTree::Copy(m_stateMutex, m_children);
 }
 
 void CSceneGroupImpl::ShowTopChanged()
