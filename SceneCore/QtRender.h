@@ -2,6 +2,7 @@
 #define VMAP_QTRENDER_H
 
 #include <Inner/IRender.h>
+#include "GpuFrames.h"
 #include <QObject>
 #include <vsg/app/Viewer.h>
 #include <vsg/app/CommandGraph.h>
@@ -57,8 +58,9 @@ public:
 
 private:
     void RenderLoop();
+    void ResetResources();
     void Frame(std::pair<std::uint64_t, std::int64_t>* presentation = nullptr);
-    void SyncSurfaceSize();
+    void SyncSurfaceSize(bool resizeWindow = true);
     void SyncRenderArea(uint32_t width, uint32_t height);
     void SyncManipulatorToView();
     void EnsureManipulator();
@@ -70,6 +72,7 @@ private:
     QtSceneGraph* m_scene{};
     std::unique_ptr<MapRenderer> m_mapRenderer;
     std::unique_ptr<HdrPass> m_hdrPass;
+    GpuFrames m_gpuFrames;
     vsg::ref_ptr<vsg::Viewer> m_viewer;
     vsg::ref_ptr<vsg::RenderGraph> m_renderGraph;
     vsg::ref_ptr<vsg::RenderGraph> m_hudGraph;
@@ -85,10 +88,12 @@ private:
     mutable std::mutex m_snapshotMutex;
     CameraSnapshot m_snapshot;
     std::thread m_thread;
+    std::mutex m_lifecycleMutex;
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_ready{false};
-    std::thread::id m_renderThreadId{};
+    bool m_testFailInitializationConsumed{false};
+    bool m_testSceneDiagnostics{false};
 };
 
 #endif

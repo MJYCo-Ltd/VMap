@@ -97,7 +97,6 @@ vsg::ref_ptr<vsg::Node> CreateColorSphere(const vsg::dvec3& center, float radius
 vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, float width, const SceneColor& color);
 vsg::ref_ptr<vsg::Node> CreateRibbon(const std::vector<ScenePos>& points, float width, const SceneColor& color);
 vsg::ref_ptr<vsg::Data> CreateRgbaTexture(const QImage& picture);
-QImage LoadPicture(const std::string& path);
 vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
                                              const vsg::dvec3& dx,
                                              const vsg::dvec3& dy,
@@ -106,7 +105,9 @@ vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
                                              bool emissive = false);
 vsg::ref_ptr<vsg::Node> CreateFill(const std::vector<ScenePos>& points, const SceneColor& color);
 vsg::ref_ptr<vsg::Node> CreateSensorFrustum(const std::vector<vsg::vec3>& base, const SceneColor& color);
-void AttachChild(vsg::Group* parent, ISceneNode* child);
+void SyncGroup(RenderNodeRegistry& nodes, bool& compileNeeded, vsg::Group* parent, std::span<ISceneNode* const> children, vsg::Node* keepFirst);
+
+void AttachChild(RenderNodeRegistry& nodes, vsg::Group* parent, ISceneNode* child);
 
 void ApplyDepthWriteOff(vsg::Node* node);
 

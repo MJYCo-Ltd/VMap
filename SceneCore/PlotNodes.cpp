@@ -51,13 +51,8 @@ void CPlotNodeBase::Touch()
         std::lock_guard<std::mutex> lock(m_plotMutex);
         ++m_revision;
     }
+    if(auto* scene = dynamic_cast<QtSceneGraph*>(m_scene)) scene->PlotChanges().Publish(this);
     RequestRender();
-}
-
-void CPlotNodeBase::InitNode()
-{
-    m_pProgramNode = vsg::Group::create();
-    m_pRootNode = m_pProgramNode;
 }
 
 void CPlotNodeBase::RequestRender()
@@ -70,7 +65,6 @@ CPointImpl::CPointImpl(ISceneGraph* scene):
     CPlotNodeBase(scene)
 {
     m_unID = NextPickId();
-    Init();
 }
 
 void CPointImpl::AddPoint(int index, const ScenePos& pos)
@@ -104,7 +98,6 @@ CLineImpl::CLineImpl(ISceneGraph* scene):
     CPlotNodeBase(scene)
 {
     m_unID = NextPickId();
-    Init();
 }
 
 void CLineImpl::AddPoint(int index, const ScenePos& pos)
@@ -133,7 +126,6 @@ CPolygonImpl::CPolygonImpl(ISceneGraph* scene):
     CPlotNodeBase(scene)
 {
     m_unID = NextPickId();
-    Init();
 }
 
 void CPolygonImpl::AddPoint(int index, const ScenePos& pos)
@@ -162,7 +154,6 @@ CLabelImpl::CLabelImpl(ISceneGraph* scene):
     CPlotNodeBase(scene)
 {
     m_unID = NextPickId();
-    Init();
 }
 
 bool CLabelImpl::SetAttachNode(ISceneNode* node)
@@ -227,7 +218,6 @@ CMapPointImpl::CMapPointImpl(ISceneGraph* scene):
     IMapPoint(scene),
     CPlotNodeBase(scene)
 {
-    Init();
     m_point = new CPointImpl(scene);
     m_pDrawPoint = m_point;
 }
@@ -241,7 +231,6 @@ CMapLineImpl::CMapLineImpl(ISceneGraph* scene):
     IMapLine(scene),
     CPlotNodeBase(scene)
 {
-    Init();
     m_line = new CLineImpl(scene);
     m_pDrawLine = m_line;
 }
@@ -255,7 +244,6 @@ CMapPolygonImpl::CMapPolygonImpl(ISceneGraph* scene):
     IMapPolygon(scene),
     CPlotNodeBase(scene)
 {
-    Init();
     m_polygon = new CPolygonImpl(scene);
     m_pDrawPolygon = m_polygon;
 }
@@ -269,21 +257,22 @@ CMapLocationImpl::CMapLocationImpl(ISceneGraph* scene):
     IMapLocation(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 void CMapLocationImpl::SetSceneNode(ISceneNode* node)
 {
     if(node && (node == this || node->GetBoundSceneGraph() != m_scene)) return;
     auto* internalNode = dynamic_cast<IOsgSceneNode*>(node);
-    if(internalNode) internalNode->Init();
     {
         std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
         if(node && SceneTree::Reaches(node, this)) return;
         std::lock_guard<std::mutex> lock(m_plotMutex);
         if(m_pSceneNode == node) return;
+        auto* previous = m_sceneNodeLifetime.expired() ? nullptr : m_pSceneNode;
         m_pSceneNode = node;
         m_sceneNodeLifetime = internalNode ? internalNode->GetLifetime() : std::weak_ptr<void>{};
+        if(previous != (m_sceneNodeLifetime.expired() ? nullptr : node))
+            QtSceneGraph::StructureChanged(GetBoundSceneGraph());
     }
     Touch();
 }

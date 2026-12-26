@@ -11,13 +11,16 @@
 #include <QImage>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QtEndian>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -78,7 +81,7 @@ struct Results
     std::mutex mutex;
     std::condition_variable changed;
     std::vector<QByteArray> bytes;
-    std::vector<int> calls;
+    std::vector<int> calls, order;
     int total = 0;
     bool workerOnly = true;
     bool threadFinished = false;
@@ -88,6 +91,7 @@ struct Results
         std::lock_guard lock(mutex);
         bytes[index] = std::move(value);
         ++calls[index];
+        order.push_back(index);
         ++total;
         workerOnly = workerOnly && QThread::currentThread() != QCoreApplication::instance()->thread();
         changed.notify_all();
@@ -340,10 +344,20 @@ int main(int argc, char** argv)
     request(service, valid, 4, true, 6, 52, 10);
     request(service, valid, 5, false, 6, 53, 25);
     check(!valid->wait(1, 100ms), "no tile response before Start");
+    auto retired = std::make_shared<Results>(1);
+    service->Request(false, 6, 53, 25, [retired](QByteArray bytes) {
+        retired->record(0, std::move(bytes));
+    }, [accepted = false]() mutable {
+        // A live scene at acceptance, retired before the next cancellation pass.
+        return std::exchange(accepted, true);
+    });
+    check(retired->wait(1) && retired->bytes[0].isEmpty() && !valid->wait(1, 0ms),
+          "pre-start retirement releases the overlay while leaving shared consumers pending");
     service->Start();
     service->Start();
     check(valid->wait(6), "started requests finish within deadline");
     service.reset();
+    check(retired->once(), "retired overlay is not completed again after Start");
     check(valid->once(), "duplicates each complete exactly once on worker");
     const bool terrainReady = check(valid->bytes[0].size() == 45000 && valid->bytes[1].size() == 45000 &&
                                    valid->bytes[2].size() == 45000, "terrain decoded lengths");
@@ -579,6 +593,164 @@ int main(int argc, char** argv)
               "real DataServer no-imagery JPEG is rejected from cache");
     }
     ground.reset();
+    service.reset();
+
+    // Real cache reads exercise the shared queue, not a mock of its policy.
+    // Promotion must apply to a tile already queued by another consumer, and
+    // retirement must restore its surviving background consumer's priority.
+    bool priorityFixtures = true;
+    for(int x=0;x<=20;++x)
+        priorityFixtures &= cache(temporary.path(),false,x,20,imagery);
+    check(priorityFixtures,"cache scheduling fixtures");
+    service=TiandituTiles::Acquire();
+    auto ordered=std::make_shared<Results>(23);
+    const auto prioritized=[&](int index,int x,TiandituTiles::Priority priority,std::function<bool()> cancelled={})
+    {
+        service->Request(false,6,x,20,[ordered,index](QByteArray bytes) {ordered->record(index,std::move(bytes));},
+            std::move(cancelled),priority);
+    };
+    prioritized(0,0,TiandituTiles::Priority::Background);
+    prioritized(1,1,TiandituTiles::Priority::Foreground);
+    prioritized(2,2,TiandituTiles::Priority::Background);
+    prioritized(3,2,TiandituTiles::Priority::Critical);
+    prioritized(4,3,TiandituTiles::Priority::Background);
+    // Cancellation is already effective when Start admits the cache work.
+    prioritized(5,3,TiandituTiles::Priority::Critical,[] {return true;});
+    prioritized(6,4,TiandituTiles::Priority::Foreground);
+    for(int i=7;i<23;++i) prioritized(i,i-2,TiandituTiles::Priority::Critical);
+    service->Start();
+    if(check(ordered->wait(23) && ordered->once(),"three priorities each deliver once from real cache"))
+    {
+        const auto position=[&](int index) {return std::find(ordered->order.begin(),ordered->order.end(),index)-ordered->order.begin();};
+        check(position(2)<position(1) && position(3)<position(1),
+              "merged centre request promotes an existing background tile ahead of old foreground work");
+        check(position(1)<position(6) && position(7)<position(8),"each live priority retains FIFO order");
+        check(position(1)<=6 && position(0)<=10 && position(0)<position(22),
+              "sustained centre traffic yields bounded slots to ordinary foreground and background");
+        check(position(1)<position(4) && ordered->bytes[4]==imagery && ordered->bytes[5].isEmpty(),
+              "retired critical consumer downgrades shared tile without cancelling its live background consumer");
+        check(ordered->bytes[2]==imagery && ordered->bytes[3]==imagery,
+              "promoted shared tile retains both live consumers");
+    }
+    service.reset();
+
+    // Fill both limits before retirement. The replacement batch contains one
+    // old tile and one new tile, so capacity cleanup must retain shared work
+    // without letting empty old entries reject the new view's centre.
+    check(cache(temporary.path(),false,10,1,imagery),"cache saturated-queue shared replacement");
+    service=TiandituTiles::Acquire();
+    auto expired=std::make_shared<std::atomic<bool>>(false);
+    auto saturated=std::make_shared<Results>(1024);
+    for(int i=0;i<1024;++i)
+        service->Request(false,6,(i/4)%64,(i/4)/64,[saturated,i](QByteArray bytes) {saturated->record(i,std::move(bytes));},
+            [expired] {return expired->load();});
+    auto admitted=std::make_shared<Results>(1);
+    service->Request(false,0,0,0,[admitted](QByteArray bytes) {admitted->record(0,std::move(bytes));});
+    check(admitted->wait(1),"saturated pre-start batch has reached the worker");
+    expired->store(true);
+    auto replacements=std::make_shared<Results>(2);
+    for(int i=0;i<2;++i)
+        service->Request(false,6,i?53:10,i?25:1,[replacements,i](QByteArray bytes) {replacements->record(i,std::move(bytes));},
+            {},TiandituTiles::Priority::Critical);
+    service->Start();
+    check(replacements->wait(2) && replacements->once() && replacements->bytes[0]==imagery && replacements->bytes[1]==imagery,
+          "new and shared centres survive simultaneous pending/callback capacity retirement");
+    check(saturated->wait(1024) && saturated->once() &&
+          std::all_of(saturated->bytes.begin(),saturated->bytes.end(),[](const QByteArray& bytes) {return bytes.isEmpty();}),
+          "saturated expired consumers complete once without stealing replacement results");
+    service.reset();
+
+    // A complete warm near-ground batch must publish its useful L17 centre
+    // while the outer tiles are still pending, before a whole-batch CPU build.
+    bool warmFixtures=true;
+    for(int level:{17,14})
+    {
+        const int half=(1<<level)/2,side=level==17?6:4;
+        for(int y=half-side/2;y<half+side/2;++y)
+            for(int x=half-side/2;x<half+side/2;++x)
+                warmFixtures &= cache(temporary.path(),false,x,y,imagery,level);
+    }
+    for(int level:{12,10})
+    {
+        const int x=(1<<level)/2,y=(1<<level)/4;
+        for(int dy=-1;dy<=1;++dy)
+            for(int dx=-1;dx<=1;++dx)
+                warmFixtures &= cache(temporary.path(),true,x+dx,y+dy,center,level);
+    }
+    check(warmFixtures,"cache complete near-ground batch");
+    service=TiandituTiles::Acquire();
+    auto warmGround=TiandituGround::Request(service,0,0,true,17,12);
+    auto publication=std::make_shared<Results>(1);
+    service->Request(false,17,65536,65536,[warmGround,publication](QByteArray bytes)
+    {
+        QTimer::singleShot(0,[warmGround,publication,valid=!bytes.isEmpty()]
+        {
+            const auto snapshot=warmGround->Snapshot();
+            const bool usable=valid && snapshot && warmGround->Owns(snapshot)
+                && snapshot->EffectiveImageLevel()==17 && snapshot->EffectiveTerrainLevel()==12
+                && !snapshot->Ready() && snapshot->ImageryCount()<52;
+            publication->record(0,usable?QByteArray("centre"):QByteArray());
+        });
+    },{},TiandituTiles::Priority::Critical);
+    service->Start();
+    check(publication->wait(1) && publication->once() && publication->bytes[0]=="centre",
+          "warm batch publishes real centre imagery and eye terrain before outer completion");
+    const auto firstWarm=warmGround->Snapshot();
+    check(waitGround(warmGround) && warmGround->ImageryCount()==52 && warmGround->TerrainCount()==18 &&
+          warmGround->EffectiveImageLevel()==17 && warmGround->EffectiveTerrainLevel()==12,
+          "progressive warm publication retains final full-quality coverage");
+    check(firstWarm && warmGround->Owns(firstWarm) && firstWarm->EffectiveImageLevel()==17,
+          "first usable centre remains an immutable snapshot of its generation");
+    const auto fullWarm=warmGround->Snapshot();
+    bool missingNeighbours=true;
+    for(int level:{12,10})
+    {
+        const int x=(1<<level)/2,y=(1<<level)/4;
+        for(int dy=-1;dy<=1;++dy)
+            for(int dx=-1;dx<=1;++dx)
+                if(level!=12 || dx || dy)
+                    missingNeighbours &= cache(temporary.path(),true,x+dx,y+dy,QByteArray("unavailable"),level);
+    }
+    check(missingNeighbours,"remove terrain neighbours to exercise unavailable replacement reads");
+    const TiandituView shiftedImage{0.002,0,0,0,14};
+    auto retained=TiandituGround::Request(service,0,0,true,17,12,shiftedImage,fullWarm,firstWarm);
+    auto retainedPublication=std::make_shared<Results>(1);
+    service->Request(false,17,65536,65536,[retained,fullWarm,retainedPublication](QByteArray bytes)
+    {
+        QTimer::singleShot(0,[retained,fullWarm,retainedPublication,valid=!bytes.isEmpty()]
+        {
+            const auto snapshot=retained->Snapshot();
+            const bool completeTerrain=valid && fullWarm && snapshot && retained->Owns(snapshot)
+                && !fullWarm->Owns(snapshot) && !snapshot->Ready()
+                && snapshot->EffectiveImageLevel()==17 && snapshot->TerrainCount()==18
+                && snapshot->TerrainRevision()==fullWarm->TerrainRevision();
+            retainedPublication->record(0,completeTerrain?QByteArray("retained"):QByteArray());
+        });
+    },{},TiandituTiles::Priority::Critical);
+    check(retainedPublication->wait(1) && retainedPublication->once() && retainedPublication->bytes[0]=="retained",
+          "new centre publishes before missing neighbours finish while retaining every displayed height tile");
+    check(fullWarm && waitGround(retained) && retained->TerrainCount()==18 && retained->TerrainRevision()==fullWarm->TerrainRevision(),
+          "unavailable/fresh shared reads neither erase retained terrain nor count it twice");
+    check(fullWarm && fullWarm->TerrainCount()==18 && fullWarm->EffectiveImageLevel()==17,
+          "retaining terrain does not mutate or retain ownership of the old request snapshot");
+    // The new overview can use the same L12 tile identities as the old fine
+    // partition even though its former overview was L10. Match identities,
+    // not layer numbers, and retain the complete 3x3 surface in both layers.
+    auto repartitioned=shiftedImage;repartitioned.overviewTerrainLevel=12;
+    auto sharedTerrain=TiandituGround::Request(service,0,0,true,17,12,repartitioned,fullWarm);
+    check(fullWarm && waitGround(sharedTerrain) && sharedTerrain->TerrainCount()==18 &&
+          sharedTerrain->EffectiveTerrainLevel()==12 && sharedTerrain->EffectiveTerrainLevel(true)==12 &&
+          std::abs(sharedTerrain->Height(0,0,-1000)-fullWarm->Height(0,0,-1000))<0.001,
+          "fine/overview repartition reuses the same real height tiles without a temporary surface downgrade");
+    auto updatedCentre=valid->bytes[0];
+    qToLittleEndian<qint16>(999,reinterpret_cast<uchar*>(updatedCentre.data()));
+    check(cache(temporary.path(),true,2048,1024,qCompress(updatedCentre).mid(4),12),"cache a fresh changed retained height tile");
+    auto refreshedTerrain=TiandituGround::Request(service,0,0,true,17,12,shiftedImage,fullWarm);
+    check(fullWarm && waitGround(refreshedTerrain) && refreshedTerrain->TerrainCount()==18 &&
+          refreshedTerrain->TerrainRevision()!=fullWarm->TerrainRevision() &&
+          std::abs(refreshedTerrain->Height(0,0,-1000)-999)<0.001,
+          "fresh changed content updates retained terrain identity without requiring tile-count growth");
+    refreshedTerrain.reset();retained.reset();sharedTerrain.reset();warmGround.reset();
     service.reset();
 
     qputenv("VMAP_TEST_TIANDITU_DISABLE", "1");

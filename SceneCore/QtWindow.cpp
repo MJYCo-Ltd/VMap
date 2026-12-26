@@ -1,4 +1,5 @@
 #include "QtWindow.h"
+#include "SceneRuntime.h"
 #include "HostMouseInput.h"
 #include "QtSceneGraph.h"
 #include "QtViewPort.h"
@@ -6,6 +7,7 @@
 #include "MapImpl.h"
 #include "Tool.h"
 #include "HudNodes.h"
+#include "WinCapture.h"
 
 #include <QMouseEvent>
 #include <QWheelEvent>
@@ -15,6 +17,7 @@
 #include <QCoreApplication>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <unordered_map>
 #include <vsg/app/WindowTraits.h>
 #include <vsg/ui/PointerEvent.h>
@@ -301,7 +304,7 @@ void QtWindow::EnsureVsgWindow()
     traits->height = static_cast<uint32_t>(std::max(1, m_window->height()));
     traits->swapchainPreferences.surfaceFormat = {VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     traits->nativeWindow = reinterpret_cast<HWND>(m_window->winId());
-    m_graphics = vsg::Window::create(traits);
+    m_graphics = SceneRuntime::CreateVsgWindow(traits);
 #ifdef _WIN32
     InstallNativeHook();
 #endif
@@ -323,13 +326,80 @@ void QtWindow::ReleaseNativeSurface()
 #ifdef _WIN32
     RemoveNativeHook();
 #endif
+    ReleaseGraphicsWindow();
+}
+
+void QtWindow::ReleaseGraphicsWindow()
+{
+    CancelCapture();
     if(m_graphics)
     {
+        std::unique_lock gate(SceneRuntime::DeviceGate());
         // Qt owns the native window. Detach it before releasing VSG's wrapper
         // so its destructor cannot destroy Qt's HWND a second time.
         m_graphics->releaseWindow();
+        m_graphics = {};
     }
-    m_graphics = {};
+}
+
+void QtWindow::CancelCapture()
+{
+    std::lock_guard<std::mutex> lock(m_captureMutex);
+    ++m_captureGeneration;
+    m_capturedRgba.clear();
+    // Keep a queued request accounted for until its UI callback runs. Even
+    // across restart there is at most one outstanding callback per window.
+}
+
+void QtWindow::RequestCapture(std::uint64_t revision)
+{
+    std::uint64_t generation;
+    {
+        std::lock_guard<std::mutex> lock(m_captureMutex);
+        if(m_captureRevision != revision)
+        {
+            ++m_captureGeneration;
+            m_captureRevision = revision;
+            m_capturedRgba.clear();
+        }
+        if(m_capturePending || !m_capturedRgba.empty()) return;
+        m_capturePending = true;
+        generation = m_captureGeneration;
+    }
+    // PrintWindow sends WM_PRINT to the owning UI thread. Queue the native
+    // grab there; a worker waiting for it would deadlock the owner's Stop/join.
+    QMetaObject::invokeMethod(this, [this, generation, revision]
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_captureMutex);
+            if(generation != m_captureGeneration)
+            {
+                m_capturePending = false;
+                return;
+            }
+        }
+        const auto state = m_mainView->Snapshot();
+        std::vector<unsigned char> rgba;
+        int width = 0, height = 0;
+        if(state.capturing && state.captureRevision == revision && m_window)
+            CaptureWindowRgba(reinterpret_cast<void*>(m_window->winId()), rgba, width, height);
+        std::lock_guard<std::mutex> lock(m_captureMutex);
+        m_capturePending = false;
+        if(generation != m_captureGeneration) return;
+        m_capturedRgba = std::move(rgba);
+        m_captureWidth = width;
+        m_captureHeight = height;
+    }, Qt::QueuedConnection);
+}
+
+bool QtWindow::TakeCapture(std::uint64_t revision, std::vector<unsigned char>& rgba, int& width, int& height)
+{
+    std::lock_guard<std::mutex> lock(m_captureMutex);
+    if(m_captureRevision != revision || m_capturedRgba.empty()) return false;
+    rgba = std::move(m_capturedRgba);
+    width = m_captureWidth;
+    height = m_captureHeight;
+    return true;
 }
 
 #ifdef _WIN32

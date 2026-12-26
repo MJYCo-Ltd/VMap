@@ -1,5 +1,7 @@
 #include "ReflectionProbe.h"
+#include "GpuFrames.h"
 #include "MapRenderer.h"
+#include "SharedGpuBudget.h"
 
 #include <QDebug>
 #include <algorithm>
@@ -160,23 +162,37 @@ struct ReflectionProbe::RayStorage
         vsg::ref_ptr<vsg::DeviceMemory> memory;
         void* mapped{nullptr};
         size_t capacity{0};
+        uint32_t stride{0};
+        void* Address(uint32_t slot) const { return static_cast<char*>(mapped) + slot * stride; }
         ~Allocation() { if(mapped) memory->unmap(); }
     };
     vsg::ref_ptr<vsg::Device> device;
     std::array<std::unique_ptr<Allocation>, 2> geometry, instances;
     size_t pageVec4{0};
     bool geometryReplaced{false};
-    bool instancesReplaced{false};
+    std::array<bool, 2> instancesValid{};
     bool failureLogged{false};
+    std::shared_ptr<SharedGpuBudget> budget;
+    uint64_t lastReclaim{};
 
-    std::unique_ptr<Allocation> Allocate(size_t required, size_t current, size_t minimum) const
+    std::unique_ptr<Allocation> Allocate(size_t required, size_t current, bool instancePage) const
     {
         auto result = std::make_unique<Allocation>();
         // Large pages reserve at most another 256 KiB; small pages use smaller
         // steps. A crossing always asks for a completely full first page.
-        const size_t granularity = required >= 16384 ? 16384 : (required >= 1024 ? 256 : minimum);
-        result->capacity = std::min(pageVec4, std::max(current, (required + granularity - 1) / granularity * granularity));
-        const VkDeviceSize bytes = result->capacity * sizeof(vsg::vec4);
+        const size_t granularity = required >= 16384 ? 16384 : (required >= 1024 ? 256 : (instancePage ? 16 : 64));
+        result->capacity = std::min(pageVec4, std::max(current, required ? (required + granularity - 1) / granularity * granularity : size_t{1}));
+        VkDeviceSize bytes = result->capacity * sizeof(vsg::vec4);
+        if(instancePage)
+        {
+            // Dynamic offsets select independent coherent ranges. Descriptor
+            // range still covers only one page, never the gap or second slot.
+            const auto alignment = device->getPhysicalDevice()->getProperties().limits.minStorageBufferOffsetAlignment;
+            const auto stride = (bytes + alignment - 1) / alignment * alignment;
+            if(stride > UINT32_MAX) throw vsg::Exception{"Reflection instance offset exceeds uint32", VK_ERROR_OUT_OF_DEVICE_MEMORY};
+            result->stride = static_cast<uint32_t>(stride);
+            bytes += stride;
+        }
         result->buffer = vsg::Buffer::create(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE);
         result->buffer->compile(device);
         result->memory = vsg::DeviceMemory::create(device, result->buffer->getMemoryRequirements(device->deviceID),
@@ -187,22 +203,23 @@ struct ReflectionProbe::RayStorage
         status = result->memory->map(0, bytes, 0, &mapped);
         if(status != VK_SUCCESS) throw vsg::Exception{"Reflection storage map failed", status};
         result->mapped = mapped;
+        budget->Observe(result->memory.get(),result->memory.get(),0,result->memory->getMemoryRequirements().size);
         return result;
     }
 
-    void Write(const std::vector<vsg::vec4>& values, const std::array<std::unique_ptr<Allocation>, 2>& pages) const
+    void Write(const std::vector<vsg::vec4>& values, const std::array<std::unique_ptr<Allocation>, 2>& pages, uint32_t slot) const
     {
         const size_t first = std::min(values.size(), pageVec4);
-        std::memcpy(pages[0]->mapped, values.data(), first * sizeof(vsg::vec4));
+        std::memcpy(pages[0]->Address(slot), values.data(), first * sizeof(vsg::vec4));
         if(values.size() > first)
-            std::memcpy(pages[1]->mapped, values.data() + first, (values.size() - first) * sizeof(vsg::vec4));
+            std::memcpy(pages[1]->Address(slot), values.data() + first, (values.size() - first) * sizeof(vsg::vec4));
     }
 
-    bool InstancesDiffer(const std::vector<vsg::vec4>& values) const
+    bool InstancesDiffer(const std::vector<vsg::vec4>& values, uint32_t slot) const
     {
         const size_t first = std::min(values.size(), pageVec4);
-        if(std::memcmp(values.data(), instances[0]->mapped, first * sizeof(vsg::vec4)) != 0) return true;
-        return values.size() > first && std::memcmp(values.data() + first, instances[1]->mapped,
+        if(std::memcmp(values.data(), instances[0]->Address(slot), first * sizeof(vsg::vec4)) != 0) return true;
+        return values.size() > first && std::memcmp(values.data() + first, instances[1]->Address(slot),
             (values.size() - first) * sizeof(vsg::vec4)) != 0;
     }
 };
@@ -227,7 +244,7 @@ ReflectionProbe::ReflectionProbe()
     for(uint32_t page = 0; page < 2; ++page)
     {
         m_rayGeometryBuffer[page] = vsg::DescriptorBuffer::create(vsg::BufferInfoList{}, 7 + 2 * page, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-        m_rayInstanceBuffer[page] = vsg::DescriptorBuffer::create(vsg::BufferInfoList{}, 8 + 2 * page, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        m_rayInstanceBuffer[page] = vsg::DescriptorBuffer::create(vsg::BufferInfoList{}, 8 + 2 * page, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
     }
 }
 
@@ -261,6 +278,7 @@ void ReflectionProbe::Setup(vsg::ref_ptr<vsg::Device> device)
 {
     m_rayStorage = std::make_unique<RayStorage>();
     m_rayStorage->device = device;
+    m_rayStorage->budget = SharedGpuBudget::For(device);
     m_rayStorage->pageVec4 = device->getPhysicalDevice()->getProperties().limits.maxStorageBufferRange / sizeof(vsg::vec4);
     // Far views compile only four static vec4 placeholders. Mapped storage is
     // attempted by ProbeScene only when complete ray geometry actually exists;
@@ -272,33 +290,44 @@ void ReflectionProbe::Setup(vsg::ref_ptr<vsg::Device> device)
     }
 }
 
-bool ReflectionProbe::EnsureRayCapacity(size_t geometry, size_t instances, vsg::DescriptorSet* descriptorSet)
+bool ReflectionProbe::EnsureRayCapacity(size_t geometry, size_t instances, vsg::DescriptorSet& descriptorSet, GpuFrames* frames)
 {
     auto& storage = *m_rayStorage;
     if(geometry > 2 * storage.pageVec4 || instances > 2 * storage.pageVec4) return false;
-    if(geometry == 0 && instances == 0) return true;
     const std::array<size_t, 4> required{std::min(geometry, storage.pageVec4), std::min(instances, storage.pageVec4),
         geometry > storage.pageVec4 ? geometry - storage.pageVec4 : 0,
         instances > storage.pageVec4 ? instances - storage.pageVec4 : 0};
     std::array<bool, 4> grow{};
+    std::array<bool, 4> shrink{};
     bool anyGrowth = false;
+    bool anyShrink = false;
+    const auto tick=storage.budget->Sequence();
+    const bool reclaim=frames && storage.budget->Pressured() && (!storage.lastReclaim || tick>=storage.lastReclaim+120);
     for(uint32_t i = 0; i < 4; ++i)
     {
         const auto& current = i % 2 == 0 ? storage.geometry[i / 2] : storage.instances[i / 2];
         grow[i] = required[i] > (current ? current->capacity : 0);
         anyGrowth |= grow[i];
+        // A meaningful high-water reduction only. Current ray geometry and both
+        // dynamic instance slots always fit; no LOD or reflection mode changes.
+        shrink[i]=reclaim && current && current->capacity>std::max(size_t{16384},required[i]*2);
+        anyShrink |= shrink[i];
     }
-    if(!anyGrowth) return true;
+    // Growth is required for this picture; reclamation is optional. Never let
+    // a failed replacement of an idle page turn a viable growth into fallback.
+    if(anyGrowth) {shrink.fill(false);anyShrink=false;}
+    if(!anyGrowth && !anyShrink) return true;
+    if(anyShrink) storage.lastReclaim=tick;
     std::array<std::unique_ptr<RayStorage::Allocation>, 4> next;
     std::array<vsg::ref_ptr<vsg::BufferInfo>, 4> bufferInfos;
     try
     {
         for(uint32_t i = 0; i < 4; ++i)
         {
-            if(!grow[i]) continue;
+            if(!grow[i] && !shrink[i]) continue;
             const auto& current = i % 2 == 0 ? storage.geometry[i / 2] : storage.instances[i / 2];
             const auto& descriptor = i % 2 == 0 ? m_rayGeometryBuffer[i / 2] : m_rayInstanceBuffer[i / 2];
-            next[i] = storage.Allocate(required[i], current ? current->capacity : 0, i % 2 == 0 ? 64 : 16);
+            next[i] = storage.Allocate(required[i], current && !shrink[i] ? current->capacity : 0, i % 2 != 0);
             bufferInfos[i] = vsg::BufferInfo::create(next[i]->buffer, 0, next[i]->capacity * sizeof(vsg::vec4));
             descriptor->bufferInfoList.reserve(1);
         }
@@ -307,43 +336,42 @@ bool ReflectionProbe::EnsureRayCapacity(size_t geometry, size_t instances, vsg::
     {
         if(!storage.failureLogged) qWarning() << "Scene reflection storage unavailable:" << error.what() << error.result;
         storage.failureLogged = true;
-        return false;
+        return !anyGrowth;
     }
     catch(const std::bad_alloc&)
     {
         if(!storage.failureLogged) qWarning() << "Scene reflection storage unavailable: host allocation failed";
         storage.failureLogged = true;
-        return false;
+        return !anyGrowth;
     }
     // All four allocations and descriptor metadata are ready before any binding
     // changes. A failed page never discards the other pages or their high water.
+    if(frames) frames->Drain();
     std::array<std::unique_ptr<RayStorage::Allocation>, 4> old;
     VkDescriptorBufferInfo infos[4]{};
     VkWriteDescriptorSet writes[4]{};
     uint32_t count = 0;
     for(uint32_t i = 0; i < 4; ++i)
     {
-        if(!grow[i]) continue;
+        if(!grow[i] && !shrink[i]) continue;
         auto& allocation = i % 2 == 0 ? storage.geometry[i / 2] : storage.instances[i / 2];
         const auto& descriptor = i % 2 == 0 ? m_rayGeometryBuffer[i / 2] : m_rayInstanceBuffer[i / 2];
         old[i] = std::move(allocation);
         allocation = std::move(next[i]);
         descriptor->bufferInfoList.front() = bufferInfos[i];
-        if(!descriptorSet) continue;
         infos[count] = {allocation->buffer->vk(storage.device->deviceID), 0, allocation->capacity * sizeof(vsg::vec4)};
         auto& write = writes[count];
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = descriptorSet->vk(storage.device->deviceID);
+        write.dstSet = descriptorSet.vk(storage.device->deviceID);
         write.dstBinding = 7 + i;
         write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.descriptorType = descriptor->descriptorType;
         write.pBufferInfo = &infos[count++];
     }
-    // QtRender has waited for the preceding frame; the current command buffers
-    // have not been recorded yet. The old allocations live through this update.
+    // No submitted set is in use. Keep old allocations through the update.
     if(count) vkUpdateDescriptorSets(*storage.device, count, writes, 0, nullptr);
-    storage.geometryReplaced |= grow[0] || grow[2];
-    storage.instancesReplaced |= grow[1] || grow[3];
+    storage.geometryReplaced |= grow[0] || grow[2] || shrink[0] || shrink[2];
+    if(grow[1] || grow[3] || shrink[1] || shrink[3]) storage.instancesValid.fill(false);
     storage.failureLogged = false;
     const auto capacity = [](const auto& pages)
     {
@@ -353,7 +381,8 @@ bool ReflectionProbe::EnsureRayCapacity(size_t geometry, size_t instances, vsg::
             << "used" << geometry * sizeof(vsg::vec4) << instances * sizeof(vsg::vec4)
             << "pages" << (geometry > storage.pageVec4 ? 2 : geometry > 0 ? 1 : 0)
             << (instances > storage.pageVec4 ? 2 : instances > 0 ? 1 : 0)
-            << "limit" << storage.pageVec4 * sizeof(vsg::vec4);
+            << "limit" << storage.pageVec4 * sizeof(vsg::vec4)
+            << "reclaim" << int(anyShrink) << "frame" << storage.budget->Frame();
     return true;
 }
 
@@ -390,7 +419,7 @@ void ReflectionProbe::Reset()
     ClearRaster();
 }
 
-void ReflectionProbe::UpdateRayGeometry()
+void ReflectionProbe::UpdateRayGeometry(GpuFrames* frames)
 {
     if(m_scene.rayInstances.empty())
     {
@@ -402,17 +431,21 @@ void ReflectionProbe::UpdateRayGeometry()
     const bool entering = !m_rayValid;
     if(entering || m_rayRevision != m_scene.rayRevision || m_rayStorage->geometryReplaced)
     {
-        m_rayStorage->Write(m_scene.rayGeometry, m_rayStorage->geometry);
+        // The large immutable mesh is shared. Only a real mesh change (or
+        // re-entry after fallback) requires waiting for outstanding readers.
+        if(frames) frames->Drain();
+        m_rayStorage->Write(m_scene.rayGeometry, m_rayStorage->geometry, 0);
         m_rayRevision = m_scene.rayRevision;
         m_rayStorage->geometryReplaced = false;
         ++m_geometryUploads;
     }
     const size_t instances = (m_scene.rayInstances.size() - 3) / 6;
-    if(entering || m_rayInstanceCount != instances || m_rayStorage->instancesReplaced
-        || m_rayStorage->InstancesDiffer(m_scene.rayInstances))
+    const uint32_t slot = frames ? frames->WriteSlot() : 0;
+    if(entering || m_rayInstanceCount != instances) m_rayStorage->instancesValid.fill(false);
+    if(!m_rayStorage->instancesValid[slot] || m_rayStorage->InstancesDiffer(m_scene.rayInstances, slot))
     {
-        m_rayStorage->Write(m_scene.rayInstances, m_rayStorage->instances);
-        m_rayStorage->instancesReplaced = false;
+        m_rayStorage->Write(m_scene.rayInstances, m_rayStorage->instances, slot);
+        m_rayStorage->instancesValid[slot] = true;
         ++m_instanceUploads;
     }
     m_rayGeometrySize = m_scene.rayGeometry.size();
@@ -425,12 +458,14 @@ void ReflectionProbe::UpdateRayGeometry()
 }
 
 void ReflectionProbe::Update(const MapRenderer& renderer, const vsg::dvec3& eye, const vsg::dvec3& forward,
-                              vsg::DescriptorSet* descriptorSet)
+                              vsg::BindDescriptorSet& binding, GpuFrames* frames)
 {
     const double distance = renderer.reflectionDistance();
     if(renderer.reflectionWeight() <= 0.0f || !std::isfinite(distance) || distance <= 0.0)
     {
         if(m_positioned) Reset();
+        EnsureRayCapacity(0,0,*binding.descriptorSet,frames);
+        for(auto& offset:binding.dynamicOffsets) offset=0;
         return;
     }
     const auto focus = eye + forward * distance;
@@ -443,12 +478,23 @@ void ReflectionProbe::Update(const MapRenderer& renderer, const vsg::dvec3& eye,
         m_positioned = true;
     }
     const bool changed = m_scene.Update(renderer, m_origin, 2 * m_rayStorage->pageVec4,
-        [&](size_t geometry, size_t instances) { return EnsureRayCapacity(geometry, instances, descriptorSet); });
+        [&](size_t geometry, size_t instances) { return EnsureRayCapacity(geometry, instances, *binding.descriptorSet, frames); });
+    // ProbeScene can return early for an unchanged scene, but other windows may
+    // just have triggered shared pressure. Poll without rebuilding the scene.
+    if(m_rayStorage->budget->Pressured())
+        EnsureRayCapacity(m_scene.rayInstances.empty()?0:m_scene.rayGeometry.size(),m_scene.rayInstances.size(),*binding.descriptorSet,frames);
     const bool sourceChanged = changed || moved;
+    // A stationary frame can rotate back to a slot containing an older pose.
+    // vkCmdBindDescriptorSets copies these offsets while recording the frame.
+    if(sourceChanged || m_rayValid) UpdateRayGeometry(frames);
+    for(size_t page = 0; page < m_rayStorage->instances.size(); ++page)
+    {
+        const auto& allocation = m_rayStorage->instances[page];
+        binding.dynamicOffsets[page] = frames && allocation ? frames->WriteSlot() * allocation->stride : 0;
+    }
     std::vector<bool> changedChunks;
     if(sourceChanged)
     {
-        UpdateRayGeometry();
         // Keep small instances separate when the shader's eight boxes are full.
         std::vector<size_t> boxOrder(m_scene.bounds.size());
         std::iota(boxOrder.begin(), boxOrder.end(), size_t{0});

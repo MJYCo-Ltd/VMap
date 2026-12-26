@@ -13,6 +13,9 @@ add_library(SceneCore SHARED
     QtWindow.cpp
     QtViewPort.cpp
     QtRender.cpp
+    SceneRuntime.cpp
+    GpuFrames.cpp
+    GpuFrames.h
     HdrPass.cpp
     ProbeScene.cpp
     ProbeSceneCollect.cpp
@@ -21,6 +24,7 @@ add_library(SceneCore SHARED
     WinCapture.cpp
     MapControl.cpp
     MapRenderer.cpp
+    MapRendererCamera.cpp
     MapRendererLighting.cpp
     MapRendererMaterials.cpp
     MapRendererWorld.cpp
@@ -28,6 +32,7 @@ add_library(SceneCore SHARED
     MapRendererVisibility.cpp
     MapRendererPlots.cpp
     MapRendererModels.cpp
+    ModelLoader.cpp
     MapRendererSky.cpp
     MapRendererHud.cpp
     ModelEnvironment.cpp
@@ -116,6 +121,11 @@ target_include_directories(SceneCore
 )
 
 target_compile_definitions(SceneCore PRIVATE SCENECORE_LIBRARY)
+
+# The installed static library groups both process-global getters with member
+# definitions we need. Compile those objects locally instead of fetching or
+# editing vsgCs. Its remaining archive members resolve against the same ABI.
+include(SceneVsgCs.cmake)
 
 target_link_libraries(SceneCore
     PUBLIC

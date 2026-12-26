@@ -24,7 +24,7 @@ bool ContainsChild(const Group* group, const ISceneNode* node)
 template<typename Group>
 bool RemoveChild(Group* group, ISceneNode* node)
 {
-    if(!SceneTree::Remove(group->m_groupMutex, group->m_groupChildren, node)) return false;
+    if(!SceneTree::Remove(group, group->m_groupMutex, group->m_groupChildren, node)) return false;
     group->RequestGroupRender();
     return true;
 }
@@ -38,8 +38,7 @@ std::vector<ISceneNode*> CopyChildren(const Group* group)
 }
 
 #define VMAP_GROUP_IMPL(Class, IFace) \
-Class::Class(ISceneGraph* scene): IFace(scene) { Init(); } \
-void Class::InitNode() { m_pProgramNode = vsg::Group::create(); m_pRootNode = m_pProgramNode; } \
+Class::Class(ISceneGraph* scene): IFace(scene) {} \
 void Class::RequestGroupRender() { QtSceneGraph::RequestRender(m_pSceneGraph); } \
 bool Class::AddSceneNode(ISceneNode* node) { return AddChild(this, node); } \
 bool Class::ContainsSceneNode(const ISceneNode* node) const { return ContainsChild(this, node); } \

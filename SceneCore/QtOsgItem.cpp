@@ -4,6 +4,7 @@
 #include "SceneGraphManager.h"
 #include "SceneCore.h"
 #include <QQuickWindow>
+#include <QVariant>
 #include <SceneGraph/ISceneGraphManager.h>
 #include <ISceneCore.h>
 
@@ -18,7 +19,7 @@ QtOsgItem::~QtOsgItem()
 {
     if(m_pSceneGraph)
     {
-        if(auto* core = GetSceneCore())
+        if(auto* core = ExistingSceneCore())
         {
             if(auto* manager = core->GetSceneGraphManager())
             {
@@ -61,7 +62,7 @@ void QtOsgItem::itemChange(ItemChange change, const ItemChangeData& value)
 
 void QtOsgItem::EnsureScene()
 {
-    if(m_pSceneGraph || !window())
+    if(m_pSceneGraph || !window() || property("_vmapSceneReleased").toBool())
     {
         return;
     }
@@ -86,6 +87,19 @@ void QtOsgItem::EnsureScene()
         return;
     }
     m_pSceneGraph->SetQuickItem(this);
+    if(auto* owner = dynamic_cast<CSceneGraphManager*>(manager))
+    {
+        connect(owner, &CSceneGraphManager::SceneGraphRemoved, this, [this](ISceneGraph* scene)
+        {
+            if(scene == m_pSceneGraph)
+            {
+                m_pSceneGraph = nullptr;
+                // Manager-driven teardown is terminal for this item. Geometry
+                // events during window destruction must not create a new core.
+                setProperty("_vmapSceneReleased", true);
+            }
+        });
+    }
     if(auto* qtScene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph))
     {
         if(auto* qtWindow = qtScene->mainQtWindow())

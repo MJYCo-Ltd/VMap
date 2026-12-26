@@ -4,6 +4,10 @@
 #include <ISceneCore.h>
 
 class CSceneGraphManager;
+class CSceneCore;
+
+// Internal lifecycle lookup. Unlike GetSceneCore(), it never creates a core.
+CSceneCore* ExistingSceneCore();
 
 class CSceneCore : public ISceneCore
 {

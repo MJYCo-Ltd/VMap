@@ -1,4 +1,5 @@
 #include "MapRendererInternal.h"
+#include "SceneRuntime.h"
 
 namespace MapRendererDetail
 {
@@ -24,25 +25,21 @@ uint32_t SceneModelFlags(vsg::Node& root)
 vsg::ref_ptr<vsg::ShaderSet> ScenePbrShaderSet()
 {
     // Builder supplies one UV array. Never inherit the Cesium four-UV MODEL shader.
-    static auto shader = vsg::createPhysicsBasedRenderingShaderSet();
-    return shader;
+    return SceneRuntime::Current().pbr;
 }
 
 vsg::ref_ptr<vsg::ShaderSet> SkyShaderSet()
 {
-    static auto shader = vsg::createFlatShadedShaderSet();
-    return shader;
+    return SceneRuntime::Current().sky;
 }
 
 vsg::ref_ptr<vsg::Options> SceneOptions(const QString& modelDirectory)
 {
     auto options = vsg::Options::create();
-    if(auto env = vsgCs::RuntimeEnvironment::get(); env && env->options)
-    {
-        options->paths = env->options->paths;
-        options->shaderSets = env->options->shaderSets;
-        options->sharedObjects = env->options->sharedObjects;
-    }
+    auto env = SceneRuntime::Current().Environment();
+    options->paths = env->options->paths;
+    options->shaderSets = env->options->shaderSets;
+    options->sharedObjects = env->options->sharedObjects;
     options->shaderSets["pbr"] = ScenePbrShaderSet();
     options->shaderSets["flat"] = SkyShaderSet();
     options->add(vsgXchange::all::create());

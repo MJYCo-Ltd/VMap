@@ -27,9 +27,6 @@ public:
     void Touch();
 
 protected:
-    void InitNode() override;
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
     void RequestRender();
 
     ISceneGraph* m_scene{};
@@ -54,8 +51,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     ScenePos Position() const;
     SceneColor DrawColor() const { return Color(); }
     float DrawSize() const { return PointSize(); }
@@ -89,8 +84,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     SceneColor DrawColor() const { return Color(); }
 
 protected:
@@ -123,8 +116,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     SceneColor DrawColor() const { return Color(); }
 
 protected:
@@ -149,8 +140,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -176,8 +165,6 @@ public:
     ~CMapPointImpl() override;
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPointImpl* DrawPoint() const { return m_point; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -194,8 +181,6 @@ public:
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void Update() override { Touch(); }
     CLineImpl* DrawLine() const { return m_line; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -211,8 +196,6 @@ public:
     ~CMapPolygonImpl() override;
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPolygonImpl* DrawPolygon() const { return m_polygon; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -228,8 +211,6 @@ public:
     IMapSceneNode* AsMapSceneNode() override { return this; }
     void SetSceneNode(ISceneNode* node) override;
     ISceneNode* SceneNode() override;
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }

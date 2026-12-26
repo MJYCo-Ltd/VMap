@@ -336,14 +336,14 @@ bool ProbeScene::Update(const MapRenderer& renderer,const vsg::dvec3& origin,siz
         rayGeometry.max_size(),rayInstances.max_size()});
     const auto scanEpoch=++m_impl->scanEpoch;
     std::vector<const vsg::Node*> excluded{
-        renderer.m_skyRoot.get(), renderer.m_hudRoot.get(), renderer.m_onTopRoot.get(), renderer.m_flatRoot.get()};
-    if(renderer.m_defaultEarthContent && renderer.m_worldGroup) excluded.push_back(renderer.m_worldGroup);
-    const auto draws=CollectDraws(m_impl->generatedVertices,scanEpoch,excluded,renderer.m_sceneRoot);
+        renderer.skyRoot().get(), renderer.hudRoot().get(), renderer.onTopRoot().get(), renderer.flatRoot()};
+    if(auto* earth = renderer.defaultEarthRoot()) excluded.push_back(earth);
+    const auto draws=CollectDraws(m_impl->generatedVertices,scanEpoch,excluded,renderer.sceneRoot());
     for(auto it=m_impl->generatedVertices.begin();it!=m_impl->generatedVertices.end();)
         if(it->second.epoch!=scanEpoch) it=m_impl->generatedVertices.erase(it); else ++it;
     const auto sun=vsg::vec3(renderer.sunDirection());
-    const auto direct=renderer.m_sunLight ? renderer.m_sunLight->color*renderer.m_sunLight->intensity : vsg::vec3(0.0f,0.0f,0.0f);
-    const auto ambient=renderer.m_ambient ? renderer.m_ambient->color*renderer.m_ambient->intensity : vsg::vec3(0.0f,0.0f,0.0f);
+    const auto direct=renderer.directLight();
+    const auto ambient=renderer.ambientLight();
     const bool rayLightingChanged=UpdateRayLighting(rayInstances,sun,direct,ambient);
     uint64_t lightKey=1469598103934665603ull;
     for(float value : {sun.x,sun.y,sun.z,direct.r,direct.g,direct.b,ambient.r,ambient.g,ambient.b})
@@ -354,9 +354,9 @@ bool ProbeScene::Update(const MapRenderer& renderer,const vsg::dvec3& origin,siz
     // spatially remote chunks are rejected; this is never a camera-frustum test.
     vsg::dbox region;
     region.add(origin);
-    if(renderer.m_camera && renderer.m_camera->viewMatrix)
+    if(auto camera = renderer.camera(); camera && camera->viewMatrix)
     {
-        const auto inverse=vsg::inverse(renderer.m_camera->viewMatrix->transform());
+        const auto inverse=vsg::inverse(camera->viewMatrix->transform());
         const vsg::dvec3 eye(inverse[3][0],inverse[3][1],inverse[3][2]);
         if(std::isfinite(eye.x) && std::isfinite(eye.y) && std::isfinite(eye.z)) region.add(eye);
     }

@@ -41,7 +41,6 @@ CSpaceBackGroundImpl::CSpaceBackGroundImpl(ISceneGraph* scene):
     CPlotNodeBase(scene),
     m_matrix(Math::CMatrix::IDENTITY_MAT)
 {
-    Init();
 }
 
 void CSpaceBackGroundImpl::SetMaxVisibleMagnitude(int nMax)
@@ -193,13 +192,6 @@ CSpaceEnvImpl::CSpaceEnvImpl(ISceneGraph* scene):
     ISpaceEnv(scene),
     m_sun(1.0, 0.0, 0.0)
 {
-    Init();
-}
-
-void CSpaceEnvImpl::InitNode()
-{
-    m_pProgramNode = vsg::Group::create();
-    m_pRootNode = m_pProgramNode;
     EnsureJpl();
 }
 
@@ -350,7 +342,7 @@ bool CSpaceEnvImpl::ContainsSceneNode(const ISceneNode* node) const
 
 bool CSpaceEnvImpl::RemoveSceneNode(ISceneNode* node)
 {
-    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
+    if(!SceneTree::Remove(this, m_stateMutex, m_children, node)) return false;
     RequestRender();
     return true;
 }

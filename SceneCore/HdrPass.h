@@ -21,7 +21,7 @@ public:
     bool Resize(uint32_t width, uint32_t height);
     bool Active() const { return m_compositeGraph && m_width > 0 && m_height > 0; }
     // Returns true after the probe first supplies an atlas descriptor to compile.
-    bool Update(const MapRenderer& renderer);
+    bool Update(const MapRenderer& renderer, GpuFrames* frames = nullptr);
     void OnPresented() { m_framePresented = true; }
 
 private:

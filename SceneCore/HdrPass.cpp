@@ -69,8 +69,8 @@ bool HdrPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::RenderGr
     subpass.colorAttachments.push_back({0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
     subpass.depthStencilAttachments.push_back({1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL});
 
-    // The target is reused only after the previous frame has completed. These
-    // dependencies also order scene attachment writes before the composite read.
+    // A single graphics queue owns these images. Order the previous composite's
+    // samples before reuse, and this frame's writes before its composite.
     vsg::SubpassDependency incoming{};
     incoming.srcSubpass = VK_SUBPASS_EXTERNAL;
     incoming.dstSubpass = 0;
@@ -319,9 +319,9 @@ bool HdrPass::BuildTargets(uint32_t width, uint32_t height)
         {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -349,6 +349,7 @@ bool HdrPass::BuildTargets(uint32_t width, uint32_t height)
             m_reflectionProbe->geometryBuffer(1), m_reflectionProbe->instanceBuffer(1), m_weatherTexture,
             m_gfsTextures[0], m_gfsTextures[1], m_gfsTextures[2], m_gfsEnvelopeTexture, m_gfsProfileTexture});
     m_compositeBinding = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, m_compositeSet);
+    m_compositeBinding->dynamicOffsets = {0, 0};
     m_compositeState->add(m_compositeBinding);
     m_compositeState->addChild(vsg::Draw::create(3, 1, 0, 0));
     m_compositeView->children = {m_compositeState};
@@ -379,7 +380,7 @@ bool HdrPass::Resize(uint32_t width, uint32_t height)
     {
         return false;
     }
-    // QtRender already waits for device idle at the end of every submitted frame.
+    // SyncSurfaceSize retires the old targets before changing the render graph.
     if(!BuildTargets(width, height))
     {
         RestoreDirectRendering();
@@ -427,7 +428,7 @@ void HdrPass::RestoreDirectRendering()
     m_compositeBinding = {};
 }
 
-bool HdrPass::Update(const MapRenderer& renderer)
+bool HdrPass::Update(const MapRenderer& renderer, GpuFrames* frames)
 {
     if(!m_compositeGraph)
     {
@@ -581,7 +582,7 @@ bool HdrPass::Update(const MapRenderer& renderer)
         flowBlend * flowBlend * (3.0f - 2.0f * flowBlend), 0.0f);
     p[8].set(renderer.reflectionWeight(), 0.0f, 0.0f, 0.0f);
     const vsg::dvec3 eye(inverseView[3][0], inverseView[3][1], inverseView[3][2]);
-    m_reflectionProbe->Update(renderer, eye, forward, m_compositeSet);
+    m_reflectionProbe->Update(renderer, eye, forward, *m_compositeBinding, frames);
     m_reflectionProbe->WriteParameters(p, eye);
     p.dirty();
     const auto texture = m_reflectionProbe->texture();
@@ -598,6 +599,7 @@ bool HdrPass::Update(const MapRenderer& renderer)
     descriptors[16] = m_gfsProfileTexture;
     auto set = vsg::DescriptorSet::create(m_compositeSet->setLayout, descriptors);
     auto binding = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, m_compositeBinding->layout, 0, set);
+    binding->dynamicOffsets = m_compositeBinding->dynamicOffsets;
     // Recreate the command as well: VSG caches its compiled VkDescriptorSet.
     m_compositeState->stateCommands[1] = binding;
     m_compositeSet = set;

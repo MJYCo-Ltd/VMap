@@ -6,7 +6,7 @@
 
 namespace ResourcePaths
 {
-enum class Search { Direct, Data, ExistingThenData };
+enum class Search { Direct, Data };
 
 // Relative lookup policy is explicit; absolute names always retain their identity.
 inline QString Resolve(const std::string& path, Search search)
@@ -14,10 +14,7 @@ inline QString Resolve(const std::string& path, Search search)
     const QString requested = QString::fromStdString(path);
     if(requested.isEmpty() || QFileInfo(requested).isAbsolute() || search == Search::Direct)
         return requested;
-    const QString dataPath = QString::fromStdString(GetDataPath()) + requested;
-    if(search == Search::Data || (!QFileInfo::exists(requested) && QFileInfo::exists(dataPath)))
-        return dataPath;
-    return requested;
+    return QString::fromStdString(GetDataPath()) + requested;
 }
 
 inline std::string ImageryTemplate()

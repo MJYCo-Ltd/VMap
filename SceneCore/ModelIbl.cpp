@@ -419,7 +419,7 @@ vsg::ShaderStages ModelIbl::ForDepthReadOnly(const vsg::GraphicsPipeline& pipeli
 
 vsg::ref_ptr<vsg::ShaderSet> ModelIbl::EarthSurfaceShaderSet()
 {
-    static auto shader = [] {
+    return [] {
         // A fresh ShaderSet owns its stages and variants. Do not patch the
         // shared scene/model shader or inherit vsgCs' four-UV shader override.
         auto result = vsg::createPhysicsBasedRenderingShaderSet();
@@ -444,7 +444,6 @@ vsg::ref_ptr<vsg::ShaderSet> ModelIbl::EarthSurfaceShaderSet()
         qWarning() << "Earth surface shadows: native fragment source unavailable; keeping original receiver";
         return result;
     }();
-    return shader;
 }
 
 bool ModelIbl::Bind(vsg::Node& root, vsg::ref_ptr<vsg::DescriptorSet> environment)

@@ -125,9 +125,9 @@ vmap_add_check(VMapEarthLighting
             tests/EarthLightingCamera.cpp tests/EarthLightingSky.cpp
     LIBRARIES SceneCore ${VMAP_VERSIONMATH_ROOT}/Lib/Math.lib)
 vmap_add_check(VMapModelSupport
-    SOURCES tests/ModelSupport.cpp SceneCore/ModelIbl.cpp
+    SOURCES tests/ModelSupport.cpp SceneCore/ModelIbl.cpp SceneCore/ModelLoader.cpp
     INCLUDES SceneCore
-    LIBRARIES Qt6::Core vsg::vsg)
+    LIBRARIES Qt6::Gui vsg::vsg)
 vmap_add_check(VMapGfsCheck
     SOURCES tests/GfsCheck.cpp SceneCore/NoaaGfs.cpp
     INCLUDES SceneCore
@@ -147,11 +147,14 @@ vmap_add_check(VMapHostInputCheck
 vmap_add_check(VMapSceneTreeCheck
     SOURCES tests/SceneTreeCheck.cpp
     LIBRARIES SceneCore)
+vmap_add_check(VMapMultiSceneCheck
+    SOURCES tests/MultiSceneCheck.cpp
+    LIBRARIES SceneCore)
 vmap_add_check(VMapShapeCheck
     SOURCES tests/ShapeCheck.cpp
     INCLUDES Private
     LIBRARIES ExternShape)
 vmap_add_check(VMapRenderDataCheck
     SOURCES tests/RenderDataCheck.cpp
-    INCLUDES SceneCore Inc ${VMAP_VERSIONMATH_ROOT}/Inc ${VMAP_VERSIONMATH_ROOT}/Inc/Math
+    INCLUDES SceneCore Private Inc ${VMAP_VERSIONMATH_ROOT}/Inc ${VMAP_VERSIONMATH_ROOT}/Inc/Math
     LIBRARIES Qt6::Gui vsg::vsg ${VMAP_VERSIONMATH_ROOT}/Lib/Math.lib ${VMAP_VERSIONMATH_ROOT}/Lib/Satellite.lib)

@@ -8,13 +8,6 @@
 CSceneGroupImpl::CSceneGroupImpl(ISceneGraph* scene):
     ISceneGroup(scene)
 {
-    Init();
-}
-
-void CSceneGroupImpl::InitNode()
-{
-    m_pProgramNode = vsg::Group::create();
-    m_pRootNode = m_pProgramNode;
 }
 
 bool CSceneGroupImpl::AddSceneNode(ISceneNode* node)
@@ -31,7 +24,7 @@ bool CSceneGroupImpl::ContainsSceneNode(const ISceneNode* node) const
 
 bool CSceneGroupImpl::RemoveSceneNode(ISceneNode* node)
 {
-    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
+    if(!SceneTree::Remove(this, m_stateMutex, m_children, node)) return false;
     QtSceneGraph::RequestRender(m_pSceneGraph);
     return true;
 }
@@ -49,7 +42,6 @@ void CSceneGroupImpl::ShowTopChanged()
 CCommonNodeImpl::CCommonNodeImpl(ISceneGraph* scene):
     ICommonSceneNode(scene)
 {
-    Init();
 }
 
 void CCommonNodeImpl::ShowTopChanged()

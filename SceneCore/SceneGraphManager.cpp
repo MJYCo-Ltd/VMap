@@ -3,20 +3,29 @@
 #include "QtWindow.h"
 #include <algorithm>
 
+CSceneGraphManager::CSceneGraphManager() = default;
+
+CSceneGraphManager::~CSceneGraphManager()
+{
+    for(const auto& scene : m_scenes) emit SceneGraphRemoved(scene.get());
+    m_scenes.clear();
+}
+
 ISceneGraph* CSceneGraphManager::CreateSceneGraph(ISceneGraph::SceneGraphType type)
 {
-    auto* scene = new QtSceneGraph(type);
-    m_scenes.push_back(scene);
-    return scene;
+    auto scene = std::make_unique<QtSceneGraph>(type);
+    auto* result = scene.get();
+    m_scenes.push_back(std::move(scene));
+    return result;
 }
 
 ISceneGraph* CSceneGraphManager::FindSceneGraph(IWindow* window)
 {
-    for(auto* scene : m_scenes)
+    for(const auto& scene : m_scenes)
     {
         if(scene->ContainWindow(window))
         {
-            return scene;
+            return scene.get();
         }
     }
     return nullptr;
@@ -24,11 +33,11 @@ ISceneGraph* CSceneGraphManager::FindSceneGraph(IWindow* window)
 
 ISceneGraph* CSceneGraphManager::FindSceneGraph(QQuickItem* item)
 {
-    for(auto* scene : m_scenes)
+    for(const auto& scene : m_scenes)
     {
         if(scene->IsQuickItem(item))
         {
-            return scene;
+            return scene.get();
         }
     }
     return nullptr;
@@ -36,13 +45,18 @@ ISceneGraph* CSceneGraphManager::FindSceneGraph(QQuickItem* item)
 
 bool CSceneGraphManager::DeleteSceneGraph(ISceneGraph*& scene)
 {
-    auto* qtScene = dynamic_cast<QtSceneGraph*>(scene);
-    if(qtScene == nullptr)
+    // Compare identities before dereferencing: callers may hold a stale or
+    // foreign borrowed pointer, which this manager must never delete.
+    auto it = std::find_if(m_scenes.begin(), m_scenes.end(), [scene](const auto& owned)
+    {
+        return static_cast<ISceneGraph*>(owned.get()) == scene;
+    });
+    if(it == m_scenes.end())
     {
         return false;
     }
-    m_scenes.erase(std::remove(m_scenes.begin(), m_scenes.end(), qtScene), m_scenes.end());
-    delete qtScene;
+    emit SceneGraphRemoved(scene);
+    m_scenes.erase(it);
     scene = nullptr;
     return true;
 }

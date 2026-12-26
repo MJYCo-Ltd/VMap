@@ -306,7 +306,7 @@ unsigned int CTool::HitNode(int x, int y) const
     }
     unsigned int bestId = 0;
     double bestDist2 = std::numeric_limits<double>::max();
-    for(auto* child : scene->mapImpl()->Snapshot().children)
+    for(auto* child : scene->mapImpl()->Children())
     {
         HitNodeTree(scene->GetMap(), child, x, y, bestId, bestDist2);
     }

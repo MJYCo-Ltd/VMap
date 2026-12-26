@@ -92,7 +92,6 @@ CSatelliteImpl::CSatelliteImpl(ISceneGraph* scene):
     CPlotNodeBase(scene),
     m_ecfPv(EmptyPv())
 {
-    Init();
     m_sColor = SceneColor(0.1f, 1.0f, 0.2f, 1.0f);
 }
 
@@ -195,11 +194,12 @@ void CSatelliteImpl::UpdateJ2000OribitShow(double beginTime, double duration)
 
 void CSatelliteImpl::AddSensor(int id, ISensor* sensor)
 {
-    if(!sensor) return;
-    const bool added = SceneTree::Add(this, m_stateMutex, m_children, sensor);
     {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        if(!SceneTree::CanAttach(this, sensor)) return;
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        if(!added && std::find(m_children.begin(), m_children.end(), sensor) == m_children.end()) return;
+        if(SceneTree::InsertLocked(m_children, sensor))
+            QtSceneGraph::StructureChanged(GetBoundSceneGraph());
         m_sensors[id] = sensor;
     }
     Touch();
@@ -258,7 +258,15 @@ bool CSatelliteImpl::ContainsSceneNode(const ISceneNode* node) const
 
 bool CSatelliteImpl::RemoveSceneNode(ISceneNode* node)
 {
-    if(!SceneTree::Remove(m_stateMutex, m_children, node)) return false;
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(!SceneTree::EraseLocked(m_children, node)) return false;
+        QtSceneGraph::StructureChanged(GetBoundSceneGraph());
+        for(auto it = m_sensors.begin(); it != m_sensors.end();)
+            if(it->second == node) it = m_sensors.erase(it);
+            else ++it;
+    }
     Touch();
     return true;
 }
@@ -403,7 +411,6 @@ COribitImpl::COribitImpl(ISceneGraph* scene):
     IOribit(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 void COribitImpl::SetOribitColor(const SceneColor& color)

@@ -12,7 +12,7 @@ VMap 面向 [Map](https://github.com/MJYCo-Ltd/Map) 的地图与三维地球业�
 
 ## 快速开始
 
-1. 准备依赖：本地 vcpkg（含 VSG、Cesium Native 等）、vsgCs 安装目录、VersionMath、Qt 6.11、Vulkan SDK、VS 2022/2026 MSVC。
+1. 准备本地 vcpkg（含 VSG、Cesium Native 等）、静态 vsgCs 1.1.0 及其匹配源码、VersionMath、Qt 6.11、Vulkan SDK 和 VS 2022/2026 MSVC。构建 SceneCore 所需的 `VMAP_VSGCS_SOURCE_DIR` 见[使用说明](docs/使用说明.md)。
 2. 按本机路径修改 `CMakeLists.txt` / `build-vmap.bat` 中的 `VMAP_*` 与 Qt、vcpkg 路径（或使用 CMake 缓存覆盖）。
 3. 编译：
 

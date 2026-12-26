@@ -13,26 +13,29 @@ int main(int argc, char* argv[])
     }
 
     QApplication app(argc, argv);
-    MainWindow window;
-    window.show();
-
-    auto* scene = GetSceneCore()->GetSceneGraphManager()->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
-    if(!scene)
+    int result = -1;
     {
-        qCritical() << "场景初始化失败";
-        CloseSceneCore();
-        return -1;
-    }
+        MainWindow window;
+        window.show();
 
-    window.SetSecenGraph(scene);
-    if(QWidget* widget = scene->GetMainWindow()->ToWidget())
-    {
-        window.setCentralWidget(widget);
-    }
-    scene->Run();
+        auto* scene = GetSceneCore()->GetSceneGraphManager()->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+        if(!scene)
+        {
+            qCritical() << "场景初始化失败";
+            CloseSceneCore();
+            return -1;
+        }
 
-    const int result = app.exec();
-    window.SetSecenGraph(nullptr);
+        window.SetSecenGraph(scene);
+        if(QWidget* widget = scene->GetMainWindow()->ToWidget())
+        {
+            window.setCentralWidget(widget);
+        }
+        scene->Run();
+
+        result = app.exec();
+        window.SetSecenGraph(nullptr);
+    } // Destroy Qt's host first; scene teardown observes guarded window pointers.
     CloseSceneCore();
     return result;
 }

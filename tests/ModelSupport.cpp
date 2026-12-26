@@ -1,10 +1,12 @@
 #include "ModelSupport.h"
 #include "ModelIbl.h"
+#include "ModelLoader.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <cmath>
 #include <iostream>
+#include <thread>
 
 namespace
 {
@@ -57,6 +59,191 @@ bool Check(bool condition, const char* description)
 {
     if(!condition) std::cerr << "FAIL: " << description << '\n';
     return condition;
+}
+
+bool WaitModel(const ModelLoader::Ticket& job, ModelLoader::Status expected)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        if(job->status.load(std::memory_order_acquire) == expected) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return Check(false, "model worker completion deadline");
+}
+
+ModelLoader::Ticket WaitReplacement(ModelLoader& loader, const QString& path, const ModelLoader::Ticket& old)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(std::chrono::steady_clock::now() < deadline)
+    {
+        auto ticket = loader.Request(path);
+        if(ticket && ticket != old) return ticket;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Check(false, "background source invalidation deadline");
+    return {};
+}
+
+class CompletedModelReader : public vsg::Inherit<vsg::ReaderWriter, CompletedModelReader>
+{
+public:
+    mutable std::atomic_bool partial{false};
+    vsg::ref_ptr<vsg::Object> read(const vsg::Path& path, vsg::ref_ptr<const vsg::Options>) const override
+    {
+        if(QFileInfo(QString::fromStdString(path.string())).fileName() != "model.obj") return {};
+        QFile file(QString::fromStdString(path.string()));
+        if(!file.open(QIODevice::ReadOnly)) return {};
+        if(file.readAll() != "complete OBJ")
+        {
+            partial.store(true);
+            return {};
+        }
+        return vsg::Group::create();
+    }
+};
+
+bool CheckLoader()
+{
+    QTemporaryDir directory;
+    if(!Check(directory.isValid(), "loader temporary directory")) return false;
+    const auto firstPath = directory.filePath("first/model.obj");
+    const auto secondPath = directory.filePath("second/model.obj");
+    if(!Check(QDir().mkpath(QFileInfo(firstPath).absolutePath()) &&
+        QDir().mkpath(QFileInfo(secondPath).absolutePath()) && Save(firstPath, "first") &&
+        Save(secondPath, "second"), "same-name resource fixtures")) return false;
+    if(!Check(ModelSupport::ConvertedModelPath(firstPath, directory.path()) !=
+        ModelSupport::ConvertedModelPath(secondPath, directory.path()), "conversion cache isolates full source paths")) return false;
+
+    std::atomic_bool release{false};
+    std::atomic_int reads{0};
+    ModelLoader loader([&](const QString& path, const std::atomic_bool& cancel) -> vsg::ref_ptr<vsg::Node> {
+        ++reads;
+        while(!release.load() && !cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(cancel.load() || !QFileInfo::exists(path)) return {};
+        return vsg::Group::create();
+    }, {}, {}, std::chrono::milliseconds(20));
+    loader.BeginFrame();
+    const auto first = loader.Request(firstPath);
+    const auto second = loader.Request(secondPath);
+    if(!Check(first && second && first != second && loader.Request(firstPath) == first,
+        "same identity coalesces and different directories remain distinct")) return false;
+    loader.EndFrame();
+    loader.BeginFrame();
+    if(!Check(loader.Request(secondPath) == second, "remaining consumer retains pending request")) return false;
+    loader.EndFrame();
+    release = true;
+    if(!WaitModel(first, ModelLoader::Status::Cancelled) || !WaitModel(second, ModelLoader::Status::Ready)) return false;
+    const int completedReads = reads.load();
+    if(!Check(loader.Request(secondPath) == second && reads.load() == completedReads,
+        "ready resources reuse their prototype without another read")) return false;
+    const auto oldModel = second->model;
+    const auto oldCachePath = ModelSupport::ConvertedModelPath(secondPath, directory.path());
+    if(!Check(Save(secondPath, "changed source with another version"), "update source version")) return false;
+    loader.BeginFrame();
+    const auto changed = WaitReplacement(loader, secondPath, second);
+    loader.EndFrame();
+    if(!Check(changed && changed != second && oldCachePath != ModelSupport::ConvertedModelPath(secondPath, directory.path()),
+        "source changes invalidate memory and conversion cache")) return false;
+    if(!WaitModel(changed, ModelLoader::Status::Ready) ||
+        !Check(changed->model != oldModel && second->model == oldModel, "late/new version does not overwrite an old ticket")) return false;
+    const auto missingPath = directory.filePath("missing.obj");
+    loader.BeginFrame();
+    const auto missing = loader.Request(missingPath);
+    loader.Request(secondPath);
+    loader.EndFrame();
+    if(!WaitModel(missing, ModelLoader::Status::Failed)) return false;
+    if(!Check(loader.Request(missingPath) == missing, "failure has bounded retry backoff")) return false;
+    if(!Check(Save(missingPath, "now available"), "restore failed resource")) return false;
+    const auto retry = WaitReplacement(loader, missingPath, missing);
+    if(!Check(retry && retry != missing, "background version check retries changed failed source") ||
+        !WaitModel(retry, ModelLoader::Status::Ready)) return false;
+    loader.Stop();
+
+    // Two independent consumers share one immutable decoded image. Publication
+    // changes are polled without invoking the model reader or touching Vulkan.
+    std::atomic_bool imageGate{false};
+    ModelLoader images([&](const QString&, const std::atomic_bool& cancel) -> vsg::ref_ptr<vsg::Node> {
+        while(!imageGate.load() && !cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return {};
+    },
+        directory.path() + "/", {}, std::chrono::milliseconds(20));
+    QImage pixels(2, 2, QImage::Format_RGBA8888);
+    pixels.fill(QColor(11, 22, 33, 44));
+    pixels.setPixelColor(0, 1, QColor(99, 88, 77, 66));
+    const auto imagePath = directory.filePath("shared.png");
+    if(!Check(pixels.save(imagePath), "image fixture")) return false;
+    ModelLoader::Images firstView, secondView;
+    images.BeginFrame();
+    const auto imageBlocker = images.Request(firstPath);
+    if(!WaitModel(imageBlocker, ModelLoader::Status::Loading)) return false;
+    firstView.Poll(images); secondView.Poll(images);
+    firstView.Read("shared.png"); secondView.Read("shared.png");
+    const auto image = images.RequestImage("shared.png");
+    if(!Check(image == images.RequestImage(imagePath), "relative data and absolute image requests coalesce")) return false;
+    images.EndFrame();
+    imageGate = true;
+    if(!WaitModel(image, ModelLoader::Status::Ready) ||
+        !Check(firstView.Poll(images) && secondView.Poll(images) &&
+            firstView.Read("shared.png").pixelColor(0, 0) == QColor(11, 22, 33, 44) &&
+            firstView.Read("shared.png").pixelColor(0, 1) == QColor(99, 88, 77, 66) &&
+            secondView.Read("shared.png").constBits() == image->image.constBits(), "shared image completion retains orientation and alpha")) return false;
+    pixels = QImage(3, 2, QImage::Format_RGBA8888);
+    pixels.fill(QColor(55, 66, 77, 88));
+    if(!Check(pixels.save(imagePath), "replace image data")) return false;
+    const auto imageDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    ModelLoader::Ticket updated;
+    while(std::chrono::steady_clock::now() < imageDeadline)
+    {
+        firstView.Poll(images); secondView.Poll(images);
+        updated = images.RequestImage("shared.png");
+        if(updated != image && updated && updated->status.load(std::memory_order_acquire) == ModelLoader::Status::Ready) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    firstView.Poll(images); secondView.Poll(images);
+    if(!Check(updated && updated != image && firstView.Read("shared.png").width() == 3 &&
+        secondView.Read("shared.png").pixelColor(0, 0) == QColor(55, 66, 77, 88) && image->image.width() == 2,
+        "image source update reaches both consumers without mutating the old publication")) return false;
+    const auto broken = images.RequestImage("broken.png");
+    if(!WaitModel(broken, ModelLoader::Status::Failed) ||
+        !Check(images.RequestImage("broken.png") == broken, "image failures retain retry backoff")) return false;
+    images.Stop();
+
+    const auto versionedPath = directory.filePath("versioned/model.obj");
+    if(!Check(QDir().mkpath(QFileInfo(versionedPath).absolutePath()) && Save(versionedPath, "complete OBJ"),
+        "versioned reader fixture")) return false;
+    auto versionReader = CompletedModelReader::create();
+    auto readOptions = vsg::Options::create();
+    readOptions->add(versionReader);
+    std::atomic_bool keepReading{false};
+    const auto initial = ModelLoader::Read(versionedPath, readOptions, directory.path(), keepReading);
+    if(!Check(initial && Save(versionedPath, "changed incomplete OBJ") &&
+        !ModelLoader::Read(versionedPath, readOptions, directory.path(), keepReading) && versionReader->partial.load(),
+        "VSG filename cache cannot bypass a source edit")) return false;
+
+    // Hold the actual worker while filling its queue, then stop it while active.
+    std::atomic_bool entered{false};
+    ModelLoader bounded([&](const QString&, const std::atomic_bool& cancel) -> vsg::ref_ptr<vsg::Node> {
+        entered = true;
+        while(!cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return {};
+    });
+    bounded.BeginFrame();
+    const auto active = bounded.Request(firstPath);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while(!entered.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if(!Check(entered.load(), "worker starts asynchronously")) return false;
+    const auto cancelledImage = bounded.RequestImage(imagePath);
+    int queued = cancelledImage ? 1 : 0;
+    for(int i = 0; i < 40; ++i)
+        if(bounded.Request(directory.filePath(QString::number(i) + ".obj"))) ++queued;
+    if(!Check(queued == 32, "pending model queue is bounded")) return false;
+    const auto stopStarted = std::chrono::steady_clock::now();
+    bounded.Stop();
+    return Check(cancelledImage && cancelledImage->status.load() == ModelLoader::Status::Cancelled &&
+        active->cancel.load() && active->status.load() == ModelLoader::Status::Cancelled &&
+        std::chrono::steady_clock::now() - stopStarted < std::chrono::seconds(1), "shutdown cancels and joins active IO");
 }
 
 bool CheckConversion()
@@ -122,6 +309,68 @@ bool CheckConversion()
         "tools subdirectory precedes environment")) return false;
     if(!Check(QFile::remove(tools) && ModelSupport::FindOsgConv(root) == external,
         "absolute environment tool with spaces")) return false;
+
+    // Run this executable as a controlled child, rather than relying on a real
+    // converter or shell. It writes an incomplete OBJ before waiting to be killed.
+    const QString stalledSource = directory.filePath("waiting.vmap-conversion-wait");
+    if(!Check(Save(stalledSource, "fixture"), "conversion cancellation fixture")) return false;
+    qputenv("VMAP_OSGCONV", QCoreApplication::applicationFilePath().toLocal8Bit());
+    std::atomic_bool cancel{false};
+    bool partialSeen = false;
+    std::thread stop([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while(!QFileInfo::exists(dest) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        partialSeen = QFileInfo::exists(dest);
+        cancel.store(true);
+    });
+    auto started = std::chrono::steady_clock::now();
+    const bool cancelledConversion = ModelSupport::ConvertModelWithOsgConv(stalledSource, dest, root, &cancel);
+    stop.join();
+    if(!Check(partialSeen && !cancelledConversion && !QFileInfo::exists(dest) &&
+        std::chrono::steady_clock::now() - started < std::chrono::seconds(2),
+        "cancel conversion promptly and discard partial output")) return false;
+    started = std::chrono::steady_clock::now();
+    if(!Check(!ModelSupport::ConvertModelWithOsgConv(stalledSource, dest, root, nullptr, 100) &&
+        !QFileInfo::exists(dest) && std::chrono::steady_clock::now() - started < std::chrono::seconds(2),
+        "conversion timeout kills the child and discards partial output")) return false;
+
+    const auto sharedSource = directory.filePath("success.vmap-conversion-success.osgt");
+    if(!Check(Save(sharedSource, "fixture"), "shared conversion fixture")) return false;
+    const auto sharedDest = ModelSupport::ConvertedModelPath(sharedSource, root);
+    bool converted = false;
+    std::thread writer([&] {
+        converted = ModelSupport::ConvertModelWithOsgConv(sharedSource, sharedDest, root);
+    });
+    const auto writerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while(!QFileInfo::exists(sharedDest) && std::chrono::steady_clock::now() < writerDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool writerActive = QFileInfo::exists(sharedDest);
+    std::atomic_bool cancelWaiting{false};
+    std::thread waiterCancellation([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        cancelWaiting.store(true);
+    });
+    const bool cancelledWaiter = ModelSupport::ConvertModelWithOsgConv(sharedSource, sharedDest, root, &cancelWaiting);
+    waiterCancellation.join();
+    auto reader = CompletedModelReader::create();
+    auto options = vsg::Options::create();
+    options->add(reader);
+    std::atomic_bool keepReading{false};
+    std::atomic_bool readFinished{false};
+    vsg::ref_ptr<vsg::Node> complete;
+    std::thread cacheReader([&] {
+        complete = ModelLoader::Read(sharedSource, options, root, keepReading);
+        readFinished.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool waitedForWriter = !readFinished.load();
+    const bool releasedWriter = Save(sharedDest + ".release", "finish");
+    cacheReader.join();
+    writer.join();
+    if(!Check(writerActive && waitedForWriter && releasedWriter && converted && !cancelledWaiter && complete && !reader->partial.load() &&
+        QFileInfo::exists(sharedDest + ".ready"),
+        "shared conversion publishes only complete cache and cancelled waiter preserves writer output")) return false;
 
     if(realTool.isEmpty())
     {
@@ -228,7 +477,22 @@ bool Same(const vsg::PbrMaterial& a, const vsg::PbrMaterial& b)
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    if(!CheckConversion()) return 1;
+    if(argc == 3 && QString::fromLocal8Bit(argv[1]).endsWith(".vmap-conversion-wait"))
+    {
+        Save(QString::fromLocal8Bit(argv[2]), "partial OBJ");
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        return 0;
+    }
+    if(argc == 3 && QString::fromLocal8Bit(argv[1]).endsWith(".vmap-conversion-success.osgt"))
+    {
+        const auto output = QString::fromLocal8Bit(argv[2]);
+        Save(output, "partial OBJ");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while(!QFileInfo::exists(output + ".release") && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return Save(output, "complete OBJ") ? 0 : 1;
+    }
+    if(!CheckConversion() || !CheckLoader()) return 1;
     QTemporaryDir directory;
     if(!Check(directory.isValid(), "temporary directory")) return 1;
     auto reader = ModelSupport::SgiReader::create();
@@ -260,6 +524,15 @@ int main(int argc, char** argv)
     ModelSupport::ConfigureOptions(*options, directory.path());
     auto relocated = vsg::read_cast<vsg::Data>("E:/obsolete/location/raw.png", options);
     if(!Check(relocated && relocated->width() == 2, "historical PNG path resolves same-basename SGI")) return 1;
+    auto replaced = SgiFixture(false);
+    replaced[514] = 99;
+    replaced.append('\0'); // A new file size gives a deterministic metadata version.
+    const auto rawPath = directory.filePath("raw.rgb");
+    const auto oldPixels = reader->read(vsg::Path(rawPath.toStdString()));
+    if(!Check(Save(rawPath, replaced), "replace cached SGI")) return 1;
+    auto newPixels = reader->read(vsg::Path(rawPath.toStdString())).cast<vsg::ubvec4Array2D>();
+    if(!Check(newPixels && newPixels != oldPixels && (*newPixels)(0,0).r == 99,
+        "SGI metadata version invalidates a cached texture")) return 1;
 
     auto material = vsg::PbrMaterialValue::create();
     auto& m = material->value();

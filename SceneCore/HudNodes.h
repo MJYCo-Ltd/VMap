@@ -35,8 +35,6 @@ class CHudTextImpl : public IHudText, public CHudNodeBase
 public:
     explicit CHudTextImpl(ISceneGraph* scene);
     IHudNode* AsHudNode() override { return this; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -54,8 +52,6 @@ class CHudImageImpl : public IHudImage, public CHudNodeBase
 public:
     explicit CHudImageImpl(ISceneGraph* scene);
     IHudNode* AsHudNode() override { return this; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     double Angle() const { return m_dAngle; }
     SceneImageSize ImageSize() const { return m_stImageSize; }
 
@@ -77,8 +73,6 @@ public:
     bool SubObserver(IHudButtonObserver* observer) override;
     bool UnSubObserver(IHudButtonObserver* observer) override;
     void NotifyClick();
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -108,8 +102,6 @@ public:
     bool SubObserver(const IHudLayoutMouseObserver* observer) override;
     bool UnSubObserver(const IHudLayoutMouseObserver* observer) override;
     std::vector<IHudNode*> Children() const;
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -136,8 +128,6 @@ public:
     void SetCurrentHaveSelect(bool selected) override { m_selected = selected; }
     std::vector<IHudNode*> Children() const;
     bool HandleClick(int x, int y, int width, int height);
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override { Touch(); }

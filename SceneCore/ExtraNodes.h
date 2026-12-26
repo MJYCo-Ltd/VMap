@@ -22,9 +22,7 @@
 #define VMAP_NODE_STUBS \
     VMAP_ALWAYS_ON_TOP \
     VMAP_NODE_ABILITY \
-    void AbilityChanged() override { Touch(); } \
-    void BindVisualOverlay(vsg::StateGroup*) override {} \
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
+    void AbilityChanged() override { Touch(); }
 
 class CImageImpl : public IImage, public CPlotNodeBase
 {
@@ -64,8 +62,6 @@ public:
     ScenePos LeftUp() const;
     ScenePos RightDown() const;
     std::string BoundImage() const;
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 protected:
     void VisibleChanged() override { Touch(); }
     void TerrainTypeChanged() override { Touch(); }
@@ -111,8 +107,6 @@ public:
     ~CMapPolygon3DImpl() override;
     IMapSceneNode* AsMapSceneNode() override { return this; }
     CPolygon3DImpl* DrawPolygon() const { return m_polygon; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 protected:
     void VisibleChanged() override { Touch(); }
     void TerrainTypeChanged() override { Touch(); }
@@ -126,8 +120,6 @@ public:
     ISceneModel* AsSceneModel() override { return this; }
     void SetPath(const std::string& path) { m_path = path; Touch(); }
     std::string Path() const { return m_path; }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 protected:
     void VisibleChanged() override { Touch(); }
     void InitAttitudeChanged() override { Touch(); }

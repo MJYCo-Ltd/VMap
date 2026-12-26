@@ -191,21 +191,18 @@ CHudTextImpl::CHudTextImpl(ISceneGraph* scene):
     IHudText(scene),
     CHudNodeBase(scene)
 {
-    Init();
 }
 
 CHudImageImpl::CHudImageImpl(ISceneGraph* scene):
     IHudImage(scene),
     CHudNodeBase(scene)
 {
-    Init();
 }
 
 CHudButtonImpl::CHudButtonImpl(ISceneGraph* scene):
     IHudButton(scene),
     CHudNodeBase(scene)
 {
-    Init();
 }
 
 CHudButtonImpl::~CHudButtonImpl()
@@ -232,7 +229,6 @@ CHudLayoutImpl::CHudLayoutImpl(ISceneGraph* scene):
     IHudLayout(scene),
     CHudNodeBase(scene)
 {
-    Init();
 }
 
 bool CHudLayoutImpl::AddHudNode(IHudNode* node)
@@ -306,7 +302,6 @@ CViewHud::CViewHud(ISceneGraph* scene):
     IViewHud(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 bool CViewHud::AddHudNode(IHudNode* node)

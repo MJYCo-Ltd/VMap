@@ -1,5 +1,6 @@
 #include "VisualDepth.h"
 #include "GeoMath.h"
+#include "SceneRuntime.h"
 
 #include <vsg/all.h>
 
@@ -57,7 +58,7 @@ vsg::ref_ptr<vsg::RenderPass> CreateOffscreenRenderPass(vsg::Device* device, VkF
     vsg::SubpassDependency depthToTransfer{};
     depthToTransfer.srcSubpass = 0;
     depthToTransfer.dstSubpass = VK_SUBPASS_EXTERNAL;
-    depthToTransfer.srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    depthToTransfer.srcStageMask = depthDependency.srcStageMask;
     depthToTransfer.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
     depthToTransfer.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     depthToTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -195,7 +196,7 @@ bool VisualDepthPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::
     renderGraph->addChild(m_view);
 
     auto barrierToTransfer = vsg::PipelineBarrier::create(
-        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0,
         vsg::ImageMemoryBarrier::create(
@@ -246,10 +247,7 @@ bool VisualDepthPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::
 
     auto existingTransfer = m_device->transferTask;
     m_task = vsg::RecordAndSubmitTask::create(m_device, 1);
-    if(existingTransfer)
-    {
-        m_device->transferTask = existingTransfer;
-    }
+    m_device->transferTask = existingTransfer;
     m_task->commandGraphs = {m_commandGraph};
     m_task->queue = graphicsQueue;
     if(m_task->transferTask)
@@ -350,16 +348,23 @@ bool VisualDepthPass::Capture()
     {
         return false;
     }
+    std::shared_lock gate(SceneRuntime::DeviceGate());
     m_task->advance();
-    auto frameStamp = vsg::FrameStamp::create();
-    if(m_task->submit(frameStamp) != VK_SUCCESS)
+    const auto result = m_task->submit(vsg::FrameStamp::create());
+    if(result != VK_SUCCESS)
     {
+        // VSG may have attached dependencies before a failed queue submit.
+        // Never reuse that unsignalled fence. Keep resources until shutdown.
+        m_ready = false;
+        if(result == VK_ERROR_DEVICE_LOST) throw vsg::Exception{"Visual depth device lost", result};
         return false;
     }
-    if(m_task->queue)
-    {
-        m_task->queue->waitIdle();
-    }
+    const auto fence = m_task->fence();
+    if(!fence->hasDependencies()) return false;
+    const auto completed = fence->wait(UINT64_MAX);
+    if(completed != VK_SUCCESS) throw vsg::Exception{"Visual depth readback fence failed", completed};
+    fence->resetFenceAndDependencies();
+    gate.unlock();
     return ReadDepth();
 }
 

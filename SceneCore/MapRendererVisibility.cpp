@@ -1,8 +1,10 @@
 #include "MapRendererInternal.h"
+#include "SceneRuntime.h"
 #include "RenderView.h"
 #include "FlashTiming.h"
 #include "RenderMetadata.h"
 #include "SceneTraversal.h"
+#include <unordered_map>
 
 namespace MapRendererDetail
 {
@@ -49,9 +51,17 @@ vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthReadOnlyPipeline(const vsg::Graphi
 class ApplyAlwaysOnTopVisitor : public vsg::Visitor
 {
 public:
-    explicit ApplyAlwaysOnTopVisitor(bool onTop):
-        m_onTop(onTop)
+    // Each registry group owns its local drawables. Nested business groups
+    // are visited separately, once their inherited state is known.
+    std::unordered_map<vsg::Node*, bool> targets;
+
+    void Apply()
     {
+        for(const auto& [root, onTop] : targets)
+        {
+            m_onTop = onTop;
+            root->traverse(*this);
+        }
     }
 
     void apply(vsg::StateGroup& group) override
@@ -68,9 +78,12 @@ public:
                 {
                     if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
                     {
-                        command = vsg::BindGraphicsPipeline::create(CloneDepthReadOnlyPipeline(bind->pipeline, true));
+                        // Tiles share source pipelines. Keep commands local to each
+                        // group, but compile one depth variant per source in this visit.
+                        auto [entry, inserted] = m_variants.try_emplace(bind->pipeline.get());
+                        if(inserted) entry->second = CloneDepthReadOnlyPipeline(bind->pipeline, true);
+                        command = vsg::BindGraphicsPipeline::create(entry->second);
                         changed = true;
-                        ++pipelines;
                     }
                 }
             }
@@ -86,14 +99,14 @@ public:
 
     void apply(vsg::Node& node) override
     {
-        node.traverse(*this);
+        if(!targets.contains(&node)) node.traverse(*this);
     }
 
     bool changed{false};
-    int pipelines{0};
 
 private:
     bool m_onTop{false};
+    std::unordered_map<const vsg::GraphicsPipeline*, vsg::ref_ptr<vsg::GraphicsPipeline>> m_variants;
 };
 
 class ApplyDepthWriteOffVisitor : public vsg::Visitor
@@ -132,21 +145,7 @@ void ApplyDepthWriteOff(vsg::Node* node)
 
 using namespace MapRendererDetail;
 
-void MapRenderer::ApplyAlwaysOnTop(vsg::Node* node, bool onTop)
-{
-    if(!node)
-    {
-        return;
-    }
-    ApplyAlwaysOnTopVisitor visitor(onTop);
-    node->accept(visitor);
-    if(visitor.changed)
-    {
-        m_compileNeeded = true;
-    }
-}
-
-void MapRenderer::MatchNodeAbilities(ISceneNode* node)
+void VisibilityRenderer::MatchNodeAbilities(ISceneNode* node)
 {
     struct MatchNodeAbilitiesVisit;
     SceneTree::Visit<MatchNodeAbilitiesVisit> visit(node);
@@ -158,17 +157,14 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
     auto restorePlot = [this](ISceneNode* target)
     {
         if(auto* osg = dynamic_cast<IOsgSceneNode*>(target))
-            m_compileNeeded |= ModelSupport::Restore(osg->GetRealNode());
+            m_compileNeeded |= ModelSupport::Restore(m_nodes.Group(osg));
         if(auto* plot = dynamic_cast<CPlotNodeBase*>(target))
         {
-            m_appliedPlotRevision.erase(plot);
-            RebuildPlot(plot);
-            m_appliedPlotRevision[plot] = plot->Revision();
-            m_compileNeeded = true;
+            m_plots.RestorePlot(plot);
         }
         else if(auto* osg = dynamic_cast<IOsgSceneNode*>(target))
         {
-            ApplyPbrMaterial(osg->GetRealNode(), SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.08f, 0.55f, false);
+            ApplyPbrMaterial(m_nodes.Group(osg), SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.08f, 0.55f, false);
             m_compileNeeded = true;
         }
     };
@@ -206,7 +202,7 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
                     {
                         if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
                         {
-                            ApplyPlotTint(osg->GetRealNode(), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
+                            ApplyPlotTint(m_nodes.Group(osg), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
                             m_compileNeeded = true;
                         }
                     }
@@ -220,7 +216,7 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
                 {
                     if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
                     {
-                        ApplyPlotTint(osg->GetRealNode(), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
+                        ApplyPlotTint(m_nodes.Group(osg), flash->GetFlashColor(), 0.05f, 0.45f, true, m_compileNeeded);
                     }
                 }
             }
@@ -231,10 +227,10 @@ void MapRenderer::MatchNodeAbilities(ISceneNode* node)
             }
         }
     }
-    for(auto* child : SceneTree::Children(node)) MatchNodeAbilities(child);
+    for(auto* child : SceneTree::ChildrenView(node)) MatchNodeAbilities(child);
 }
 
-void MapRenderer::MatchVisualGroups(ISceneNode* node)
+void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
 {
     if(!node)
     {
@@ -258,7 +254,7 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
             m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
                                   std::max(1.0, distance * 1.0e-4),
                                   distance + 2.0 * GeoMath::SemiMajorAxis());
-            for(auto* child : SceneTree::Children(current))
+            for(auto* child : SceneTree::ChildrenView(current))
             {
                 vsg::dvec3 target;
                 bool haveTarget = false;
@@ -279,7 +275,7 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
                 }
                 else
                 {
-                    haveTarget = TrackCenter(child, target);
+                    haveTarget = m_camera.TrackCenter(child, target);
                 }
                 if(!haveTarget)
                 {
@@ -317,21 +313,21 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
                 const SceneColor color = visible ? SceneColor(0.1f, 0.95f, 0.2f, 1.0f) : SceneColor(0.95f, 0.15f, 0.1f, 1.0f);
                 if(auto* osg = dynamic_cast<IOsgSceneNode*>(child))
                 {
-                    ApplyPlotTint(osg->GetRealNode(), color, 0.05f, 0.45f, true, m_compileNeeded);
+                    ApplyPlotTint(m_nodes.Group(osg), color, 0.05f, 0.45f, true, m_compileNeeded);
                     tinted.insert(child);
                 }
                 if(auto* point = dynamic_cast<CMapPointImpl*>(child); point && point->DrawPoint())
                 {
                     if(auto* osg = dynamic_cast<IOsgSceneNode*>(point->DrawPoint()))
                     {
-                        ApplyPlotTint(osg->GetRealNode(), color, 0.05f, 0.45f, true, m_compileNeeded);
+                        ApplyPlotTint(m_nodes.Group(osg), color, 0.05f, 0.45f, true, m_compileNeeded);
                         tinted.insert(point->DrawPoint());
                     }
                 }
                 m_appliedVisualTint[child] = visible ? 1 : 0;
             }
         }
-        for(auto* child : SceneTree::Children(current)) collect(child);
+        for(auto* child : SceneTree::ChildrenView(current)) collect(child);
     };
     collect(node);
     for(auto it = m_appliedVisualTint.begin(); it != m_appliedVisualTint.end();)
@@ -339,21 +335,15 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
         if(tinted.find(it->first) == tinted.end())
         {
             if(auto* osg = dynamic_cast<IOsgSceneNode*>(it->first))
-                m_compileNeeded |= ModelSupport::Restore(osg->GetRealNode());
+                m_compileNeeded |= ModelSupport::Restore(m_nodes.Group(osg));
             if(auto* point = dynamic_cast<CMapPointImpl*>(it->first); point && point->DrawPoint())
             {
                 auto* plot = point->DrawPoint();
-                m_appliedPlotRevision.erase(plot);
-                RebuildPlot(plot);
-                m_appliedPlotRevision[plot] = plot->Revision();
-                m_compileNeeded = true;
+                m_plots.RestorePlot(plot);
             }
             else if(auto* plot = dynamic_cast<CPlotNodeBase*>(it->first))
             {
-                m_appliedPlotRevision.erase(plot);
-                RebuildPlot(plot);
-                m_appliedPlotRevision[plot] = plot->Revision();
-                m_compileNeeded = true;
+                m_plots.RestorePlot(plot);
             }
             it = m_appliedVisualTint.erase(it);
         }
@@ -364,73 +354,29 @@ void MapRenderer::MatchVisualGroups(ISceneNode* node)
     }
 }
 
-void MapRenderer::MatchCameraClip(ISceneNode* node, double& nearest, double& farthest)
+
+void VisibilityRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
 {
-    struct MatchCameraClipVisit;
-    SceneTree::Visit<MatchCameraClipVisit> visit(node);
-    if(!visit) return;
-    if(!node || !m_camera)
+    ApplyAlwaysOnTopVisitor visitor;
+    const auto collect = [&](const auto& self, ISceneNode* current, bool onTop) -> void
     {
-        return;
-    }
-    if(auto* cameraGroup = dynamic_cast<CCameraGroupImpl*>(node))
-    {
-        cameraGroup->Init();
-        if(auto* real = cameraGroup->GetRealNode())
-        {
-            vsg::ComputeBounds bounds;
-            real->accept(bounds);
-            if(bounds.bounds.valid())
-            {
-                if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
-                {
-                    const auto eye = lookAt->eye;
-                    const vsg::dvec3 corners[8] = {
-                        {bounds.bounds.min.x, bounds.bounds.min.y, bounds.bounds.min.z},
-                        {bounds.bounds.min.x, bounds.bounds.min.y, bounds.bounds.max.z},
-                        {bounds.bounds.min.x, bounds.bounds.max.y, bounds.bounds.min.z},
-                        {bounds.bounds.min.x, bounds.bounds.max.y, bounds.bounds.max.z},
-                        {bounds.bounds.max.x, bounds.bounds.min.y, bounds.bounds.min.z},
-                        {bounds.bounds.max.x, bounds.bounds.min.y, bounds.bounds.max.z},
-                        {bounds.bounds.max.x, bounds.bounds.max.y, bounds.bounds.min.z},
-                        {bounds.bounds.max.x, bounds.bounds.max.y, bounds.bounds.max.z}
-                    };
-                    for(const auto& corner : corners)
-                    {
-                        const double distance = vsg::length(corner - eye);
-                        nearest = std::min(nearest, distance);
-                        farthest = std::max(farthest, distance);
-                    }
-                }
-            }
-        }
-    }
-    for(auto* child : SceneTree::Children(node)) MatchCameraClip(child, nearest, farthest);
+        if(!current) return;
+        if(auto* common = current->AsCommonSceneNode()) onTop = onTop || common->IsAlwasOnTop();
+        struct MatchAlwaysOnTopVisit;
+        SceneTree::Visit<MatchAlwaysOnTopVisit> visit(current, onTop);
+        if(!visit) return;
+        // A shared child may still be promoted by another path. Recompute
+        // every frame so detaching the last on-top parent restores its commands.
+        if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(current)))
+            visitor.targets[group] = onTop;
+        for(auto* child : SceneTree::ChildrenView(current)) self(self, child, onTop);
+    };
+    collect(collect, node, inherited);
+    visitor.Apply();
+    m_compileNeeded |= visitor.changed;
 }
 
-void MapRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
-{
-    if(!node)
-    {
-        return;
-    }
-    bool onTop = inherited;
-    if(auto* common = node->AsCommonSceneNode())
-    {
-        onTop = onTop || common->IsAlwasOnTop();
-    }
-    struct MatchAlwaysOnTopVisit;
-    SceneTree::Visit<MatchAlwaysOnTopVisit> visit(node, onTop);
-    if(!visit) return;
-    if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
-    {
-        osg->Init();
-        ApplyAlwaysOnTop(osg->GetRealNode(), onTop);
-    }
-    for(auto* child : SceneTree::Children(node)) MatchAlwaysOnTop(child, onTop);
-}
-
-void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
+void VisibilityRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
 {
     if(!node || !m_onTopRoot)
     {
@@ -448,34 +394,26 @@ void MapRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
     {
         if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
         {
-            osg->Init();
-            if(auto* real = osg->GetRealNode())
+            if(auto* real = m_nodes.Group(osg))
             {
                 m_onTopRoot->addChild(vsg::ref_ptr<vsg::Node>(real));
             }
         }
         return;
     }
-    for(auto* child : SceneTree::Children(node)) CollectAlwaysOnTop(child, onTop);
+    for(auto* child : SceneTree::ChildrenView(node)) CollectAlwaysOnTop(child, onTop);
 }
 
-void MapRenderer::SyncAlwaysOnTopOverlay()
+void VisibilityRenderer::SyncAlwaysOnTopOverlay(ISceneNode* root, vsg::Group& sceneRoot)
 {
-    if(!m_sceneRoot || !m_onTopRoot)
+    if(!m_onTopRoot)
     {
         return;
     }
     vsg::Group::Children previous = m_onTopRoot->children;
     m_onTopRoot->children.clear();
-    if(m_scene && m_scene->userRoot())
-    {
-        CollectAlwaysOnTop(m_scene->userRoot(), false);
-    }
-    else if(m_scene && m_scene->mapImpl())
-    {
-        CollectAlwaysOnTop(m_scene->mapImpl(), false);
-    }
-    auto& roots = m_sceneRoot->children;
+    CollectAlwaysOnTop(root, false);
+    auto& roots = sceneRoot.children;
     if(roots.empty() || roots.back() != m_onTopRoot)
     {
         roots.erase(std::remove(roots.begin(), roots.end(), m_onTopRoot), roots.end());
@@ -486,4 +424,109 @@ void MapRenderer::SyncAlwaysOnTopOverlay()
     {
         m_compileNeeded = true;
     }
+}
+
+bool VisibilityRenderer::EnsureVisualDepth(vsg::Window* window, vsg::Viewer* viewer, vsg::Node* scene)
+{
+    if(m_visualDepthInitialization != VisualDepthInitialization::Pending)
+    {
+        return m_visualDepthInitialization == VisualDepthInitialization::Prepared;
+    }
+    // This pass owns its geometry, attachments, transfers and readback fence.
+    // Prepared means resources and pipelines exist; Ready() additionally needs
+    // depth samples, so it cannot be used to decide whether Setup is necessary.
+    m_visualDepthInitialization = VisualDepthInitialization::Failed;
+    try
+    {
+        // RecordAndSubmitTask construction temporarily sets Device::transferTask.
+        std::unique_lock gate(SceneRuntime::DeviceGate());
+        if(window && viewer && scene && m_visualDepth.Setup(vsg::ref_ptr<vsg::Window>(window), vsg::ref_ptr<vsg::Node>(scene)) && m_visualDepth.Compile(viewer))
+        {
+            m_visualDepthInitialization = VisualDepthInitialization::Prepared;
+            qInfo() << "Visual depth initialized on demand:" << VisualDepthPass::kSize << "x" << VisualDepthPass::kSize;
+            return true;
+        }
+    }
+    catch(const std::exception& error)
+    {
+        qWarning() << "Visual depth initialization failed:" << error.what();
+    }
+    // Do not allocate/compile again every frame after the same failure. A new
+    // renderer owns a new initialization attempt; visibility falls back to Earth.
+    qWarning() << "Visual depth unavailable; using ellipsoid visibility";
+    return false;
+}
+
+void VisibilityRenderer::CaptureVisualDepths(ISceneNode* root, vsg::Window* window, vsg::Viewer* viewer, vsg::Node* depthScene)
+{
+    if(!root)
+    {
+        return;
+    }
+    std::unordered_set<ISceneNode*> visited;
+    std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
+    {
+        if(!current || !visited.insert(current).second)
+        {
+            return;
+        }
+        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current))
+        {
+            // Only this group's children consume its depth map. Added children are
+            // picked up on the next traversal without disabling capture permanently.
+            if(SceneTree::ChildrenView(visual).empty())
+            {
+                m_visualDepthMaps.erase(visual);
+                return;
+            }
+            if(!EnsureVisualDepth(window, viewer, depthScene))
+            {
+                m_visualDepthMaps.erase(visual);
+                return;
+            }
+            const auto view = visual->ViewPoint();
+            const auto eye = visual->PosIsGeo()
+                ? GeoMath::GeodeticToEcef(view.stPos.dX, view.stPos.dY, view.stPos.dZ)
+                : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
+            const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
+            vsg::dvec3 look, up;
+            VisualLook(view, visual->PosIsGeo(), eye, distance, look, up);
+            m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
+                                  std::max(1.0, distance * 1.0e-4),
+                                  distance + 2.0 * GeoMath::SemiMajorAxis());
+            if(m_visualDepth.Capture())
+            {
+                m_visualDepthMaps[visual] = m_visualDepth.Depth();
+            }
+            else
+            {
+                m_visualDepthMaps.erase(visual);
+            }
+        }
+        for(auto* child : SceneTree::ChildrenView(current)) collect(child);
+    };
+    collect(root);
+}
+
+void VisibilityRenderer::Setup(vsg::Group& sceneRoot, vsg::Switch& colorOnly)
+{
+    m_flatRoot = vsg::Group::create();
+    sceneRoot.addChild(m_flatRoot);
+    m_onTopRoot = vsg::Group::create();
+    colorOnly.addChild(kColorOnlyMask, m_onTopRoot);
+}
+
+void VisibilityRenderer::MatchAbilities(ISceneNode* root, double frameSeconds)
+{
+    m_frameMonotonicSeconds = frameSeconds;
+    MatchNodeAbilities(root);
+    MatchVisualGroups(root);
+}
+
+void VisibilityRenderer::Retire(const std::unordered_set<const void*>& retired)
+{
+    std::erase_if(m_appliedFlashPhase, [&](const auto& item) { return retired.contains(item.first); });
+    std::erase_if(m_flashStartTime, [&](const auto& item) { return retired.contains(item.first); });
+    std::erase_if(m_appliedVisualTint, [&](const auto& item) { return retired.contains(item.first); });
+    std::erase_if(m_visualDepthMaps, [&](const auto& item) { return retired.contains(item.first); });
 }

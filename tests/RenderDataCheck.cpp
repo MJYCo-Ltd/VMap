@@ -1,4 +1,7 @@
 #include "RenderData.h"
+#include "RenderNodeRegistry.h"
+#include "RenderTopology.h"
+#include "PlotChanges.h"
 #include "FlashTiming.h"
 #include "SceneConstants.h"
 #include "EarthLightingTest.h"
@@ -7,13 +10,234 @@
 #include <Satellite/CoorSys.h>
 #include <cmath>
 #include <iostream>
+#include <new>
 #include <stdexcept>
+#include <thread>
 
 namespace
 {
 void Require(bool value, const char* message)
 {
     if(!value) throw std::runtime_error(message);
+}
+void CheckRenderNodes()
+{
+    IOsgSceneNode first, second;
+    const auto identity = first.Id();
+    const auto lifetime = first.GetLifetime();
+    Require(identity != second.Id(), "private node identities are unique");
+    RenderNodeRegistry scene, otherScene;
+    const RenderNodeRegistry::Source source{&first, &first, nullptr};
+    scene.Synchronize({source, source});
+    vsg::ref_ptr<vsg::Group> original(scene.Group(&first));
+    Require(original && scene.Group(&first) == original.get(), "DAG consumers reuse one scene node");
+    Require(otherScene.Group(&first) != original.get(), "render nodes are isolated by scene");
+    // Visibility is deliberately absent from reachability: a hidden or flashed
+    // subtree keeps the same instance while its business links remain attached.
+    Require(scene.Synchronize({source}).empty() && scene.Find(&first) == original.get(),
+            "retained business links preserve render resources");
+    Require(scene.Synchronize({}).contains(&first) && !scene.Find(&first),
+            "removed nodes release their scene registry and invalidate cache keys");
+    Require(original->referenceCount() == 1, "removed group is no longer retained by registry");
+    scene.Synchronize({source});
+    Require(scene.Group(&first) != original.get(), "reattached nodes rebuild render resources");
+    Require(first.Id() == identity && !lifetime.expired(), "detaching preserves business identity and lifetime");
+    first.PrepareForRemoval();
+    Require(lifetime.expired() && first.Id() == identity, "lifetime expires independently of retained identity");
+    Require(!scene.Group(&first) && !otherScene.Find(&first), "retired business nodes cannot recreate render resources");
+    Require(scene.Synchronize({source}).contains(&first), "expired nodes invalidate render cache keys");
+
+    alignas(IOsgSceneNode) unsigned char storage[sizeof(IOsgSceneNode)];
+    auto* reused = new(storage) IOsgSceneNode;
+    const auto oldId = reused->Id();
+    const RenderNodeRegistry::Source reusedSource{reused, reused, nullptr};
+    scene.Synchronize({reusedSource});
+    vsg::ref_ptr<vsg::Group> oldGroup(scene.Group(reused));
+    reused->~IOsgSceneNode();
+    reused = new(storage) IOsgSceneNode;
+    const auto retired = scene.Synchronize({{reused, reused, nullptr}});
+    Require(reused->Id() != oldId && retired.contains(reused), "reused addresses invalidate the previous identity");
+    Require(scene.Group(reused) != oldGroup.get(), "reused addresses cannot inherit old render resources");
+    reused->~IOsgSceneNode();
+}
+void CheckRenderTopology()
+{
+    struct Node : ISceneNode, IOsgSceneNode
+    {
+        Node(): ISceneNode(nullptr) {}
+        void VisibleChanged() override {}
+    } root, branch, foreignRoot;
+    std::vector<std::unique_ptr<Node>> instances;
+    std::unordered_map<ISceneNode*, std::vector<ISceneNode*>> edges;
+    edges[&root].push_back(&branch);
+    for(unsigned i = 0; i < 700; ++i)
+    {
+        instances.push_back(std::make_unique<Node>());
+        edges[&root].push_back(instances.back().get());
+    }
+    auto* shared = instances.back().get();
+    edges[&branch].push_back(shared);
+    std::size_t reads = 0;
+    auto children = [&](ISceneNode* node) { ++reads; return edges[node]; };
+    SceneTree::RenderTopology topology, foreign;
+    RenderNodeRegistry registry;
+    auto synchronize = [&]
+    {
+        std::vector<RenderNodeRegistry::Source> sources;
+        for(const auto& [node, entry] : topology.Entries())
+            sources.push_back({entry.internal, node, nullptr});
+        return registry.Synchronize(sources);
+    };
+    std::uint64_t revision = 1;
+    Require(topology.Refresh(revision, &root, children), "initial topology builds");
+    Require(reads == 702 && topology.Entries().size() == 702, "700 instances and DAG share one visit per identity");
+    synchronize();
+    vsg::ref_ptr<vsg::Group> original(registry.Group(shared));
+    {
+        auto attachment = vsg::Group::create();
+        auto prefix = vsg::Group::create();
+        std::vector<ISceneNode*> ordered{instances[0].get(), instances[1].get()};
+        Require(registry.SyncGroup(attachment, ordered, prefix), "initial group attaches prefix and registered children");
+        Require(attachment->children.size() == 3 && attachment->children.front() == prefix,
+                "keepFirst remains ahead of business children");
+        const auto* attachedStorage = attachment->children.data();
+        Require(!registry.SyncGroup(attachment, ordered, prefix) && attachment->children.data() == attachedStorage,
+                "unchanged attachment retains its existing child array");
+        ordered[1] = instances[2].get();
+        Require(registry.SyncGroup(attachment, ordered, prefix) && attachment->children[2].get() == registry.Find(instances[2].get()),
+                "same-count replacement attaches the new identity");
+        std::swap(ordered[0], ordered[1]);
+        Require(registry.SyncGroup(attachment, ordered, prefix)
+                && attachment->children[1].get() == registry.Find(instances[2].get())
+                && attachment->children[2].get() == registry.Find(instances[0].get()),
+                "same-count reorder follows business child order");
+        Require(registry.SyncGroup(attachment, ordered) && attachment->children.size() == 2,
+                "removing keepFirst preserves the business children");
+    }
+    const auto initialReads = reads;
+    const auto* childStorage = topology.Children(&root).data();
+    for(unsigned frame = 0; frame < 10; ++frame)
+    {
+        shared->SetVisible(frame % 2 == 0);
+        Require(topology.CanReuse(revision, &root), "unchanged structure uses lock-free reuse decision");
+        Require(!topology.Refresh(revision, &root, children), "dynamic visibility leaves topology reusable");
+        SceneTree::RenderReadScope scope(topology);
+        Require(SceneTree::ChildrenView(&root).data() == childStorage, "frame traversals borrow the same child storage");
+    }
+    Require(reads == initialReads && topology.Rebuilds() == 1, "stable frames do not read or register the business tree again");
+    SceneTree::PlotMatchPlan plan;
+    plan.Reset(topology);
+    auto matchCount = [&]
+    {
+        std::unordered_set<ISceneNode*> matched;
+        auto match = [&](auto&& self, ISceneNode* node) -> void
+        {
+            if(!plan.Contains(node) || !matched.insert(node).second) return;
+            for(auto* child : plan.Children(node)) self(self, child);
+        };
+        match(match, &root);
+        return matched.size();
+    };
+    plan.Begin(true);
+    Require(matchCount() == 702, "structure reconciliation matches every reachable identity");
+    for(unsigned frame = 0; frame < 10; ++frame)
+    {
+        plan.Begin();
+        plan.Select(&root); // Root visibility remains a polled gate.
+        Require(matchCount() == 1 && plan.Children(&root).empty(),
+                "700 unchanged static plots are never entered by the real frame plan");
+    }
+    plan.Begin();
+    plan.Select(shared);
+    Require(matchCount() == 3 && plan.Children(&root).size() == 2,
+            "one changed shared plot selects both DAG paths and no static siblings");
+    plan.Select(instances[3].get());
+    plan.Select(instances[1].get());
+    const auto ordered = plan.Children(&root);
+    Require(ordered.size() == 4 && ordered[0] == &branch && ordered[1] == instances[1].get()
+            && ordered[2] == instances[3].get() && ordered[3] == shared,
+            "out-of-order changes retain business sibling order and model budget priority");
+    plan.Begin();
+    plan.Select(&branch); // Stand-in for a camera/time-dependent branch.
+    Require(matchCount() == 2 && !plan.Contains(shared), "polled group preserves static child pruning");
+    plan.Full();
+    Require(matchCount() == 702, "inherited visibility or flash transition reconciles every DAG path");
+    foreign.Refresh(revision, &foreignRoot, children);
+    {
+        SceneTree::RenderReadScope scope(topology);
+        {
+            SceneTree::RenderReadScope other(foreign);
+            Require(SceneTree::ChildrenView(&root).empty(), "another scene cannot read this scene's child table");
+        }
+        Require(SceneTree::ChildrenView(&root).data() == childStorage, "nested scene scope restores its caller");
+    }
+    edges[&root].pop_back();
+    topology.Refresh(++revision, &root, children);
+    plan.Reset(topology);
+    plan.Begin();
+    plan.Select(shared);
+    Require(matchCount() == 3 && plan.Children(&root).size() == 1,
+            "removing one DAG edge refreshes the selected path without losing the shared child");
+    Require(synchronize().empty() && registry.Find(shared) == original.get(), "one DAG parent removal retains shared resources");
+    edges[&branch].clear();
+    topology.Refresh(++revision, &root, children);
+    Require(topology.ChangedParents().contains(&branch), "changed parent invalidates its child attachment");
+    Require(synchronize().contains(static_cast<ISceneNode*>(shared)) && !registry.Find(shared), "last parent removal retires registry and cache keys");
+    plan.Reset(topology);
+    plan.Begin();
+    plan.Select(shared);
+    Require(matchCount() == 0, "stale change notifications cannot select removed identities");
+    Require(original->referenceCount() == 1, "retirement releases registry ownership");
+    edges[&branch].push_back(shared);
+    topology.Refresh(++revision, &root, children);
+    synchronize();
+    Require(registry.Group(shared) != original.get(), "reattachment creates fresh render state");
+    plan.Reset(topology);
+    plan.Begin(true);
+    Require(matchCount() == 702, "reattachment rebuilds the complete plot plan");
+    const auto beforeExpiry = reads;
+    const auto* expiredKey = static_cast<ISceneNode*>(shared);
+    instances.back().reset();
+    Require(!topology.CanReuse(revision, &root), "expired lifetime invalidates reuse without dereferencing business pointer");
+    Require(topology.Refresh(revision, &root, children) && reads == beforeExpiry,
+            "expired pointers are pruned using only the existing table");
+    Require(topology.Children(&branch).empty() && synchronize().contains(expiredKey),
+            "expired leaf detaches and retires its registry entry");
+    Require(foreign.Rebuilds() == 1, "local topology changes leave the other scene untouched");
+}
+void CheckPlotChanges()
+{
+    SceneTree::PlotChanges scene, foreign;
+    auto first = scene.Subscribe(), second = scene.Subscribe(), other = foreign.Subscribe();
+    int keys[700]{};
+    scene.Publish(&keys[0]);
+    scene.Publish(&keys[0]);
+    Require(first->Take().size() == 1, "repeated property notifications coalesce by identity");
+    Require(second->Take().size() == 1 && other->Take().empty(),
+            "each renderer gets its own notifications and scenes are isolated");
+    scene.Publish(&keys[1]);
+    Require(first->Take().contains(&keys[1]), "publication after drain remains pending for the next frame");
+    second->Take();
+    std::unordered_set<const void*> observed;
+    std::thread producer([&]
+    {
+        for(auto& key : keys) scene.Publish(&key);
+    });
+    for(unsigned frame = 0; frame < 8; ++frame)
+    {
+        const auto changes = first->Take();
+        observed.insert(changes.begin(), changes.end());
+        std::this_thread::yield();
+    }
+    producer.join();
+    const auto remaining = first->Take();
+    observed.insert(remaining.begin(), remaining.end());
+    Require(observed.size() == 700 && second->Take().size() == 700,
+            "concurrent publication and draining lose no changes for either subscriber");
+    Require(other->Take().empty(), "concurrent publication cannot cross scene boundaries");
+    first.reset();
+    scene.Publish(&keys[0]);
+    Require(second->Take().contains(&keys[0]), "expired renderer subscription does not affect a live subscriber");
 }
 void CheckSharedValues()
 {
@@ -96,7 +320,7 @@ void CheckRotations()
 }
 int main()
 {
-    try { CheckSharedValues(); CheckImages(); CheckRotations(); }
+    try { CheckRenderNodes(); CheckRenderTopology(); CheckPlotChanges(); CheckSharedValues(); CheckImages(); CheckRotations(); }
     catch(const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     std::cout << "Render data checks passed\n";
     return 0;

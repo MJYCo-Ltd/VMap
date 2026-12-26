@@ -1,5 +1,4 @@
 #include "MapRendererInternal.h"
-#include "ResourcePaths.h"
 #include "SceneTraversal.h"
 #include "RenderData.h"
 
@@ -255,18 +254,6 @@ vsg::ref_ptr<vsg::Data> CreateRgbaTexture(const QImage& picture)
     return ConvertRgbaImage(picture);
 }
 
-QImage LoadPicture(const std::string& path)
-{
-    QImage picture;
-    if(path.empty())
-    {
-        return picture;
-    }
-    const QString file = ResourcePaths::Resolve(path, ResourcePaths::Search::Data);
-    picture.load(file);
-    return picture;
-}
-
 vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
                                              const vsg::dvec3& dx,
                                              const vsg::dvec3& dy,
@@ -433,7 +420,7 @@ vsg::ref_ptr<vsg::Node> CreateSensorFrustum(const std::vector<vsg::vec3>& base, 
     return group;
 }
 
-void AttachChild(vsg::Group* parent, ISceneNode* child)
+void AttachChild(RenderNodeRegistry& nodes, vsg::Group* parent, ISceneNode* child)
 {
     if(!parent || !child)
     {
@@ -441,8 +428,7 @@ void AttachChild(vsg::Group* parent, ISceneNode* child)
     }
     if(auto* osg = dynamic_cast<IOsgSceneNode*>(child))
     {
-        osg->Init();
-        if(auto* node = osg->GetRealNode())
+        if(auto* node = nodes.Group(osg))
         {
             parent->addChild(vsg::ref_ptr<vsg::Node>(node));
         }
@@ -452,9 +438,9 @@ void AttachChild(vsg::Group* parent, ISceneNode* child)
 
 using namespace MapRendererDetail;
 
-void MapRenderer::MatchFlatRegions()
+void VisibilityRenderer::MatchFlatRegions(ISceneNode* root)
 {
-    if(!m_flatRoot || !m_scene)
+    if(!m_flatRoot || !root)
     {
         return;
     }
@@ -483,16 +469,9 @@ void MapRenderer::MatchFlatRegions()
                 }
             }
         }
-        for(auto* child : SceneTree::Children(node)) collect(child);
+        for(auto* child : SceneTree::ChildrenView(node)) collect(child);
     };
-    if(m_scene->userRoot())
-    {
-        collect(m_scene->userRoot());
-    }
-    else if(m_scene->mapImpl())
-    {
-        collect(m_scene->mapImpl());
-    }
+    collect(root);
     if(signature == m_appliedFlatSignature)
     {
         return;
@@ -513,4 +492,9 @@ void MapRenderer::MatchFlatRegions()
         }
     }
     m_compileNeeded = true;
+}
+
+void MapRendererDetail::SyncGroup(RenderNodeRegistry& nodes, bool& compileNeeded, vsg::Group* parent, std::span<ISceneNode* const> children, vsg::Node* keepFirst)
+{
+    compileNeeded |= nodes.SyncGroup(parent, children, keepFirst);
 }

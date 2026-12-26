@@ -16,6 +16,7 @@
 #include <QFileInfo>
 
 #include <algorithm>
+#include <unordered_set>
 
 CMapLayerImpl::CMapLayerImpl(std::string name, CMapImpl* map):
     m_name(std::move(name)),
@@ -25,48 +26,27 @@ CMapLayerImpl::CMapLayerImpl(std::string name, CMapImpl* map):
 
 unsigned int CMapLayerImpl::AddSceneNode(IMapSceneNode* node)
 {
-    if(node == nullptr) return 0;
-    m_nodes.push_back(node);
-    if(m_map && m_visible)
-    {
-        m_map->AddSceneNode(node);
-    }
-    return static_cast<unsigned int>(m_nodes.size());
+    return m_map->AddLayerNode(this, node);
 }
 
 void CMapLayerImpl::RemoveSceneNode(IMapSceneNode* node)
 {
-    m_nodes.erase(std::remove(m_nodes.begin(), m_nodes.end(), node), m_nodes.end());
-    if(m_map)
-    {
-        m_map->RemoveSceneNode(node);
-    }
+    m_map->RemoveLayerNode(this, node);
 }
 
 void CMapLayerImpl::Clear()
 {
-    if(m_map)
-    {
-        for(auto* node : m_nodes)
-        {
-            m_map->RemoveSceneNode(node);
-        }
-    }
-    m_nodes.clear();
+    m_map->ClearLayer(this);
 }
 
 void CMapLayerImpl::SetVisible(bool visible)
 {
-    m_visible = visible;
-    if(!m_map)
-    {
-        return;
-    }
-    for(auto* node : m_nodes)
-    {
-        if(visible) m_map->AddSceneNode(node);
-        else m_map->RemoveSceneNode(node);
-    }
+    m_map->SetLayerVisible(this, visible);
+}
+
+bool CMapLayerImpl::IsVisible()
+{
+    return m_map->LayerVisible(this);
 }
 
 CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
@@ -74,7 +54,6 @@ CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
     m_owner(owner),
     m_spaceEnv(scene)
 {
-    Init();
     m_state.type = type;
     m_state.imageryDir = ResourcePaths::ImageryTemplate();
     m_state.layers.push_back({"earth-image", true});
@@ -105,12 +84,6 @@ void CMapImpl::SetNightColor(const SceneColor& color)
 
 CMapImpl::~CMapImpl() = default;
 
-void CMapImpl::InitNode()
-{
-    m_pProgramNode = vsg::Group::create();
-    m_pRootNode = m_pProgramNode;
-}
-
 void CMapImpl::RequestRender()
 {
     if(m_owner && m_owner->render())
@@ -121,6 +94,8 @@ void CMapImpl::RequestRender()
 
 void CMapImpl::DateChanged()
 {
+    // IMap::UpdateDate owns m_propertyMutex here; use its stable value directly
+    // rather than reentering the synchronized public time getter.
     m_spaceEnv.UpdateSky(m_dMJD);
     for(auto* child : m_spaceEnv.Children())
     {
@@ -134,8 +109,16 @@ void CMapImpl::DateChanged()
 
 MapBusinessState CMapImpl::Snapshot() const
 {
-    std::lock_guard<std::mutex> lock(m_stateMutex);
-    return m_state;
+    std::scoped_lock lock(m_propertyMutex, m_stateMutex);
+    auto state = m_state;
+    state.simulationTime = m_dMJD;
+    return state;
+}
+
+double CMapImpl::getSimulationTime()
+{
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
+    return m_dMJD;
 }
 
 MapType CMapImpl::GetMapType() const
@@ -144,23 +127,107 @@ MapType CMapImpl::GetMapType() const
     return m_state.type;
 }
 
+std::vector<ISceneNode*> CMapImpl::Children() const
+{
+    return SceneTree::Copy(m_stateMutex, m_children);
+}
+
+void CMapImpl::RebuildChildrenLocked()
+{
+    auto children = m_directChildren;
+    if(!m_layers.empty())
+    {
+        std::unordered_set<ISceneNode*> seen(children.begin(), children.end());
+        for(const auto& layer : m_layers)
+            if(layer->m_visible)
+                for(auto* node : layer->m_nodes)
+                    if(seen.insert(node).second) children.push_back(node);
+    }
+    if(m_children == children) return;
+    SceneTree::ReplaceLocked(m_children, std::move(children));
+    QtSceneGraph::StructureChanged(GetBoundSceneGraph());
+}
+
 bool CMapImpl::AddSceneNode(ISceneNode* node)
 {
-    if(!SceneTree::Add(this, m_stateMutex, m_state.children, node)) return false;
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        if(!SceneTree::CanAttach(this, node)) return false;
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(!SceneTree::InsertLocked(m_directChildren, node)) return false;
+        RebuildChildrenLocked();
+    }
     RequestRender();
     return true;
 }
 
 bool CMapImpl::ContainsSceneNode(const ISceneNode* node) const
 {
-    return SceneTree::Contains(this, m_stateMutex, m_state.children, node);
+    return SceneTree::Contains(this, m_stateMutex, m_children, node);
 }
 
 bool CMapImpl::RemoveSceneNode(ISceneNode* node)
 {
-    if(!SceneTree::Remove(m_stateMutex, m_state.children, node)) return false;
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(!SceneTree::EraseLocked(m_directChildren, node)) return false;
+        RebuildChildrenLocked();
+    }
     RequestRender();
     return true;
+}
+
+unsigned int CMapImpl::AddLayerNode(CMapLayerImpl* layer, IMapSceneNode* node)
+{
+    unsigned int count;
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        if(!SceneTree::CanAttach(this, node)) return 0;
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(std::find(layer->m_nodes.begin(), layer->m_nodes.end(), node) != layer->m_nodes.end()) return 0;
+        layer->m_nodes.push_back(node);
+        count = static_cast<unsigned int>(layer->m_nodes.size());
+        RebuildChildrenLocked();
+    }
+    RequestRender();
+    return count;
+}
+
+void CMapImpl::RemoveLayerNode(CMapLayerImpl* layer, IMapSceneNode* node)
+{
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        auto it = std::find(layer->m_nodes.begin(), layer->m_nodes.end(), node);
+        if(it == layer->m_nodes.end()) return;
+        layer->m_nodes.erase(it);
+        RebuildChildrenLocked();
+    }
+    RequestRender();
+}
+
+void CMapImpl::ClearLayer(CMapLayerImpl* layer)
+{
+    {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(layer->m_nodes.empty()) return;
+        layer->m_nodes.clear();
+        RebuildChildrenLocked();
+    }
+    RequestRender();
+}
+
+bool CMapImpl::LayerVisible(const CMapLayerImpl* layer) const
+{
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    return layer->m_visible;
+}
+
+void CMapImpl::SetLayerVisible(CMapLayerImpl* layer, bool visible)
+{
+    ChangeLayerVisibility(layer->m_name, visible, false);
 }
 
 
@@ -270,91 +337,95 @@ MapLayers CMapImpl::GetMapLayers() const
 
 void CMapImpl::SetLayerVisible(const std::string& name)
 {
-    std::vector<CMapLayerImpl*> targets;
-    {
-        std::lock_guard<std::mutex> lock(m_stateMutex);
-        for(auto& layer : m_state.layers)
-        {
-            if(layer.name == name)
-            {
-                layer.visible = !layer.visible;
-            }
-        }
-        for(auto& layer : m_layers)
-        {
-            if(layer->GetLayerName() == name)
-            {
-                targets.push_back(layer.get());
-            }
-        }
-    }
-    for(auto* layer : targets)
-    {
-        layer->SetVisible(!layer->IsVisible());
-    }
-    RequestRender();
+    ChangeLayerVisibility(name, false, true);
 }
 
 void CMapImpl::SetLayerVisible(const std::string& name, bool visible)
 {
-    std::vector<CMapLayerImpl*> targets;
+    ChangeLayerVisibility(name, visible, false);
+}
+
+void CMapImpl::ChangeLayerVisibility(const std::string& name, bool visible, bool toggle)
+{
     {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
+        std::vector<IMapSceneNode*> nodes;
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            auto state = std::find_if(m_state.layers.begin(), m_state.layers.end(),
+                                      [&](const auto& item) { return item.name == name; });
+            if(state == m_state.layers.end()) return;
+            if(toggle) visible = !state->visible;
+            if(state->visible == visible) return;
+            if(visible)
+                for(const auto& layer : m_layers)
+                    if(layer->m_name == name) nodes = layer->m_nodes;
+        }
+        // Hidden members may acquire a path back to this map. Restoration
+        // is atomic: reject the whole layer rather than publishing a cycle.
+        for(auto* node : nodes)
+            if(!SceneTree::CanAttach(this, node)) return;
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        for(auto& layer : m_state.layers)
-        {
-            if(layer.name == name)
-            {
-                layer.visible = visible;
-            }
-        }
+        for(auto& state : m_state.layers)
+            if(state.name == name) state.visible = visible;
         for(auto& layer : m_layers)
-        {
-            if(layer->GetLayerName() == name)
-            {
-                targets.push_back(layer.get());
-            }
-        }
-    }
-    for(auto* layer : targets)
-    {
-        layer->SetVisible(visible);
+            if(layer->m_name == name) layer->m_visible = visible;
+        RebuildChildrenLocked();
     }
     RequestRender();
 }
 
 IMapLayer* CMapImpl::CreateLayer(const std::string& name)
 {
-    auto layer = std::make_unique<CMapLayerImpl>(name, this);
-    auto* raw = layer.get();
+    if(name.empty() || name == "earth-image") return nullptr;
+    const std::string layerName = name;
+    CMapLayerImpl* raw;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
+        for(const auto& layer : m_layers)
+            if(layer->m_name == layerName) return layer.get();
+        auto layer = std::make_unique<CMapLayerImpl>(layerName, this);
+        raw = layer.get();
         m_layers.push_back(std::move(layer));
-        m_state.layers.push_back({name, true});
+        m_state.layers.push_back({layerName, true});
     }
     RequestRender();
-    m_observers.Notify([&](IMapMessageObserver* observer) { observer->AddLayer(name); });
+    m_observers.Notify([&](IMapMessageObserver* observer) { observer->AddLayer(layerName); });
     return raw;
 }
 
 bool CMapImpl::RemoveLayer(IMapLayer*& layer)
 {
-    if(layer == nullptr) return false;
-    return RemoveLayer(layer->GetLayerName());
+    return EraseLayer(layer, &layer);
 }
 
 bool CMapImpl::RemoveLayer(const std::string& name)
 {
+    return EraseLayer(nullptr, nullptr, &name);
+}
+
+bool CMapImpl::EraseLayer(IMapLayer* target, IMapLayer** caller, const std::string* requestedName)
+{
+    if(!target && !requestedName) return false;
+    std::string name;
     {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        auto it = std::find_if(m_layers.begin(), m_layers.end(), [&](const std::unique_ptr<CMapLayerImpl>& layer)
-        {
-            return layer->GetLayerName() == name;
-        });
+        auto it = std::find_if(m_layers.begin(), m_layers.end(),
+                              [&](const auto& layer)
+                              {
+                                  return requestedName ? layer->m_name == *requestedName : layer.get() == target;
+                              });
         if(it == m_layers.end()) return false;
+        // The name argument may alias GetLayerName(); retain it across erase
+        // and observer callbacks. A foreign handle is never dereferenced.
+        name = (*it)->m_name;
+        if(caller) *caller = nullptr;
         m_layers.erase(it);
         m_state.layers.erase(std::remove_if(m_state.layers.begin(), m_state.layers.end(),
                                             [&](const MapLayerState& layer) { return layer.name == name; }),
                              m_state.layers.end());
+        RebuildChildrenLocked();
     }
     RequestRender();
     m_observers.Notify([&](IMapMessageObserver* observer) { observer->RemoveLayer(name); });
@@ -363,14 +434,21 @@ bool CMapImpl::RemoveLayer(const std::string& name)
 
 void CMapImpl::ClearLayers()
 {
+    std::vector<std::string> names;
     {
+        std::lock_guard<std::mutex> edges(SceneTree::edgeMutex);
         std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(m_layers.empty()) return;
+        for(const auto& layer : m_layers) names.push_back(layer->m_name);
         m_layers.clear();
         m_state.layers.erase(std::remove_if(m_state.layers.begin(), m_state.layers.end(),
                                             [](const MapLayerState& layer) { return layer.name != "earth-image"; }),
                              m_state.layers.end());
+        RebuildChildrenLocked();
     }
     RequestRender();
+    for(const auto& name : names)
+        m_observers.Notify([&](IMapMessageObserver* observer) { observer->RemoveLayer(name); });
 }
 
 void CMapImpl::ChangeMapType(MapType type)
@@ -436,17 +514,6 @@ void CMapImpl::SetViewPos(const ScenePos& pos)
         vp.stPos = pos;
         m_owner->mainQtWindow()->mainView()->SetViewPoint(vp, 0);
     }
-}
-
-OsgMapState CMapImpl::CurrentMapState() const
-{
-    const auto state = Snapshot();
-    OsgMapState result;
-    result.type = state.type;
-    result.node = m_pProgramNode;
-    result.selfRotate = state.selfRotate;
-    result.lockView = state.lockView;
-    return result;
 }
 
 void CMapImpl::HandleMouseMove(int x, int y)

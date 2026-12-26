@@ -8,7 +8,13 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QProcess>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QLockFile>
+#include <QSaveFile>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
@@ -18,6 +24,26 @@
 // remain immutable and shared; model container nodes and temporary uniforms do not.
 namespace ModelSupport
 {
+// Metadata versions avoid retaining a successful decode after its source changes.
+// The full canonical path, rather than a basename, owns every new disk conversion.
+inline QString SourceIdentity(const QString& path)
+{
+    const QFileInfo info(path);
+    QString canonical = info.canonicalFilePath();
+    if(canonical.isEmpty()) canonical = info.absoluteFilePath();
+#ifdef Q_OS_WIN
+    canonical = canonical.toCaseFolded();
+#endif
+    return canonical + '\n' + QString::number(info.size()) + '\n' +
+        QString::number(info.lastModified().toMSecsSinceEpoch());
+}
+
+inline QString ConvertedModelPath(const QString& source, const QString& executableDirectory)
+{
+    const auto digest = QCryptographicHash::hash(SourceIdentity(source).toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QDir(executableDirectory).filePath("Cache/models/v2/" + QString::fromLatin1(digest) + "/model.obj");
+}
+
 // Shared private implementation; callers supply the application directory so
 // tests can exercise lookup without modifying the installed tools.
 inline QString FindOsgConv(const QString& executableDirectory)
@@ -40,20 +66,45 @@ inline QString FindOsgConv(const QString& executableDirectory)
 }
 
 inline bool ConvertModelWithOsgConv(const QString& source, const QString& dest,
-    const QString& executableDirectory)
+    const QString& executableDirectory, const std::atomic_bool* cancel = nullptr, int timeoutMs = 30000)
 {
+    if(cancel && cancel->load(std::memory_order_relaxed)) return false;
     const QString tool = FindOsgConv(executableDirectory);
     if(tool.isEmpty() || !QFileInfo(source).isFile()) return false;
     if(!QDir().mkpath(QFileInfo(dest).absolutePath())) return false;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QLockFile lock(dest + ".lock");
+    lock.setStaleLockTime(0);
+    while(!lock.tryLock(50))
+    {
+        if(elapsed.elapsed() >= timeoutMs || (cancel && cancel->load(std::memory_order_relaxed))) return false;
+    }
+    if(cancel && cancel->load(std::memory_order_relaxed)) return false;
+    const QByteArray identity = SourceIdentity(source).toUtf8();
+    QFile::remove(dest + ".ready");
     QProcess process;
     process.start(tool, {source, dest});
-    if(!process.waitForFinished(30000))
+    while(!process.waitForFinished(50))
     {
-        process.kill();
-        process.waitForFinished();
-        return false;
+        if(process.state() == QProcess::NotRunning || elapsed.elapsed() >= timeoutMs ||
+            (cancel && cancel->load(std::memory_order_relaxed)))
+        {
+            process.kill();
+            process.waitForFinished(1000);
+            QFile::remove(dest);
+            return false;
+        }
     }
-    return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 && QFileInfo(dest).isFile();
+    bool success = !(cancel && cancel->load(std::memory_order_relaxed)) &&
+        process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 && QFileInfo(dest).isFile();
+    if(success)
+    {
+        QSaveFile ready(dest + ".ready");
+        success = ready.open(QIODevice::WriteOnly) && ready.write(identity) == identity.size() && ready.commit();
+    }
+    if(!success) QFile::remove(dest);
+    return success;
 }
 
 class SgiReader : public vsg::Inherit<vsg::ReaderWriter, SgiReader>
@@ -67,7 +118,7 @@ public:
         const QFileInfo info(QString::fromStdString(resolved.string()));
         const auto extension = info.suffix().toLower();
         if(extension != "rgb" && extension != "rgba" && extension != "sgi" && extension != "bw") return {};
-        const std::string key = info.absoluteFilePath().toStdString();
+        const std::string key = SourceIdentity(info.absoluteFilePath()).toStdString();
         std::lock_guard<std::mutex> lock(m_mutex);
         if(auto found = m_images.find(key); found != m_images.end()) return found->second;
         QFile file(info.absoluteFilePath());
@@ -150,6 +201,8 @@ public:
                 }
             }
         }
+        // Active prototypes retain their image refs; only idle reader reuse is bounded.
+        if(m_images.size() >= 128) m_images.erase(m_images.begin());
         m_images.emplace(key, image);
         qInfo().noquote() << "SGI texture loaded:" << info.fileName() << width << "x" << height
             << "channels=" << channels << "R8G8B8A8_SRGB, top-left; unique cached=" << m_images.size();
@@ -163,8 +216,10 @@ private:
 
 inline void ConfigureOptions(vsg::Options& options, const QString& modelDirectory)
 {
-    static auto reader = SgiReader::create();
-    options.readerWriters.insert(options.readerWriters.begin(), reader);
+    const auto reader = std::find_if(options.readerWriters.begin(), options.readerWriters.end(),
+        [](const auto& rw) { return bool(rw.template cast<SgiReader>()); });
+    if(reader == options.readerWriters.end())
+        options.readerWriters.insert(options.readerWriters.begin(), SgiReader::create());
     options.paths.insert(options.paths.begin(), modelDirectory.toStdString());
     options.findFileCallback = [modelDirectory](const vsg::Path& filename, const vsg::Options* search) {
         auto plain = vsg::Options::create(*search);

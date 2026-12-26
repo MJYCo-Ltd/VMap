@@ -3,6 +3,7 @@
 #include "FlashTiming.h"
 #include "RenderView.h"
 #include "SceneTraversal.h"
+#include <cstdio>
 
 using namespace MapRendererDetail;
 
@@ -55,36 +56,92 @@ public:
 };
 }
 
-void MapRenderer::MatchPlots()
+void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree::RenderTopology& topology,
+                         std::unordered_set<const void*> changes)
 {
-    if(!m_scene)
+    m_frameMonotonicSeconds = frameSeconds;
+    ++m_frames;
+    const auto localVisible = [this](ISceneNode* node)
     {
-        return;
-    }
-    if(m_scene->mapImpl())
+        bool visible = node->IsVisible();
+        if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node))
+            visible = visible && (!flash->IsFlash() || FlashTiming::IsOn(m_frameMonotonicSeconds, std::max(0.1f, flash->GetFlashFreq())));
+        return visible;
+    };
+    m_structureChanged = m_topologyRebuild != topology.Rebuilds();
+    if(m_structureChanged)
     {
-        const bool visible = m_scene->mapImpl()->IsVisible() && (!m_scene->userRoot() || m_scene->userRoot()->IsVisible());
-        if(visible && m_worldGroup && !m_worldGroup->children.empty())
+        m_topologyRebuild = topology.Rebuilds();
+        m_matchPlan.Reset(topology);
+        m_plotNodes.clear();
+        m_polled.clear();
+        m_localVisibility.clear();
+        for(const auto& [node, entry] : topology.Entries())
         {
-            uint32_t flags = 0;
-            // Only successful non-tileset user-model loads carry this marker.
-            m_worldGroup->children.front()->getValue(kModelFlags, flags);
-            m_sceneModelFlags |= flags;
+            // The initial full match discovers resource consumers from the
+            // authoritative path resolution in ModelChanged.
+            if(auto* plot = dynamic_cast<CPlotNodeBase*>(node)) m_plotNodes.emplace(plot, node);
+            else m_polled.insert(node); // Groups have no property revision.
+            if(dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
+            m_localVisibility.emplace(node, localVisible(node));
         }
     }
-    if(m_scene->userRoot())
+    changes.merge(m_invalidated);
+    m_invalidated.clear();
+    m_matchPlan.Begin(m_structureChanged);
+    auto select = [&](ISceneNode* node)
     {
-        MatchPlotNode(m_scene->userRoot());
-    }
-    else if(m_scene->mapImpl())
-    {
-        MatchPlotNode(m_scene->mapImpl());
-    }
+        const bool visible = localVisible(node);
+        auto& previous = m_localVisibility.at(node);
+        if(previous != visible)
+        {
+            // Reconcile every DAG path together when an inherited gate changes;
+            // an unchanged visible path must dominate a newly hidden path.
+            m_matchPlan.Full();
+            previous = visible;
+        }
+        m_matchPlan.Select(node);
+    };
+    for(auto* node : m_polled) select(node);
+    for(const auto* key : changes)
+        if(const auto found = m_plotNodes.find(key); found != m_plotNodes.end()) select(found->second);
+    m_prunedNodes += topology.Entries().size() - m_matchPlan.Count();
+    MatchPlotNode(root);
 }
 
-void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
+void PlotRenderer::Report() const
 {
-    if(!node)
+    if(qEnvironmentVariableIsSet("VMAP_TEST_TOPOLOGY"))
+        std::fprintf(stderr, "Scene plots: frames %llu matched %llu revisions %llu resource-polls %llu pruned %llu\n",
+            static_cast<unsigned long long>(m_frames), static_cast<unsigned long long>(m_matchedNodes),
+            static_cast<unsigned long long>(m_revisionReads), static_cast<unsigned long long>(m_modelPolls),
+            static_cast<unsigned long long>(m_prunedNodes));
+}
+
+void PlotRenderer::MatchChildren(ISceneNode* node, bool visible)
+{
+    for(auto* child : m_matchPlan.Children(node)) MatchPlotNode(child, visible);
+}
+
+void PlotRenderer::RestorePlot(CPlotNodeBase* node)
+{
+    m_appliedPlotRevision.erase(node);
+    const auto revision = node->Revision();
+    RebuildPlot(node);
+    m_appliedPlotRevision[node] = revision;
+    m_compileNeeded = true;
+}
+
+void PlotRenderer::Retire(const std::unordered_set<const void*>& retired)
+{
+    std::erase_if(m_appliedPlotRevision, [&](const auto& item) { return retired.contains(item.first); });
+    std::erase_if(m_screenSized, [&](const auto& item) { return retired.contains(item.first); });
+    std::erase_if(m_appliedGroupState, [&](const auto& item) { return retired.contains(item.first); });
+}
+
+void PlotRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
+{
+    if(!node || !m_matchPlan.Contains(node))
     {
         return;
     }
@@ -92,23 +149,20 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     struct PlotVisit;
     SceneTree::Visit<PlotVisit> visit(node, visible);
     if(!visit) return;
-    const auto children = SceneTree::Children(node);
-    auto matchGroup = [this, visible](ISceneNode* groupNode, const std::vector<ISceneNode*>& children)
+    ++m_matchedNodes;
+    const auto children = SceneTree::ChildrenView(node);
+    auto matchGroup = [this, visible](ISceneNode* groupNode, std::span<ISceneNode* const> children)
     {
         if(auto* osg = dynamic_cast<IOsgSceneNode*>(groupNode))
         {
-            osg->Init();
-            SyncGroup(dynamic_cast<vsg::Group*>(osg->GetRealNode()), children, nullptr);
+            if(m_structureChanged) SyncGroup(m_nodes, m_compileNeeded, m_nodes.Group(osg), children, nullptr);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(groupNode, visible);
     };
     if(dynamic_cast<CMapImpl*>(node))
     {
         // MatchMap owns the world child; do not resynchronize its VSG group.
-        for(auto* child : children) MatchPlotNode(child, visible);
+        MatchChildren(node, visible);
     }
     else if(auto* group = dynamic_cast<CSceneGroupImpl*>(node))
     {
@@ -118,7 +172,8 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     {
         const double hz = std::max(0.1f, flash->GetFlashFreq());
         const bool on = !flash->IsFlash() || FlashTiming::IsOn(m_frameMonotonicSeconds, hz);
-        matchGroup(flash, on ? children : std::vector<ISceneNode*>{});
+        SyncGroup(m_nodes, m_compileNeeded, m_nodes.Group(flash), on ? children : std::span<ISceneNode* const>{}, nullptr);
+        MatchChildren(node, visible && on);
         const int state = on ? 1 : 0;
         if(m_appliedGroupState[flash] != state)
         {
@@ -128,11 +183,10 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     }
     else if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node))
     {
-        scale->Init();
         double factor = std::max(0.01, scale->Scal());
-        if(scale->AutoScal() && m_camera)
+        if(scale->AutoScal() && m_view.camera)
         {
-            if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+            if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
             {
                 factor *= std::max(1.0, vsg::length(lookAt->eye) / 20000000.0);
             }
@@ -145,7 +199,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
         {
             factor = std::min(factor, scale->MaxScal());
         }
-        if(auto* group = dynamic_cast<vsg::Group*>(scale->GetRealNode()))
+        if(auto* group = m_nodes.Group(scale))
         {
             vsg::MatrixTransform* transform = nullptr;
             if(!group->children.empty())
@@ -161,25 +215,13 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_compileNeeded = true;
             }
             transform->matrix = vsg::scale(factor, factor, factor);
-            if(transform->children.size() != children.size())
-            {
-                transform->children.clear();
-                for(auto* child : children)
-                {
-                    AttachChild(transform, child);
-                }
-                m_compileNeeded = true;
-            }
+            SyncGroup(m_nodes, m_compileNeeded, transform, children, nullptr);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
     }
     else if(auto* lod = dynamic_cast<CLodGroupImpl*>(node))
     {
-        lod->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(lod->GetRealNode()))
+        if(auto* group = m_nodes.Group(lod))
         {
             DistanceLod* switcher = nullptr;
             if(!group->children.empty())
@@ -196,22 +238,19 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             }
             switcher->levels = lod->LevelsInfo();
             switcher->screenPixel = lod->NodeChangeType() == ISceneLodGroup::NODE_SCREEN_PIXEL;
-            switcher->viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
+            switcher->viewportHeight = static_cast<double>(std::max(1, m_view.height));
             switcher->fovY = 30.0;
             const bool compileBefore = m_compileNeeded;
             m_compileNeeded = false;
-            SyncGroup(switcher, children, nullptr);
-            for(auto* child : children)
-            {
-                MatchPlotNode(child, visible);
-            }
+            SyncGroup(m_nodes, m_compileNeeded, switcher, children, nullptr);
+            MatchChildren(node, visible);
             vsg::dvec3 sum;
             int count = 0;
             std::vector<vsg::dvec3> centers;
             for(auto* child : children)
             {
                 vsg::dvec3 center;
-                if(TrackCenter(child, center))
+                if(m_camera.TrackCenter(child, center))
                 {
                     centers.push_back(center);
                     sum += center;
@@ -243,8 +282,7 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     }
     else if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node))
     {
-        camera->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(camera->GetRealNode()))
+        if(auto* group = m_nodes.Group(camera))
         {
             vsg::Layer* layer = nullptr;
             vsg::Group* content = nullptr;
@@ -266,18 +304,14 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 layer = created.get();
                 m_compileNeeded = true;
             }
-            SyncGroup(content, children, nullptr);
+            SyncGroup(m_nodes, m_compileNeeded, content, children, nullptr);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
         m_appliedGroupState[camera] = camera->RenderIndex();
     }
     else if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node))
     {
-        attitude->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(attitude->GetRealNode()))
+        if(auto* group = m_nodes.Group(attitude))
         {
             vsg::MatrixTransform* transform = nullptr;
             if(!group->children.empty())
@@ -302,25 +336,13 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             const auto pivotPos = attitude->PivotPos();
             const vsg::dvec3 pivot(pivotPos.dX, pivotPos.dY, pivotPos.dZ);
             transform->matrix = local * vsg::translate(pivot) * ToVsgMatrix(attitude->Attitude()) * vsg::translate(-pivot);
-            if(transform->children.size() != children.size())
-            {
-                transform->children.clear();
-                for(auto* child : children)
-                {
-                    AttachChild(transform, child);
-                }
-                m_compileNeeded = true;
-            }
+            SyncGroup(m_nodes, m_compileNeeded, transform, children, nullptr);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
     }
     else if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node))
     {
-        screen->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(screen->GetRealNode()))
+        if(auto* group = m_nodes.Group(screen))
         {
             vsg::MatrixTransform* transform = nullptr;
             if(!group->children.empty())
@@ -335,9 +357,9 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 transform = created.get();
                 m_compileNeeded = true;
             }
-            if(m_camera)
+            if(m_view.camera)
             {
-                if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+                if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
                 {
                     const auto eye = lookAt->eye;
                     auto zAxis = vsg::normalize(eye);
@@ -354,25 +376,13 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                         0.0, 0.0, 0.0, 1.0);
                 }
             }
-            if(transform->children.size() != children.size())
-            {
-                transform->children.clear();
-                for(auto* child : children)
-                {
-                    AttachChild(transform, child);
-                }
-                m_compileNeeded = true;
-            }
+            SyncGroup(m_nodes, m_compileNeeded, transform, children, nullptr);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
     }
     else if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node))
     {
-        visual->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(visual->GetRealNode()))
+        if(auto* group = m_nodes.Group(visual))
         {
             const auto view = visual->ViewPoint();
             const int signature = static_cast<int>(view.stPos.dX * 1000.0) ^
@@ -425,39 +435,39 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
                 m_appliedGroupState[visual] = signature;
                 m_compileNeeded = true;
             }
-            SyncGroup(group, children, keep);
+            SyncGroup(m_nodes, m_compileNeeded, group, children, keep);
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
-    }
-    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
-    {
-        env->EnsureBackground();
-        env->Init();
-        SyncGroup(dynamic_cast<vsg::Group*>(env->GetRealNode()), children, nullptr);
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
     }
     if(auto* plot = dynamic_cast<CPlotNodeBase*>(node))
     {
-        plot->Init();
         const auto revision = plot->Revision();
+        ++m_revisionReads;
         auto applied = m_appliedPlotRevision.find(plot);
-        if(applied == m_appliedPlotRevision.end() || applied->second != revision)
+        bool resourcePolling;
+        const bool modelChanged = m_models.ModelChanged(plot, resourcePolling);
+        if(resourcePolling) ++m_modelPolls;
+        // Property notifications guarantee this frame's match even when no
+        // resource was previously bound. The resolved source determines whether
+        // publications, budget retry and version checks need another frame.
+        if(resourcePolling || dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
+        else m_polled.erase(node);
+        if(applied == m_appliedPlotRevision.end() || applied->second != revision || modelChanged)
         {
             RebuildPlot(plot);
             m_appliedPlotRevision[plot] = revision;
             m_compileNeeded = true;
         }
     }
+    if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node))
+    {
+        // RebuildPlot clears its group, so attach environment children after it.
+        SyncGroup(m_nodes, m_compileNeeded, m_nodes.Group(env), children, nullptr);
+        MatchChildren(node, visible);
+    }
     if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
     {
-        satellite->Init();
-        if(auto* group = dynamic_cast<vsg::Group*>(satellite->GetRealNode()))
+        if(auto* group = m_nodes.Group(satellite))
         {
             vsg::Group* attach = nullptr;
             if(!group->children.empty())
@@ -472,25 +482,53 @@ void MapRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
             }
             if(attach)
             {
-                SyncGroup(attach, children, nullptr);
+                SyncGroup(m_nodes, m_compileNeeded, attach, children, nullptr);
             }
         }
-        for(auto* child : children)
-        {
-            MatchPlotNode(child, visible);
-        }
+        MatchChildren(node, visible);
     }
     if(dynamic_cast<CMapLocationImpl*>(node) || dynamic_cast<CMapPointImpl*>(node) ||
        dynamic_cast<CMapLineImpl*>(node) || dynamic_cast<CMapPolygonImpl*>(node) ||
        dynamic_cast<CMapPolygon3DImpl*>(node))
     {
-        for(auto* child : children) MatchPlotNode(child, visible);
+        MatchChildren(node, visible);
     }
-    if(auto* actual = dynamic_cast<IOsgSceneNode*>(node); actual && actual->GetRealNode())
-        actual->GetRealNode()->setValue(MapModelState::kProbeVisible,visible);
-    if(visible && (dynamic_cast<CSceneModelImpl*>(node) || dynamic_cast<CSatelliteImpl*>(node)))
+    if(auto* actual = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(node)))
     {
-        auto* actual = dynamic_cast<IOsgSceneNode*>(node)->GetRealNode();
-        if(actual) m_sceneModelFlags |= SceneModelFlags(*actual);
+        actual->setValue(MapModelState::kProbeVisible, visible);
+        if(visible && (dynamic_cast<CSceneModelImpl*>(node) || dynamic_cast<CSatelliteImpl*>(node)))
+            m_models.IncludeFlags(SceneModelFlags(*actual));
+    }
+}
+
+void PlotRenderer::UpdateViewDependent(double distance)
+{
+    if(!m_view.camera) return;
+    const auto billboardLookAt = m_view.camera ? m_view.camera->viewMatrix.cast<vsg::LookAt>() : vsg::ref_ptr<vsg::LookAt>{};
+    for(auto& [node, sized] : m_screenSized)
+    {
+        m_view.UpdateBillboard(sized, billboardLookAt.get());
+    }
+
+    constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
+    const double centerMeters = distance * 2.0 * kTanHalfFov / std::max(1, m_view.height);
+    const int bucket = static_cast<int>(std::floor(std::log2(centerMeters) * 2.0));
+    if(bucket != m_lineBucket)
+    {
+        m_lineBucket = bucket;
+        m_linePixelMeters = std::pow(2.0, bucket * 0.5);
+        for(auto it = m_appliedPlotRevision.begin(); it != m_appliedPlotRevision.end();)
+        {
+            if(dynamic_cast<CLineImpl*>(it->first) || dynamic_cast<CPolygonImpl*>(it->first)
+               || dynamic_cast<CSatelliteImpl*>(it->first) || dynamic_cast<COribitImpl*>(it->first))
+            {
+                m_invalidated.insert(it->first);
+                it = m_appliedPlotRevision.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
 }

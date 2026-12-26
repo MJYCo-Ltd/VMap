@@ -67,8 +67,8 @@ private:
 class TileAssetAccessor final : public CesiumAsync::IAssetAccessor
 {
 public:
-    explicit TileAssetAccessor(const std::shared_ptr<TiandituTiles>& tiles)
-        : _tiles(tiles), _logged(std::make_shared<std::atomic_bool>(false))
+    TileAssetAccessor(const std::shared_ptr<TiandituTiles>& tiles, std::weak_ptr<void> lifetime)
+        : _tiles(tiles), _lifetime(std::move(lifetime)), _logged(std::make_shared<std::atomic_bool>(false))
     {
         // UrlTemplateRasterOverlay treats 204/empty bodies as load failures. A full
         // transparent tile preserves local imagery beneath holes in online coverage.
@@ -109,7 +109,7 @@ public:
             }
         }
 
-        const auto tiles = valid ? _tiles.lock() : nullptr;
+        const auto tiles = valid && !_lifetime.expired() ? _tiles.lock() : nullptr;
         if(!tiles)
         {
             return asyncSystem.createResolvedFuture<std::shared_ptr<CesiumAsync::IAssetRequest>>(
@@ -118,7 +118,7 @@ public:
 
         const int level = coordinates[0], x = coordinates[1], y = coordinates[2];
         return asyncSystem.createFuture<std::shared_ptr<CesiumAsync::IAssetRequest>>(
-            [tiles, url, level, x, y, emptyImage = _emptyImage, logged = _logged](const auto& promise)
+            [tiles, url, level, x, y, emptyImage = _emptyImage, logged = _logged, lifetime = _lifetime](const auto& promise)
             {
                 // The callback owns only the promise and response state. In-flight
                 // native work cannot keep the Qt service alive or access this accessor.
@@ -130,7 +130,7 @@ public:
                             qInfo() << "Tianditu overlay: first imagery tile served" << level << x << y;
                         promise.resolve(std::shared_ptr<CesiumAsync::IAssetRequest>(
                             std::make_shared<TileAssetRequest>(url, std::move(bytes))));
-                    });
+                    }, [lifetime] { return lifetime.expired(); });
             });
     }
 
@@ -149,6 +149,7 @@ public:
 
 private:
     std::weak_ptr<TiandituTiles> _tiles;
+    std::weak_ptr<void> _lifetime;
     QByteArray _emptyImage;
     std::shared_ptr<std::atomic_bool> _logged;
 };
@@ -158,8 +159,9 @@ class TiandituRasterOverlay final : public CesiumRasterOverlays::RasterOverlay
 public:
     TiandituRasterOverlay(const std::string& name,
                          const std::shared_ptr<TiandituTiles>& tiles,
+                         std::weak_ptr<void> lifetime,
                          const CesiumRasterOverlays::RasterOverlayOptions& options)
-        : RasterOverlay(name, options), _accessor(std::make_shared<TileAssetAccessor>(tiles))
+        : RasterOverlay(name, options), _accessor(std::make_shared<TileAssetAccessor>(tiles, std::move(lifetime)))
     {
         CesiumRasterOverlays::UrlTemplateRasterOverlayOptions templateOptions;
         templateOptions.minimumLevel = 1;
@@ -189,7 +191,8 @@ private:
 class TiandituCsOverlay final : public vsg::Inherit<vsgCs::CsOverlay, TiandituCsOverlay>
 {
 public:
-    explicit TiandituCsOverlay(const std::shared_ptr<TiandituTiles>& tiles) : _tiles(tiles)
+    TiandituCsOverlay(const std::shared_ptr<TiandituTiles>& tiles, std::weak_ptr<void> lifetime)
+        : _tiles(tiles), _lifetime(std::move(lifetime))
     {
         _rasterOverlay = nullptr;
         MaterialLayerKey = "tianditu-imagery";
@@ -201,16 +204,17 @@ public:
         const CesiumRasterOverlays::RasterOverlayOptions& options) override
     {
         auto tiles = _tiles.lock();
-        return tiles ? new TiandituRasterOverlay(MaterialLayerKey, tiles, options) : nullptr;
+        return tiles ? new TiandituRasterOverlay(MaterialLayerKey, tiles, _lifetime, options) : nullptr;
     }
 
 private:
     std::weak_ptr<TiandituTiles> _tiles;
+    std::weak_ptr<void> _lifetime;
 };
 }
 
 void AddTiandituOverlay(const vsg::ref_ptr<vsgCs::TilesetNode>& tileset,
-                       const std::shared_ptr<TiandituTiles>& tiles)
+                       const std::shared_ptr<TiandituTiles>& tiles, std::weak_ptr<void> lifetime)
 {
-    if(tileset && tiles) TiandituCsOverlay::create(tiles)->addToTileset(tileset);
+    if(tileset && tiles) TiandituCsOverlay::create(tiles, std::move(lifetime))->addToTileset(tileset);
 }

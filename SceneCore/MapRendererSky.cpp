@@ -143,10 +143,8 @@ vsg::dmat4 ToVsgMatrix(const Math::CMatrix& matrix)
     return result;
 }
 
-vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix& rotation)
+vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix& rotation, const QImage& image)
 {
-    QImage image;
-    image.load(QString::fromStdString(GetDataPath()) + "Space/pixmaps/milkyway.png");
     if(image.isNull())
     {
         return {};
@@ -180,7 +178,92 @@ vsg::ref_ptr<vsg::Node> CreateMilkywaySphere(double radius, const Math::CMatrix&
 
 using namespace MapRendererDetail;
 
-void MapRenderer::CacheDeepSkyColors(vsg::Node& node, bool planets)
+namespace
+{
+class EyeLockedSky : public vsg::Inherit<vsg::Group, EyeLockedSky>
+{
+public:
+    void traverse(vsg::RecordTraversal& visitor) const override
+    {
+        auto* state = visitor.getState();
+        if(!state)
+        {
+            vsg::Group::traverse(visitor);
+            return;
+        }
+        vsg::dmat4 locked = state->modelviewMatrixStack.top();
+        locked[3][0] = 0.0;
+        locked[3][1] = 0.0;
+        locked[3][2] = 0.0;
+        state->modelviewMatrixStack.push(locked);
+        vsg::Group::traverse(visitor);
+        state->modelviewMatrixStack.pop();
+    }
+    using vsg::Group::traverse;
+};
+}
+
+void SkyRenderer::Setup(vsg::Switch& colorOnly, VkExtent2D extent)
+{
+    m_skyRoot = EyeLockedSky::create();
+    m_skyTransform = vsg::MatrixTransform::create();
+    m_deepSkyDraw = vsg::Switch::create();
+    m_deepSkyDraw->addChild(true, m_skyTransform);
+    m_skyRoot->addChild(m_deepSkyDraw);
+    m_planetRoot = vsg::Group::create();
+    m_deepPlanetDraw = vsg::Switch::create();
+    m_planetRoot->addChild(m_deepPlanetDraw);
+    colorOnly.addChild(kColorOnlyMask, m_skyRoot);
+    colorOnly.addChild(kColorOnlyMask, m_planetRoot);
+    auto skyLookAt = vsg::LookAt::create(vsg::dvec3(0.0, 0.0, 0.0), vsg::dvec3(0.0, -1.0, 0.0), vsg::dvec3(0.0, 0.0, 1.0));
+    auto skyPerspective = vsg::Perspective::create(30.0, 1280.0 / 720.0, 0.05, 2.0);
+    m_skyCamera = vsg::Camera::create(skyPerspective, skyLookAt, vsg::ViewportState::create(extent));
+}
+
+void SkyRenderer::ApplyProjection(double aspect, int width, int height)
+{
+    if(m_skyCamera)
+    {
+        m_skyCamera->projectionMatrix = vsg::Perspective::create(30.0, aspect, 0.05, 2.0);
+        if(m_skyCamera->viewportState)
+        {
+            m_skyCamera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+        }
+    }
+}
+
+void SkyRenderer::UpdateBillboards(const vsg::LookAt* lookAt)
+{
+    for(auto& sized : m_planetStars)
+    {
+        if(sized.transform) m_view.UpdateBillboard(sized, lookAt);
+    }
+}
+
+void SkyRenderer::CollectStarLabels(std::vector<ScreenLabel>& labels, double mjd) const
+{
+    if(m_appliedSkyVisible && m_appliedSkyNames && m_view.camera && m_deepSkyVisibility > 0.05f)
+    {
+        if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
+        {
+            const auto rotation = SkyRotationMatrix(mjd, m_backgroundMatrix);
+            const auto& hips = m_starCatalog.HipPositions();
+            for(const auto& starName : m_starCatalog.Names())
+            {
+                auto found = hips.find(starName.hip);
+                if(found == hips.end() || starName.name.empty())
+                {
+                    continue;
+                }
+                const auto dir = RotateJ2000(found->second, rotation);
+                labels.push_back({lookAt->eye + vsg::normalize(dir) * 1.0e7, starName.name,
+                                  SceneColor(0.85f, 0.9f, 1.0f, 1.0f), 14});
+            }
+        }
+    }
+}
+
+void SkyRenderer::CacheDeepSkyColors(vsg::Node& node, bool planets)
 {
     auto& colors = planets ? m_deepPlanetColors : m_deepSkyColors;
     struct CollectColors : vsg::Visitor
@@ -214,20 +297,20 @@ void MapRenderer::CacheDeepSkyColors(vsg::Node& node, bool planets)
     node.accept(collect);
 }
 
-void MapRenderer::UpdateDeepSkyVisibility()
+void SkyRenderer::UpdateDeepSkyVisibility(bool atmosphericEarth, const vsg::dvec3& sunDirection)
 {
     float visibility = 1.0f;
     double height = 0.0, solarElevation = 0.0;
-    if(m_defaultEarthVisible && m_atmosphereEnabled && m_appliedType == MAP_3D && m_camera)
+    if(atmosphericEarth && m_view.type == MAP_3D && m_view.camera)
     {
-        const auto inverse = m_camera->viewMatrix->inverse();
+        const auto inverse = m_view.camera->viewMatrix->inverse();
         const vsg::dvec3 eye(inverse[3][0], inverse[3][1], inverse[3][2]);
         double longitude = 0.0, latitude = 0.0;
         GeoMath::EcefToGeodetic(eye, longitude, latitude, height);
         constexpr double radians = VMapConstants::DegToRad;
         const vsg::dvec3 up(std::cos(latitude * radians) * std::cos(longitude * radians),
             std::cos(latitude * radians) * std::sin(longitude * radians), std::sin(latitude * radians));
-        solarElevation = std::asin(std::clamp(vsg::dot(up, -m_appliedSunDir), -1.0, 1.0)) / radians;
+        solarElevation = std::asin(std::clamp(vsg::dot(up, sunDirection), -1.0, 1.0)) / radians;
         const auto smooth = [](double lower, double upper, double value)
         {
             const double t = std::clamp((value - lower) / (upper - lower), 0.0, 1.0);
@@ -257,42 +340,27 @@ void MapRenderer::UpdateDeepSkyVisibility()
     };
     fade(m_deepSkyDraw, m_deepSkyColors, m_appliedSkyFade);
     fade(m_deepPlanetDraw, m_deepPlanetColors, m_appliedPlanetFade);
-    if(m_testCamera)
+    if(m_view.diagnostics)
     {
         std::fprintf(stderr, "Sky visibility: height %.12g sun %.12g weight %.12g\n",
             height, solarElevation, visibility);
     }
 }
 
-void MapRenderer::ApplyHudProjection(int width, int height)
+bool SkyRenderer::Match(const CSpaceBackGroundImpl* background, bool skyVisible, const CSpaceEnvImpl::SkySnapshot& sky, ModelLoader& resources)
 {
-    if(!m_hudCamera)
-    {
-        return;
-    }
-    width = std::max(1, width);
-    height = std::max(1, height);
-    m_hudCamera->projectionMatrix = vsg::Orthographic::create(0.0, static_cast<double>(width), 0.0, static_cast<double>(height), 0.1, 10.0);
-    if(m_hudCamera->viewportState)
-    {
-        m_hudCamera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
-    }
+    if(!background) { m_skyImages.Clear(); m_planetImages.Clear(); }
+    m_skyImagesDirty = m_skyImages.Poll(resources);
+    m_planetImagesDirty = m_planetImages.Poll(resources);
+    if(background) m_backgroundMatrix = background->BackgroundMatrix();
+    // Planets follow the space background even when the map itself is hidden.
+    MatchSky(skyVisible ? background : nullptr, sky.mjd);
+    return MatchPlanets(background != nullptr, sky);
 }
 
-void MapRenderer::MatchSky(const MapBusinessState& map)
+void SkyRenderer::MatchSky(const CSpaceBackGroundImpl* background, double mjd)
 {
-    if(!m_skyRoot || !m_skyTransform || !m_scene || !m_scene->mapImpl())
-    {
-        return;
-    }
-
-    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
-    auto* background = env ? env->BackgroundImpl() : nullptr;
-    const bool visible = map.type != MAP_2D
-        && m_scene->mapImpl()->IsVisible()
-        && env && env->IsVisible()
-        && background && background->IsVisible();
-
+    if(!m_skyRoot || !m_skyTransform) return;
     m_skyTransform->matrix = vsg::dmat4(1.0);
 
     auto hasTransform = [&]()
@@ -307,7 +375,7 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
         return false;
     };
 
-    if(!visible)
+    if(!background)
     {
         if(hasTransform())
         {
@@ -334,15 +402,14 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
     const bool constellation = background->ConstellationLinesVisible();
     const bool starNames = background->StarNamesVisible() || background->ConstellationNamesVisible();
     const bool boundaries = background->BoundariesVisible();
-    const double mjd = m_skySnapshot.mjd;
-    const bool rebuild = !m_appliedSkyVisible
+    const bool rebuild = m_skyImagesDirty || !m_appliedSkyVisible
         || m_appliedSkyMagnitude != maxMag
         || m_appliedSkyMilkyway != milkyway
         || m_appliedSkyConstellation != constellation
         || m_appliedSkyNames != starNames
         || m_appliedSkyBoundaries != boundaries
         || std::abs(m_appliedSkyMjd - mjd) > 1.0 / 1440.0
-        || m_appliedSkyHeight != m_appliedHeight
+        || m_appliedSkyHeight != m_view.height
         || m_skyTransform->children.empty();
     if(rebuild)
     {
@@ -353,18 +420,19 @@ void MapRenderer::MatchSky(const MapBusinessState& map)
         m_appliedSkyNames = starNames;
         m_appliedSkyBoundaries = boundaries;
         m_appliedSkyMjd = mjd;
-        m_appliedSkyHeight = m_appliedHeight;
+        m_appliedSkyHeight = m_view.height;
         m_compileNeeded = true;
     }
     m_appliedSkyVisible = true;
 }
 
-void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, bool starNames, bool boundaries, double mjd)
+void SkyRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellationLines, bool starNames, bool boundaries, double mjd)
 {
     if(!m_skyTransform)
     {
         return;
     }
+    m_skyImages.Clear();
     m_skyTransform->children.clear();
     m_deepSkyColors.clear();
     m_appliedSkyFade = -1.0f;
@@ -373,24 +441,12 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
         return;
     }
 
-    Math::CMatrix custom;
-    if(m_scene && m_scene->mapImpl())
-    {
-        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
-        {
-            if(auto* background = env->BackgroundImpl())
-            {
-                custom = background->BackgroundMatrix();
-            }
-        }
-    }
-
-    const auto rotation = SkyRotationMatrix(mjd, custom);
+    const auto rotation = SkyRotationMatrix(mjd, m_backgroundMatrix);
     constexpr double kSkyRadius = 4.0e8;
-    const double pixelAngle = 2.0 * VMapConstants::TanHalfFov / static_cast<double>(std::max(1, m_appliedHeight));
+    const double pixelAngle = 2.0 * VMapConstants::TanHalfFov / static_cast<double>(std::max(1, m_view.height));
     if(milkyway)
     {
-        if(auto node = CreateMilkywaySphere(kSkyRadius * 0.995, rotation))
+        if(auto node = CreateMilkywaySphere(kSkyRadius * 0.995, rotation, m_skyImages.Read("Space/pixmaps/milkyway.png")))
         {
             m_skyTransform->addChild(node);
         }
@@ -459,15 +515,9 @@ void MapRenderer::RebuildSky(int maxMagnitude, bool milkyway, bool constellation
     CacheDeepSkyColors(*m_skyTransform, false);
 }
 
-void MapRenderer::MatchPlanets(const MapBusinessState& map)
+bool SkyRenderer::MatchPlanets(bool visible, const CSpaceEnvImpl::SkySnapshot& sky)
 {
-    if(!m_planetRoot || !m_scene || !m_scene->mapImpl())
-    {
-        return;
-    }
-    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
-    auto* background = env ? env->BackgroundImpl() : nullptr;
-    const bool visible = map.type != MAP_2D && env && env->IsVisible() && background && background->IsVisible();
+    if(!m_planetRoot) return false;
     if(!visible)
     {
         if(!m_planetRoot->children.empty())
@@ -480,15 +530,15 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
             m_appliedPlanetLod = -1;
             m_compileNeeded = true;
         }
-        return;
+        return false;
     }
-    const double mjd = m_skySnapshot.mjd;
-    const auto& positions = m_skySnapshot.planets;
+    const double mjd = sky.mjd;
+    const auto& positions = sky.planets;
     if(positions.size() < 11)
     {
-        return;
+        return false;
     }
-    const auto rotation = SkyRotationMatrix(mjd, background->BackgroundMatrix());
+    const auto rotation = SkyRotationMatrix(mjd, m_backgroundMatrix);
 
     struct PlanetDraw
     {
@@ -511,15 +561,15 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
     };
 
     vsg::dvec3 eye;
-    if(m_camera)
+    if(m_view.camera)
     {
-        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
         {
             eye = lookAt->eye;
         }
     }
     constexpr double kTanHalfFov = VMapConstants::TanHalfFov;
-    const double viewportHeight = static_cast<double>(std::max(1, m_appliedHeight));
+    const double viewportHeight = static_cast<double>(std::max(1, m_view.height));
     int lodMask = 0;
     constexpr double kDisplayCap = 8.0e8;
     struct PlanetView
@@ -555,11 +605,12 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
             lodMask |= (1 << (i + 9));
         }
     }
-    if(std::abs(m_appliedPlanetMjd - mjd) < 1.0 / 1440.0 && lodMask == m_appliedPlanetLod && !m_planetRoot->children.empty())
+    if(!m_planetImagesDirty && std::abs(m_appliedPlanetMjd - mjd) < 1.0 / 1440.0 && lodMask == m_appliedPlanetLod && !m_planetRoot->children.empty())
     {
-        return;
+        return false;
     }
 
+    m_planetImages.Clear();
     m_planetRoot->children.clear();
     m_deepPlanetDraw->children.clear();
     m_deepPlanetColors.clear();
@@ -580,7 +631,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
         const bool useBody = (lodMask & (1 << (i + 9))) != 0;
         if(useBody)
         {
-            auto texture = useTexture ? CreateRgbaTexture(LoadPicture(planet.texture)) : vsg::ref_ptr<vsg::Data>();
+            auto texture = useTexture ? CreateRgbaTexture(m_planetImages.Read(planet.texture)) : vsg::ref_ptr<vsg::Data>();
             if(auto body = CreateTexturedEllipsoid(planet.equator * view.scale, planet.polar * view.scale, texture, planet.color))
             {
                 auto transform = vsg::MatrixTransform::create(vsg::translate(view.position));
@@ -593,7 +644,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
         {
             if(!starBuilder)
             {
-                QImage picture = LoadPicture("Space/pixmaps/star.png").convertToFormat(QImage::Format_RGBA8888);
+                QImage picture = m_planetImages.Read("Space/pixmaps/star.png").convertToFormat(QImage::Format_RGBA8888);
                 for(int y = 0; y < picture.height(); ++y)
                 {
                     auto* line = picture.scanLine(y);
@@ -625,7 +676,7 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
                 sized.transform = vsg::MatrixTransform::create();
                 sized.ecef = view.position;
                 sized.pixels = std::clamp(view.pixels * 0.5, 1.0, 1.5);
-                const double radius = sized.pixels * MetersPerPixel(sized.ecef);
+                const double radius = sized.pixels * m_view.MetersPerPixel(sized.ecef);
                 sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
                 sized.transform->addChild(geom);
                 if(planet.index == 9) m_planetRoot->addChild(sized.transform);
@@ -635,21 +686,21 @@ void MapRenderer::MatchPlanets(const MapBusinessState& map)
         }
     }
 
-    UpdateViewDependent(0.0);
     ApplyDepthWriteOff(m_planetRoot);
     CacheDeepSkyColors(*m_deepPlanetDraw, true);
     m_appliedPlanetMjd = mjd;
     m_appliedPlanetLod = lodMask;
     m_compileNeeded = true;
+    return true;
 }
 
-void MapRenderer::SyncSkyCamera()
+void SkyRenderer::SyncSkyCamera()
 {
-    if(!m_skyCamera || !m_camera)
+    if(!m_skyCamera || !m_view.camera)
     {
         return;
     }
-    auto mainLook = m_camera->viewMatrix.cast<vsg::LookAt>();
+    auto mainLook = m_view.camera->viewMatrix.cast<vsg::LookAt>();
     auto skyLook = m_skyCamera->viewMatrix.cast<vsg::LookAt>();
     if(!mainLook || !skyLook)
     {
@@ -670,19 +721,19 @@ void MapRenderer::SyncSkyCamera()
 
     if(auto skyPersp = m_skyCamera->projectionMatrix.cast<vsg::Perspective>())
     {
-        if(auto mainPersp = m_camera->projectionMatrix.cast<vsg::Perspective>())
+        if(auto mainPersp = m_view.camera->projectionMatrix.cast<vsg::Perspective>())
         {
             skyPersp->fieldOfViewY = mainPersp->fieldOfViewY;
             skyPersp->aspectRatio = mainPersp->aspectRatio;
         }
-        else if(m_appliedHeight > 0)
+        else if(m_view.height > 0)
         {
-            skyPersp->aspectRatio = static_cast<double>(std::max(1, m_appliedWidth)) / static_cast<double>(m_appliedHeight);
+            skyPersp->aspectRatio = static_cast<double>(std::max(1, m_view.width)) / static_cast<double>(m_view.height);
         }
     }
-    if(m_skyCamera->viewportState && m_camera->viewportState)
+    if(m_skyCamera->viewportState && m_view.camera->viewportState)
     {
-        const auto& vp = m_camera->viewportState->getViewport();
+        const auto& vp = m_view.camera->viewportState->getViewport();
         m_skyCamera->viewportState->set(static_cast<int32_t>(vp.x), static_cast<int32_t>(vp.y),
                                         static_cast<uint32_t>(vp.width), static_cast<uint32_t>(vp.height));
     }

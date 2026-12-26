@@ -36,7 +36,7 @@ public:
     ViewBusinessState Snapshot() const;
     CViewHud* hudImpl() const { return m_hud; }
     bool HandleHudClick(int x, int y);
-    void DeliverCaptureImage(int width, int height, const unsigned char* rgba, int size);
+    void DeliverCaptureImage(std::uint64_t revision, int width, int height, const unsigned char* rgba, int size);
 
 private:
     void RequestRender();

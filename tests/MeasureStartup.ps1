@@ -18,6 +18,7 @@ param(
     [switch]$DenseFps,
     [switch]$OversizeFps,
     [switch]$MeasureGpuMemory,
+    [switch]$MeasureGpuTimes,
     [switch]$CheckStorageLimit,
     [ValidateSet(4,6,16)][int]$StorageLimitMiB = 6,
     [switch]$CheckInstancePages,
@@ -63,7 +64,8 @@ if (($CheckTerrainLod -or $CheckTerrainView) -and !(Test-Path -LiteralPath "$Lay
 if ($ColdTileCache -and !$MeasureFrameTimes) { throw '-ColdTileCache requires -MeasureFrameTimes' }
 if ($MeasureFrameTimes -and (!$FpsSamples -or !$Example.Count)) { throw '-MeasureFrameTimes requires positive -FpsSamples and at least one ordinary -Example' }
 if ($MeasureFrameTimes -and $MeasureGpuMemory) { throw '-MeasureFrameTimes measures through immediate FPS-run closure; run -MeasureGpuMemory separately' }
-if (($DenseFps -or $OversizeFps -or $MeasureGpuMemory -or $SkyFps -or $WeatherFps) -and !$FpsSamples) { throw 'Benchmarks require a positive -FpsSamples value' }
+if (($DenseFps -or $OversizeFps -or $MeasureGpuMemory -or $MeasureGpuTimes -or $SkyFps -or $WeatherFps) -and !$FpsSamples) { throw 'Benchmarks require a positive -FpsSamples value' }
+if ($MeasureGpuTimes -and !$Example.Count -and !$DenseFps -and !$OversizeFps) { throw '-MeasureGpuTimes requires an ordinary -Example, -DenseFps, or -OversizeFps' }
 if ($WeatherFrame -and $WeatherFrame -le 30) { throw '-WeatherFrame must be greater than the existing frame 30' }
 if ($CheckGfsProfile -and !$CheckGfs) { throw '-CheckGfsProfile requires -CheckGfs' }
 if ($CheckGfsProfile -and ($ProfileLongitude -lt -180 -or $ProfileLongitude -gt 180 -or $ProfileLatitude -lt -90 -or $ProfileLatitude -gt 90)) {
@@ -106,7 +108,14 @@ function Set-VMapStorageProfile([hashtable]$environment, [string]$dir, [long]$li
 
 function Get-VMapStorageUsage([string[]]$log, [string]$dir, [long]$expectedLimit) {
     $geometry = $instances = 0L
-    foreach ($line in ($log -match 'Scene reflection storage:')) {
+    $pressure = $reclaimed = $regrown = $restored = $false
+    foreach ($line in $log) {
+        if ($line -match 'Scene GPU budget:.* pressure ([01]) ') {
+            $pressure = $Matches[1] -eq '1'
+            if ($reclaimed -and !$pressure) { $restored = $true }
+        }
+        if ($line -notmatch 'Scene reflection storage:') { continue }
+        $shrink = $line -match ' reclaim 1 frame \d+'
         if ($line -notmatch 'geometry (\d+) instances (\d+) used (\d+) (\d+) pages (\d+) (\d+) limit (\d+)') {
             throw "Invalid buffer capacity log. See $dir"
         }
@@ -115,13 +124,20 @@ function Get-VMapStorageUsage([string[]]$log, [string]$dir, [long]$expectedLimit
         if ($limit -le 0 -or ($expectedLimit -and $limit -ne $expectedLimit) -or
             $gp -ne [math]::Ceiling($usedG / $limit) -or $ip -ne [math]::Ceiling($usedI / $limit) -or
             $g -gt 2 * $limit -or $i -gt 2 * $limit -or $usedG -gt $g -or $usedI -gt $i -or
-            $g -lt $geometry -or $i -lt $instances -or ($g -eq $geometry -and $i -eq $instances)) {
+            (!$shrink -and ($g -lt $geometry -or $i -lt $instances)) -or
+            ($shrink -and (!$pressure -or ($g -ge $geometry -and $i -ge $instances))) -or
+            ($g -eq $geometry -and $i -eq $instances)) {
             throw "Unexpected page range, incomplete or redundant growth. See $dir"
         }
+        if ($shrink) { $reclaimed = $true }
+        if ($reclaimed -and $restored -and !$shrink -and ($g -gt $geometry -or $i -gt $instances)) { $regrown = $true }
         $geometry, $instances = $g, $i
-        [pscustomobject]@{ Geometry=$g; Instances=$i; UsedGeometry=$usedG; UsedInstances=$usedI; GeometryPages=$gp; InstancePages=$ip }
+        [pscustomobject]@{ Geometry=$g; Instances=$i; UsedGeometry=$usedG; UsedInstances=$usedI; GeometryPages=$gp; InstancePages=$ip; Reclaim=$shrink }
     }
     if (!$geometry) { throw "Missing reflection buffer evidence. See $dir" }
+    if ($reclaimed -and $env:VMAP_TEST_GPU_BUDGET_LAST_FRAME -and (!$restored -or !$regrown)) {
+        throw "Missing pressure recovery and subsequent reflection page growth. See $dir"
+    }
 }
 
 function Test-VMapRenderLog([string]$dir, [bool]$checkHdr) {
@@ -339,6 +355,7 @@ function Get-VMapTerrainApplications([string]$logText) {
 
 function Get-VMapPresentCalls([string]$dumpPath) {
     $present = [Collections.Generic.List[object]]::new()
+    $idleFrame = -1
     $callThread = -1
     $callFrame = -1
     $callTime = -1L
@@ -347,7 +364,15 @@ function Get-VMapPresentCalls([string]$dumpPath) {
             $callThread = [int]$Matches[1]
             $callFrame = [int]$Matches[2]
             $callTime = [long]$Matches[3]
+        } elseif ($line.StartsWith('vkDeviceWaitIdle(') -and $present.Count) {
+            $idleFrame = $callFrame
+        } elseif ($line.StartsWith('vkCreateSwapchainKHR(')) {
+            # VSG waits for the device when rebuilding a stale swapchain.
+            $idleFrame = -1
         } elseif ($callFrame -ge 0 -and $line -match '^vkQueuePresentKHR\(queue, pPresentInfo\) returns VkResult VK_SUCCESS \(0\):\r?$') {
+            if ($idleFrame -ge 0) {
+                throw "Unexpected vkDeviceWaitIdle between ordinary presents at frame $idleFrame. See $dumpPath"
+            }
             $present.Add([pscustomobject]@{ Thread=$callThread; Frame=$callFrame; TimeUs=$callTime })
             $callFrame = -1
             $callTime = -1L
@@ -413,6 +438,68 @@ function Write-VMapFrameTimeSummary([object[]]$rows, [string]$label) {
         Write-Output ("{0} {1} presents: {2} intervals; mean {3:F3} ms, P95 {4:F3} ms, max {5:F3} ms at frame {6}, >50 ms {7}" -f
             $label,$window,$subset.Count,$mean,$sorted[[math]::Ceiling(.95*$sorted.Count)-1],$slowest.IntervalMs,$slowest.Frame,$over50)
     }
+}
+
+function Get-VMapGpuTimes([string]$path, [int]$fpsSampleCount) {
+    $rows = [Collections.Generic.List[object]]::new()
+    $beginCount = $endCount = -1
+    $inside = $false
+    $period = 0.0
+    $bits = 0
+    foreach ($line in [IO.File]::ReadAllLines($path)) {
+        if ($line -match '^VMap gpu times: begin count (\d+) overflow ([01]) supported ([01]) submitted (\d+) invalid (\d+) bits (\d+) period_ns (\S+) scope main-command-graph\r?$') {
+            if ($inside -or $beginCount -ge 0) { throw "Repeated GPU timing block. See $path" }
+            $beginCount = [int]$Matches[1]
+            $submitted = [long]$Matches[4]
+            $bits = [int]$Matches[6]
+            $period = [double]::Parse($Matches[7], [Globalization.CultureInfo]::InvariantCulture)
+            if ($Matches[3] -ne '1') { throw "Graphics queue does not support usable Vulkan timestamps. See $path" }
+            if ($Matches[2] -ne '0' -or $Matches[5] -ne '0' -or $submitted -ne $beginCount -or
+                $bits -lt 1 -or $bits -gt 64 -or ![double]::IsFinite($period) -or $period -le 0) {
+                throw "Overflowed, unavailable, ambiguous, or invalid GPU timing results. See $path"
+            }
+            $inside = $true
+        } elseif ($line -match '^VMap gpu: frame (\d+) submit_us (\d+) ticks (\d+) ms (\S+)\r?$') {
+            if (!$inside) { throw "GPU sample outside its timing block. See $path" }
+            $frame, $submitUs, $ticks = [ulong]$Matches[1], [long]$Matches[2], [ulong]$Matches[3]
+            $ms = [double]::Parse($Matches[4], [Globalization.CultureInfo]::InvariantCulture)
+            $expected = [double]$ticks * $period / 1e6
+            if (!$ticks -or ![double]::IsFinite($ms) -or $ms -le 0 -or
+                ($bits -lt 64 -and [double]$ticks -ge [math]::Pow(2,$bits)) -or
+                [math]::Abs($ms - $expected) -gt [math]::Max(1e-8, $expected * 1e-9) -or
+                ($rows.Count -gt 0 -and ($frame -le $rows[-1].Frame -or $submitUs -le $rows[-1].SubmitUs))) {
+                throw "Invalid, duplicate, or unordered GPU sample at frame $frame. See $path"
+            }
+            # Submit time labels warmup only; the GPU duration comes solely from
+            # two device timestamps, never CPU intervals or present return times.
+            $rows.Add([pscustomobject]@{ Frame=$frame; SubmitUs=$submitUs; Phase=($submitUs -lt 4000000 ? 'first-4s' : 'steady');
+                GpuTicks=$ticks; TimestampPeriodNs=$period; TimestampValidBits=$bits; GpuMs=$ms; Scope='main-command-graph' })
+        } elseif ($line -match '^VMap gpu times: end count (\d+) overflow ([01])\r?$') {
+            if (!$inside -or $Matches[2] -ne '0') { throw "Incomplete or overflowed GPU timing. See $path" }
+            $endCount = [int]$Matches[1]
+            $inside = $false
+        } elseif ($line.StartsWith('VMap gpu')) {
+            throw "Malformed GPU timing record. See $path"
+        }
+    }
+    if ($inside -or $beginCount -ne $endCount -or $rows.Count -ne $beginCount -or
+        $rows.Count -lt [math]::Max(100, $fpsSampleCount * 10) -or
+        @($rows | Where-Object Phase -eq 'steady').Count -lt [math]::Max(30, $fpsSampleCount * 5)) {
+        throw "Missing, incomplete, or too few GPU timestamps; use VMAP_TEST_GPU_TIMES support and a longer -FpsSamples run. See $path"
+    }
+    return $rows
+}
+
+function Write-VMapGpuTimeSummary([object[]]$rows, [string]$label) {
+    foreach ($phase in 'all','first-4s','steady') {
+        $subset = @($rows | Where-Object { $phase -eq 'all' -or $_.Phase -eq $phase })
+        if (!$subset.Count) { throw "$label GPU timing lacks $phase samples" }
+        $sorted = @($subset.GpuMs | Sort-Object)
+        $mean = ($subset | Measure-Object GpuMs -Average).Average
+        Write-Output ("{0} GPU main-command-graph {1}: {2} frames; mean {3:F3} ms, P95 {4:F3} ms, max {5:F3} ms" -f
+            $label,$phase,$subset.Count,$mean,$sorted[[math]::Ceiling(.95*$sorted.Count)-1],$sorted[-1])
+    }
+    Write-Output "$label GPU scope: main graph including HDR/HUD and existing dependency waits; separate transfers, independent shadow graph, and presentation are outside the timestamp pair."
 }
 
 function Test-VMapTerrainLod([string]$dir) {
@@ -1228,6 +1315,7 @@ if ($FpsSamples) {
     if ($WeatherFps) { $benchmarks += 'VMapWeather' }
     foreach ($name in $benchmarks) {
         $measureFrames = $MeasureFrameTimes -and $name -in 'LoadMap','LoadQmlMap'
+        $measureGpu = $MeasureGpuTimes -and $name -in 'LoadMap','LoadQmlMap','VMapProbeDense','VMapProbeOversize'
         $weatherBenchmark = $name -eq 'VMapWeather'
         $skyBenchmark = $name -eq 'VMapSky'
         $sphere = $name -in 'VMapProbeDense','VMapProbeOversize'
@@ -1236,6 +1324,7 @@ if ($FpsSamples) {
         $environment = @{
             VK_LAYER_PATH = $LayerDir; VK_INSTANCE_LAYERS = 'VK_LAYER_LUNARG_monitor'
             VMAP_TEST_FRAME_TIMES = $measureFrames ? '1' : $null
+            VMAP_TEST_GPU_TIMES = $measureGpu ? '1' : $null
             VMAP_TEST_CAMERA = $null; VMAP_TEST_SKY = $skyBenchmark ? 'fps' : $null
             VMAP_TEST_WEATHER = $weatherBenchmark ? 'fps' : $null
             VMAP_TEST_GFS = $weatherBenchmark -and $CheckGfs ? '1' : $null
@@ -1307,6 +1396,11 @@ if ($FpsSamples) {
             if (!$intervals.Count) { throw "$name produced no actual per-frame intervals. See $dir" }
             $intervals | Export-Csv -NoTypeInformation -LiteralPath "$dir\frame-times.csv"
             Write-VMapFrameTimeSummary $intervals "$name no-screenshot present-return ($($intervals[0].Thread))"
+        }
+        if ($measureGpu) {
+            $gpuTimes = @(Get-VMapGpuTimes "$dir\stderr.txt" $FpsSamples)
+            $gpuTimes | Export-Csv -NoTypeInformation -LiteralPath "$dir\gpu-times.csv"
+            Write-VMapGpuTimeSummary $gpuTimes $name
         }
 
         Test-VMapRenderLog $dir $RequireHdr.IsPresent
@@ -1475,7 +1569,10 @@ foreach ($scene in 'earth','model','instances','camera','tianditu','terrainlod',
     if ($models) {
         $log = Get-Content -LiteralPath "$dir\stderr.txt"
         $storage = @(Get-VMapStorageUsage $log $dir $limit)
-        $peak = $storage[-1]
+        $peak = [pscustomobject]@{
+            Geometry = ($storage | Measure-Object Geometry -Maximum).Maximum
+            Instances = ($storage | Measure-Object Instances -Maximum).Maximum
+        }
         Write-Output "Peak reflection storage (bytes): geometry $($peak.Geometry) instances $($peak.Instances)"
         if (@($log -match 'Scene reflection atlas:').Count -ne 1) {
             throw "Expected one shared depth probe atlas for the full run. See $dir"

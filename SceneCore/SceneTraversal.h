@@ -7,6 +7,7 @@
 #include "ExtraNodes.h"
 #include "SatelliteNodes.h"
 #include "SpaceEnv.h"
+#include "RenderTopology.h"
 #include <unordered_set>
 namespace SceneTree
 {
@@ -14,7 +15,7 @@ namespace SceneTree
 // and engine attachments are projections applied by each consumer.
 inline std::vector<ISceneNode*> Children(ISceneNode* node)
 {
-    if(auto* map = dynamic_cast<CMapImpl*>(node)) return map->Snapshot().children;
+    if(auto* map = dynamic_cast<CMapImpl*>(node)) return map->Children();
     if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) return group->Children();
     if(auto* group = dynamic_cast<CFlashGroupImpl*>(node)) return group->Children();
     if(auto* group = dynamic_cast<CScaleGroupImpl*>(node)) return group->Children();

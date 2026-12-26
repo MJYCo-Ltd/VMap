@@ -1,4 +1,8 @@
 #include "MapRendererInternal.h"
+#include "SceneRuntime.h"
+#include "SharedGpuBudget.h"
+#include "SceneTileset.h"
+#include "ProductIoPolicy.h"
 #include "ResourcePaths.h"
 #include "RenderPipeline.h"
 #include "RenderData.h"
@@ -87,6 +91,8 @@ struct LocalTerrainRenderState
     size_t next{};
     uint64_t submittedFrame{~uint64_t{0}};
     bool workerPending{};
+    std::shared_ptr<SharedGpuBudget> gpuBudget;
+    uint64_t budgetFrame{~uint64_t{0}};
 };
 
 namespace MapRendererDetail
@@ -95,7 +101,7 @@ namespace MapRendererDetail
 // newly upsampled tile has finished prepareInMainThread/attachTileData. Multiple
 // raster projections can leave its tile StateGroup empty for an update. Keep
 // Cesium's full LOD selection, but never record a model without tile set 2.
-class ReadyEarthTileset : public vsg::Inherit<vsgCs::TilesetNode, ReadyEarthTileset>
+class ReadyEarthTileset : public vsg::Inherit<SceneTileset, ReadyEarthTileset>
 {
 public:
     ReadyEarthTileset(const vsgCs::DeviceFeatures& features, const vsgCs::TilesetSource& source,
@@ -231,13 +237,8 @@ void EnsureTmsDescriptor(const std::string& imageryDir)
     }
 
     const QString tilemap = QString::fromStdString(imageryDir + "/tilemapresource.xml");
-    QFile file(tilemap);
-    if(!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
-    {
-        return;
-    }
-
-    QTextStream out(&file);
+    QByteArray contents;
+    QTextStream out(&contents, QIODevice::WriteOnly);
     out << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
         << "<TileMap version=\"1.0.0\" tilemapservice=\"http://tms.osgeo.org/1.0.0\">\n"
         << "  <Title>earth-image</Title>\n"
@@ -252,81 +253,31 @@ void EnsureTmsDescriptor(const std::string& imageryDir)
     }
     out << "  </TileSets>\n"
         << "</TileMap>\n";
+    out.flush();
+    QFile existing(tilemap);
+    if(existing.open(QIODevice::ReadOnly | QIODevice::Text) && existing.readAll() == contents) return;
+    existing.close();
+    // The other scene may already be loading the same TMS descriptor.
+    ProductIoPolicy::save(tilemap, contents);
 }
 
-bool TileExists(const QString& root, int zoom, int x, int y)
+vsg::ref_ptr<vsg::ShaderSet> EarthShader()
 {
-    return QFileInfo::exists(root + QString("/%1/%2/%3.jpg").arg(zoom).arg(x).arg(y));
+    auto& shader = SceneRuntime::Current().earth;
+    if(!shader) shader = ModelIbl::EarthSurfaceShaderSet();
+    return shader;
 }
 
-int HighestCompleteZoom(const QString& root, int maxZoom)
+vsg::ref_ptr<vsg::Node> CreateTexturedGlobe(vsg::ref_ptr<vsg::Data> image = {})
 {
-    for(int zoom = maxZoom; zoom >= 0; --zoom)
+    if(!image)
     {
-        const int tilesX = 1 << (zoom + 1);
-        const int tilesY = 1 << zoom;
-        bool complete = true;
-        for(int x = 0; x < tilesX && complete; ++x)
-        {
-            for(int y = 0; y < tilesY; ++y)
-            {
-                if(!TileExists(root, zoom, x, y))
-                {
-                    complete = false;
-                    break;
-                }
-            }
-        }
-        if(complete)
-        {
-            return zoom;
-        }
-    }
-    return -1;
-}
-
-vsg::ref_ptr<vsg::Data> MosaicImagery(const std::string& imageryDir)
-{
-    const QString root = QString::fromStdString(imageryDir);
-    QImage canvas;
-    const int zoom = HighestCompleteZoom(root, 3);
-    if(zoom >= 0)
-    {
-        const int tilesX = 1 << (zoom + 1);
-        const int tilesY = 1 << zoom;
-        canvas = QImage(tilesX * 256, tilesY * 256, QImage::Format_RGBA8888);
+        QImage canvas(1, 1, QImage::Format_RGBA8888);
         canvas.fill(QColor(20, 60, 120));
-        QPainter painter(&canvas);
-        for(int x = 0; x < tilesX; ++x)
-        {
-            for(int y = 0; y < tilesY; ++y)
-            {
-                QImage tile;
-                tile.load(root + QString("/%1/%2/%3.jpg").arg(zoom).arg(x).arg(y));
-                if(tile.isNull())
-                {
-                    continue;
-                }
-                const int destY = (tilesY - 1 - y) * 256;
-                painter.drawImage(QRect(x * 256, destY, 256, 256), tile);
-            }
-        }
-        painter.end();
+        image = ConvertRgbaImage(canvas, VK_FORMAT_R8G8B8A8_UNORM, false, true);
     }
-    else
-    {
-        canvas = QImage(512, 256, QImage::Format_RGBA8888);
-        canvas.fill(QColor(20, 60, 120));
-    }
-
-    return ConvertRgbaImage(canvas, VK_FORMAT_R8G8B8A8_UNORM, false, true);
-}
-
-vsg::ref_ptr<vsg::Node> CreateTexturedGlobe(const std::string& imageryDir)
-{
-    auto image = MosaicImagery(imageryDir);
     auto builder = CreatePbrBuilder();
-    builder->shaderSet = ModelIbl::EarthSurfaceShaderSet();
+    builder->shaderSet = EarthShader();
     vsg::StateInfo state;
     InitPbrState(state);
     state.image = image;
@@ -517,6 +468,42 @@ void PruneTerrainCache(LocalTerrainRenderState& render, const LocalTerrainResult
     for(auto it=render.collision.begin();it!=render.collision.end();) if(!keepSurface.count(it->first)) it=render.collision.erase(it);else ++it;
 }
 
+void MaintainTerrainBudget(LocalTerrainRenderState& render,vsg::Device* device,uint64_t frame,
+    const std::shared_ptr<const LocalTerrainResult>& displayed,vsg::Node* displayedNode)
+{
+    if(!render.gpuBudget) render.gpuBudget=SharedGpuBudget::For(device);
+    auto& budget=*render.gpuBudget;
+    if(budget.Pressured())
+    {
+        const auto before=render.recent.size();
+        // Only this scene's rendering thread mutates the cache. Current and
+        // compiling/restored terrain remain intact. Recorded commands already
+        // retain their buffers/images through GpuFrames, so no drain is needed.
+        std::erase_if(render.recent,[&](const auto& entry)
+            {return entry.result!=displayed && entry.result!=render.pending && entry.node!=render.restoredNode;});
+        if(before!=render.recent.size())
+        {
+            if(render.pending) PruneTerrainCache(render,*render.pending);
+            else if(displayed) PruneTerrainCache(render,*displayed);
+            qInfo()<<"Scene GPU reclaim: terrain"<<"frame"<<frame<<"history"<<before<<"remaining"<<render.recent.size();
+        }
+    }
+    if(render.budgetFrame!=~uint64_t{0} && frame<render.budgetFrame+30) return;
+    render.budgetFrame=frame;
+    // Builder's existing shared-object pool also owns descriptor/image objects.
+    // Retry after ordinary frame retirement; pruning only singular references
+    // preserves current, pending and in-flight users without any queue wait.
+    if(budget.Pressured() && render.builder && render.builder->sharedObjects)
+        render.builder->sharedObjects->prune();
+    SharedGpuBudget::TerrainVisitor visitor(budget);
+    if(displayedNode) displayedNode->accept(visitor);
+    for(const auto& entry:render.recent) entry.node->accept(visitor);
+    for(const auto& entry:render.chunks) entry.second.node->accept(visitor);
+    for(const auto& node:render.nodes) node->accept(visitor);
+    for(const auto& state:render.states) if(state) state->accept(visitor);
+    if(render.restoredNode) render.restoredNode->accept(visitor);
+}
+
 void BeginTerrainSubmission(LocalTerrainRenderState& render,const std::shared_ptr<const LocalTerrainResult>& result,
     bool diagnostics,uint64_t frame)
 {
@@ -524,7 +511,7 @@ void BeginTerrainSubmission(LocalTerrainRenderState& render,const std::shared_pt
     render.restoredNode={};render.restoredSurface.reset();
     if(!render.builder)
     {
-        render.builder=CreatePbrBuilder();render.builder->shaderSet=ModelIbl::EarthSurfaceShaderSet();
+        render.builder=CreatePbrBuilder();render.builder->shaderSet=EarthShader();
     }
     const bool baseChanged=render.base!=result->base;
     if(baseChanged)
@@ -571,15 +558,86 @@ void BeginTerrainSubmission(LocalTerrainRenderState& render,const std::shared_pt
 
 using namespace MapRendererDetail;
 
-void MapRenderer::RebuildWorld(const MapBusinessState& state, bool imagery)
+void WorldRenderer::Setup()
+{
+    m_worldGroup = vsg::Group::create();
+    m_worldDraw = vsg::Switch::create();
+    // The default Earth receives model shadows in the main pass, but is not a
+    // shadow caster: redrawing its global/local meshes adds no useful model detail.
+    m_worldDraw->addChild(kColorOnlyMask, m_worldGroup);
+}
+
+bool WorldRenderer::TakeWorldInitRequest()
+{
+    const bool needed = m_worldInitNeeded;
+    m_worldInitNeeded = false;
+    return needed;
+}
+
+bool WorldRenderer::Match(const MapBusinessState& state, ModelLoader* models, unsigned& modelBudget)
+{
+    bool fallbackChanged = false;
+    if(m_fallbackWorld && m_appliedImagery && models)
+    {
+        auto ticket = models->RequestImage(QString::fromStdString(m_defaultImageryDir), ModelLoader::Source::Mosaic);
+        const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : ModelLoader::Status::Queued;
+        if(ticket != m_fallbackImageTicket || status != m_fallbackImageStatus)
+        {
+            m_fallbackImageTicket = ticket;
+            m_fallbackImageStatus = status;
+            if(status == ModelLoader::Status::Ready && m_terrainSwitch)
+            {
+                m_terrainSwitch->children.clear();
+                m_terrainSwitch->addChild(true, CreateTexturedGlobe(ConvertRgbaImage(ticket->image, VK_FORMAT_R8G8B8A8_UNORM, false, true)));
+                fallbackChanged = true;
+            }
+        }
+    }
+    ModelLoader::Ticket requested;
+    if(models && !state.userMapPath.empty() && state.userMapPath.find(".json") == std::string::npos)
+    {
+        requested = models->Request(QString::fromStdString(state.userMapPath), ModelLoader::Source::SearchPaths);
+    }
+    const bool replaceModel = requested != m_userModelTicket && bool(m_userModelInstance);
+    if(requested != m_userModelTicket)
+    {
+        m_userModelTicket = requested;
+        m_userModelInstance = {};
+    }
+    const bool modelReady = requested && !m_userModelInstance && modelBudget > 0 &&
+        requested->status.load(std::memory_order_acquire) == ModelLoader::Status::Ready;
+    bool imagery = true;
+    for(const auto& layer : state.layers)
+    {
+        if(layer.name == "earth-image")
+        {
+            imagery = layer.visible;
+        }
+    }
+    if(!m_worldReady || state.worldRevision != m_appliedWorldRevision || imagery != m_appliedImagery || replaceModel || modelReady)
+    {
+        RebuildWorld(state, imagery, modelBudget);
+        m_appliedWorldRevision = state.worldRevision;
+        m_appliedImagery = imagery;
+        m_worldReady = true;
+        return true;
+    }
+    return fallbackChanged;
+}
+
+void WorldRenderer::RebuildWorld(const MapBusinessState& state, bool imagery, unsigned& modelBudget)
 {
     if(!m_worldGroup)
     {
         m_worldGroup = vsg::Group::create();
     }
+    SceneRuntime::Current().RetireWorld();
     m_worldGroup->children.clear();
     m_worldNode = {};
     m_defaultEarthContent = false;
+    m_fallbackWorld = false;
+    m_fallbackImageTicket = {};
+    m_fallbackImageStatus = ModelLoader::Status::Queued;
     m_terrainSwitch = {};
     m_terrainSurface.reset();
     m_localTerrainActive = false;
@@ -611,7 +669,7 @@ void MapRenderer::RebuildWorld(const MapBusinessState& state, bool imagery)
     vsg::ref_ptr<vsg::Node> content;
     if(!state.userMapPath.empty())
     {
-        content = BuildUserWorld(state.userMapPath);
+        content = BuildUserWorld(state.userMapPath, modelBudget);
     }
     if(!content)
     {
@@ -636,10 +694,16 @@ void MapRenderer::RebuildWorld(const MapBusinessState& state, bool imagery)
     m_worldInitNeeded = static_cast<bool>(m_worldNode);
 }
 
-void MapRenderer::UpdateLocalTerrain()
+void WorldRenderer::UpdateLocalTerrain(vsg::Viewer* viewer, bool defaultEarthVisible, double frameSeconds)
 {
-    const auto frame=m_viewer?m_viewer->getFrameStamp():nullptr;
-    if(m_tiandituTiles && frame && frame->frameCount>0) m_tiandituTiles->Start();
+    const auto frame=viewer?viewer->getFrameStamp():nullptr;
+    if(m_localTerrainRender && frame && !viewer->recordAndSubmitTasks.empty())
+        MaintainTerrainBudget(*m_localTerrainRender,viewer->recordAndSubmitTasks.front()->device,frame->frameCount,
+            m_localTerrainApplied,m_terrainSwitch && m_terrainSwitch->children.size()>1?m_terrainSwitch->children[1].node.get():nullptr);
+    // Before the first present only queue the local base. Keep network access,
+    // result consumption and incremental GPU submissions on their normal frames.
+    const bool presented=frame && frame->frameCount>0;
+    if(m_tiandituTiles && presented) m_tiandituTiles->Start();
     const auto hide=[&]
     {
         if(m_terrainAttempted && m_localTerrainWorker) m_localTerrainWorker->Cancel();
@@ -656,9 +720,9 @@ void MapRenderer::UpdateLocalTerrain()
         SetLocalTerrainActive(false);
         if(m_terrainSwitch) m_terrainSwitch->setSingleChildOn(0);
     };
-    if(!m_terrainSwitch || !m_defaultEarthVisible || !frame || frame->frameCount==0 || !m_camera->viewMatrix
-        || m_camera->projectionMatrix.cast<vsg::Orthographic>()) {hide();return;}
-    const auto inverseView=vsg::inverse(m_camera->viewMatrix->transform());
+    if(!m_terrainSwitch || !defaultEarthVisible || !viewer || !m_view.camera->viewMatrix
+        || m_view.camera->projectionMatrix.cast<vsg::Orthographic>()) {hide();return;}
+    const auto inverseView=vsg::inverse(m_view.camera->viewMatrix->transform());
     const vsg::dvec3 eye(inverseView[3][0],inverseView[3][1],inverseView[3][2]);
     double longitude=0,latitude=0,height=0;
     GeoMath::EcefToGeodetic(eye,longitude,latitude,height);
@@ -698,7 +762,7 @@ void MapRenderer::UpdateLocalTerrain()
     }
     m_localTerrainAnchors[locationKey]={m_terrainTileX,m_terrainTileY};
     if(m_localTerrainAnchors.size()>64) m_localTerrainAnchors.erase(m_localTerrainAnchors.begin());
-    if(auto result=m_localTerrainWorker->TakeReady())
+    if(auto result=presented?m_localTerrainWorker->TakeReady():nullptr)
     {
         render.workerPending=false;
         const bool keepRefined=result->base && !result->native && m_localTerrainApplied && m_appliedTiandituGround
@@ -711,22 +775,22 @@ void MapRenderer::UpdateLocalTerrain()
             && result->base->tileX==m_terrainTileX && result->base->tileY==m_terrainTileY
             && result->base->Covers(longitude,latitude,height)
             && (!result->native || (m_tiandituGround && m_tiandituGround->Owns(result->native))) && !keepRefined && !keepImagery)
-            BeginTerrainSubmission(render,result,m_testCamera,frame->frameCount);
-        else if(m_testCamera) qInfo()<<"Tianditu terrain drop:"<<"generation"<<result->generation<<"current"<<m_localTerrainGeneration;
+            BeginTerrainSubmission(render,result,m_view.diagnostics,frame->frameCount);
+        else if(m_view.diagnostics) qInfo()<<"Tianditu terrain drop:"<<"generation"<<result->generation<<"current"<<m_localTerrainGeneration;
     }
-    const auto perspective=m_camera->projectionMatrix.cast<vsg::Perspective>();
-    const auto viewport=m_camera->getViewport();
+    const auto perspective=m_view.camera->projectionMatrix.cast<vsg::Perspective>();
+    const auto viewport=m_view.camera->getViewport();
     const int pixels=std::max(1,static_cast<int>(viewport.height));
     const double vfov=perspective?vsg::radians(perspective->fieldOfViewY):vsg::radians(30.0);
     const auto forward=-vsg::normalize(vsg::dvec3(inverseView[2][0],inverseView[2][1],inverseView[2][2]));
     const auto right=vsg::normalize(vsg::dvec3(inverseView[0][0],inverseView[0][1],inverseView[0][2]));
     const auto up=vsg::normalize(vsg::dvec3(inverseView[1][0],inverseView[1][1],inverseView[1][2]));
-    const auto projection=m_camera->projectionMatrix->transform();
+    const auto projection=m_view.camera->projectionMatrix->transform();
     const LocalTerrainRenderState::ViewPose pose{eye,forward,up,projection,viewport.width,viewport.height,
-        static_cast<int>(m_appliedType),m_appliedImagery};
+        static_cast<int>(m_view.type),m_appliedImagery};
     constexpr double reuseDistance=1.0;
     const double reuseCosine=std::cos(5.0*VMapConstants::DegToRad);
-    if(m_tiandituEnabled)
+    if(presented && m_tiandituEnabled)
     {
         const auto levels=TiandituGround::Levels(clearance,latitude,vfov,pixels,m_imageLod,m_heightLod);
         if(!m_terrainView) m_terrainView=std::make_shared<TerrainViewState>();
@@ -754,7 +818,7 @@ void MapRenderer::UpdateLocalTerrain()
             }
         if(!cached)
             selection.Select(eye,forward,right,up,1.0/std::abs(projection[0][0]),1.0/std::abs(projection[1][1]),
-                vfov,pixels,m_frameMonotonicSeconds,longitude,latitude,levels.first,levels.second,m_imageLod,
+                vfov,pixels,frameSeconds,longitude,latitude,levels.first,levels.second,m_imageLod,
                 m_localTerrainActive && m_localTerrainApplied && m_localTerrainApplied->base->Covers(longitude,latitude,height)?m_terrainSurface:nullptr);
         const int imageLevel=cached?cached->request->ImageLevel():(selection.valid?selection.imageLevel:m_imageLod);
         const bool changed=imageLevel!=m_imageLod || levels.second!=m_heightLod;
@@ -765,15 +829,22 @@ void MapRenderer::UpdateLocalTerrain()
         // endless sequence of cancelled CPU jobs/GPU partial submissions.
         const bool submitting=render.pending && render.pending->native && m_tiandituGround
             && m_tiandituGround->Owns(render.pending->native);
-        const double requestAge=m_frameMonotonicSeconds-selection.requestTime;
+        const double requestAge=frameSeconds-selection.requestTime;
         const bool working=render.workerPending && m_localTerrainRequestedNative && m_tiandituGround
             && m_tiandituGround->Owns(m_localTerrainRequestedNative);
-        const bool settled=m_frameMonotonicSeconds-selection.motionTime>=0.08;
+        const bool settled=frameSeconds-selection.motionTime>=0.08;
         if(needsRequest && (cached || selection.urgent || settled || (!submitting && !working))
             && (cached || !m_tiandituGround || selection.urgent || settled || requestAge>=0.35))
         {
-            if((cached || selection.urgent || settled) && (working || submitting))
-            {m_localTerrainWorker->Cancel();render.workerPending=false;render.pending.reset();}
+            // Once this focus is accepted, retire any old native CPU/GPU work.
+            // Its last displayed mesh remains usable until the new generation
+            // atomically replaces both drawing and collision. Never cancel the
+            // initial local base just because the first native focus arrives.
+            if(working || submitting)
+            {
+                m_localTerrainWorker->Cancel();render.workerPending=false;render.pending.reset();
+                m_localTerrainRequestedNative.reset();
+            }
             m_imageLod=imageLevel;m_heightLod=cached?cached->request->TerrainLevel():levels.second;
             std::shared_ptr<TiandituGround> restored;
             if(cached)
@@ -789,18 +860,19 @@ void MapRenderer::UpdateLocalTerrain()
                 const auto& focus=restored->View();
                 const double ground=cached->surface->HeightAt(focus.fineLon,focus.fineLat);
                 if(std::isfinite(ground)) selection.focusDistance=vsg::length(GeoMath::GeodeticToEcef(focus.fineLon,focus.fineLat,ground)-eye);
-                if(m_testCamera)
+                if(m_view.diagnostics)
                     qInfo().noquote().nospace()<<"Tianditu reuse: frame "<<frame->frameCount
                         <<" fine "<<QString::number(focus.fineLon,'f',8)<<" "<<QString::number(focus.fineLat,'f',8)
                         <<" level "<<cached->result->native->EffectiveImageLevel()<<" tiles "<<cached->result->native->ImageryCount();
             }
             m_tiandituGround=restored?restored:TiandituGround::Request(m_tiandituTiles,longitude,latitude,
-                m_appliedImagery,m_imageLod,m_heightLod,selection.view);
-            selection.requestTime=m_frameMonotonicSeconds;
+                m_appliedImagery,m_imageLod,m_heightLod,selection.view,m_appliedTiandituGround,
+                m_tiandituGround?m_tiandituGround->Snapshot():nullptr);
+            selection.requestTime=frameSeconds;
             selection.urgent=false;
             qInfo()<<"Tianditu LOD:"<<"frame"<<frame->frameCount<<"selected image"<<m_imageLod<<"terrain"<<m_heightLod
                    <<"clearance"<<clearance<<"view"<<longitude<<latitude<<"viewport"<<viewport.width<<viewport.height;
-            if(m_testCamera)
+            if(m_view.diagnostics)
             {
                 const auto& focus=m_tiandituGround->View();
                 qInfo().noquote().nospace()<<"Tianditu focus: frame "<<frame->frameCount<<" eye "<<QString::number(longitude,'f',8)<<" "<<QString::number(latitude,'f',8)
@@ -812,6 +884,20 @@ void MapRenderer::UpdateLocalTerrain()
         }
     }
     const auto native=m_tiandituGround?m_tiandituGround->Snapshot():nullptr;
+    // Do not let an image-less/parent-only progressive upload block the first
+    // real centre image. Supersede it once for better centre resolution; outer
+    // arrivals at the same resolution finish the current upload and coalesce.
+    const bool centreUpgrade=native && m_localTerrainRequestedNative &&
+        m_tiandituGround->Owns(m_localTerrainRequestedNative) &&
+        native->EffectiveImageLevel()>m_localTerrainRequestedNative->EffectiveImageLevel();
+    if(centreUpgrade && (render.workerPending || (render.pending && render.pending->native)))
+    {
+        if(m_view.diagnostics)
+            qInfo()<<"Tianditu centre upgrade:"<<"frame"<<frame->frameCount
+                <<"from"<<m_localTerrainRequestedNative->EffectiveImageLevel()<<"to"<<native->EffectiveImageLevel()
+                <<"worker"<<render.workerPending<<"submission"<<bool(render.pending);
+        m_localTerrainWorker->Cancel();render.workerPending=false;render.pending.reset();
+    }
     const bool baseChanged=!m_terrainAttempted || previousTileX!=m_terrainTileX || previousTileY!=m_terrainTileY;
     if(baseChanged || (native && native!=m_localTerrainRequestedNative && !render.pending && !render.workerPending))
     {
@@ -822,10 +908,15 @@ void MapRenderer::UpdateLocalTerrain()
             m_localTerrainGeneration=m_localTerrainWorker->Request(m_defaultImageryDir,m_appliedImagery,
                 m_terrainTileX,m_terrainTileY,data?native:nullptr);
             render.workerPending=true;
+            if(m_view.diagnostics)
+                qInfo()<<"Tianditu refinement request:"<<"frame"<<frame->frameCount<<"generation"<<m_localTerrainGeneration
+                    <<"centre"<<(data?native->EffectiveImageLevel():0)<<"terrain"<<(data?native->EffectiveTerrainLevel():0)
+                    <<"images"<<(data?native->ImageryCount():0)<<"complete"<<(data?native->Ready():false);
         }
         else
             qInfo()<<"Tianditu terrain:"<<"view"<<longitude<<latitude<<"tiles 0 imagery tiles 0; retaining local fallback";
     }
+    if(!presented) return;
     // Prefetch one neighbouring immutable base while the worker is otherwise
     // idle. A new visible request always takes priority and cancels that work.
     const double offX=std::remainder(longitude-(-180.0+m_terrainTileX*tileDegrees),360.0);
@@ -840,15 +931,15 @@ void MapRenderer::UpdateLocalTerrain()
     if(render.pending && (render.pending->base->tileX!=m_terrainTileX || render.pending->base->tileY!=m_terrainTileY
         || (render.pending->native && (!m_tiandituGround || !m_tiandituGround->Owns(render.pending->native)))))
     {render.pending.reset();render.restoredNode={};render.restoredSurface.reset();}
-    if(render.pending && render.submittedFrame!=frame->frameCount && m_viewer && m_viewer->compileManager)
+    if(render.pending && render.submittedFrame!=frame->frameCount && viewer && viewer->compileManager)
     {
         render.submittedFrame=frame->frameCount;
         const auto compileNode=[&](vsg::ref_ptr<vsg::Node> node)
         {
-            return m_viewer->compileManager->compile(node,[&](vsg::Context& context)
+            return viewer->compileManager->compile(node,[&](vsg::Context& context)
             {
                 const auto view=context.view.ref_ptr();
-                return !m_lightingView || !view || view==m_lightingView;
+                return !m_lighting.view() || !view || view==m_lighting.view();
             });
         };
         bool prepareNodes=true;
@@ -864,7 +955,7 @@ void MapRenderer::UpdateLocalTerrain()
                             prepareNodes=prepareNodes && shader.ready;fallback=fallback || shader.fallback;
                             render.shaderMilliseconds=std::max(render.shaderMilliseconds,shader.milliseconds);
                         }
-            if(!prepareNodes && m_testCamera)
+            if(!prepareNodes && m_view.diagnostics)
                 qInfo()<<"Tianditu submission:"<<"frame"<<frame->frameCount<<"phase shader"<<"prepare-ms"<<0.0
                     <<"compile-ms"<<0.0<<"shader-cpu-ms"<<render.shaderMilliseconds<<"status waiting";
             if(prepareNodes)
@@ -878,10 +969,10 @@ void MapRenderer::UpdateLocalTerrain()
                         const auto start=std::chrono::steady_clock::now();
                         const auto uploaded=compileNode(render.states[index]);
                         if(uploaded.result==VK_SUCCESS)
-                        {vsg::updateViewer(*m_viewer,uploaded);render.stateCompiled[index]=true;}
+                        {vsg::updateViewer(*viewer,uploaded);render.stateCompiled[index]=true;}
                         else
                         {qWarning()<<"Local terrain texture submission failed:"<<uploaded.result;render.pending.reset();}
-                        if(m_testCamera)
+                        if(m_view.diagnostics)
                             qInfo()<<"Tianditu submission:"<<"frame"<<frame->frameCount<<"phase upload-texture"<<"band"<<index
                                 <<"prepare-ms"<<0.0<<"compile-ms"<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()
                                 <<"shader-cpu-ms"<<render.shaderMilliseconds<<"status"<<(fallback?"fallback":uploaded.result==VK_SUCCESS?"ready":"failed");
@@ -918,10 +1009,10 @@ void MapRenderer::UpdateLocalTerrain()
             delta->accept(colorStages);
             const auto result=compileNode(delta);
             compiled=result.result==VK_SUCCESS;
-            if(compiled) vsg::updateViewer(*m_viewer,result);
+            if(compiled) vsg::updateViewer(*viewer,result);
             else qWarning()<<"Local terrain GPU submission failed:"<<result.result<<QString::fromStdString(result.message);
         }
-        if(m_testCamera)
+        if(m_view.diagnostics)
             qInfo()<<"Tianditu submission:"<<"frame"<<frame->frameCount<<"phase nodes"<<"chunks"<<newChunks<<"vertices"<<vertices
                 <<"prepare-ms"<<nodeMilliseconds<<"compile-ms"<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-compileStart).count()
                 <<"shader-cpu-ms"<<render.shaderMilliseconds<<"status"<<(!compiled?"failed":render.next==render.pending->chunks.size()?"ready":"pending");
@@ -951,7 +1042,7 @@ void MapRenderer::UpdateLocalTerrain()
                 auto completedPose=pose;
                 if(m_groundClearanceAnchor && sameAnchor && newGround<oldGround-0.05)
                 {
-                    if(auto look=m_camera->viewMatrix.cast<vsg::LookAt>())
+                    if(auto look=m_view.camera->viewMatrix.cast<vsg::LookAt>())
                     {
                         // Preserve small zoom increments already applied by
                         // the manipulator against the previous displayed mesh.
@@ -1002,7 +1093,7 @@ void MapRenderer::UpdateLocalTerrain()
                        <<"changed chunks"<<result->rebuiltChunks<<"vertices"<<result->totalVertices;
                 if(ground)
                 {
-                    if(m_testCamera)
+                    if(m_view.diagnostics)
                         qInfo().noquote().nospace()<<"Tianditu visible: frame "<<frame->frameCount
                             <<" fine "<<QString::number(ground->View().fineLon,'f',8)<<" "<<QString::number(ground->View().fineLat,'f',8)
                             <<" level "<<ground->EffectiveImageLevel()<<" tiles "<<ground->ImageryCount();
@@ -1022,7 +1113,7 @@ void MapRenderer::UpdateLocalTerrain()
         && m_localTerrainApplied->base->Covers(longitude,latitude,height);
     SetLocalTerrainActive(usable);m_terrainSwitch->setSingleChildOn(usable?1:0);
 }
-void MapRenderer::SetLocalTerrainActive(bool active)
+void WorldRenderer::SetLocalTerrainActive(bool active)
 {
     m_localTerrainActive = active;
     if(!m_tiandituEnabled || !m_worldNode || active == m_backgroundTerrainThrottled) return;
@@ -1065,7 +1156,7 @@ void MapRenderer::SetLocalTerrainActive(bool active)
     }
 }
 
-double MapRenderer::GroundHeightAt(double longitude, double latitude) const
+double WorldRenderer::GroundHeightAt(double longitude, double latitude) const
 {
     if(m_localTerrainActive && m_terrainSurface)
     {
@@ -1075,7 +1166,7 @@ double MapRenderer::GroundHeightAt(double longitude, double latitude) const
     return m_globalTerrainSurface ? EarthSurfaceHeightAt(longitude, latitude) : 0.0;
 }
 
-vsg::ref_ptr<vsg::Node> MapRenderer::BuildDefaultWorld(const std::string& imageryDir, bool imagery)
+vsg::ref_ptr<vsg::Node> WorldRenderer::BuildDefaultWorld(const std::string& imageryDir, bool imagery)
 {
     m_globalTerrainSurface = false;
     if(m_tiandituEnabled) m_tiandituTiles = TiandituTiles::Acquire();
@@ -1084,12 +1175,14 @@ vsg::ref_ptr<vsg::Node> MapRenderer::BuildDefaultWorld(const std::string& imager
     if(!WriteEllipsoidTileset(ellipsoidDir))
     {
         qWarning() << "Earth surface cache could not be written";
-        return CreateTexturedGlobe(imagery ? imageryDir : std::string());
+        m_fallbackWorld = true;
+        return CreateTexturedGlobe();
     }
 
     try
     {
-        auto env = vsgCs::RuntimeEnvironment::get();
+        auto& runtime = SceneRuntime::Current();
+        auto env = runtime.Environment();
         auto world = vsgCs::WorldNode::create();
         vsgCs::TilesetSource source;
         source.url = ToFileUrl(ellipsoidDir + "/tileset.json");
@@ -1097,9 +1190,10 @@ vsg::ref_ptr<vsg::Node> MapRenderer::BuildDefaultWorld(const std::string& imager
         tileOptions.enableOcclusionCulling = false;
         tileOptions.ellipsoid = CesiumGeospatial::Ellipsoid(
             GeoMath::SemiMajorAxis(), GeoMath::SemiMajorAxis(), GeoMath::SemiMinorAxis());
-        vsg::ref_ptr<vsgCs::TilesetNode> tileset;
-        if(m_tiandituEnabled) tileset = ReadyEarthTileset::create(env->features, source, tileOptions, env->options, m_testCamera);
-        else tileset = vsgCs::TilesetNode::create(env->features, source, tileOptions, env->options);
+        vsg::ref_ptr<SceneTileset> tileset;
+        if(m_tiandituEnabled) tileset = ReadyEarthTileset::create(env->features, source, tileOptions, env->options, m_view.diagnostics);
+        else tileset = SceneTileset::create(env->features, source, tileOptions, env->options);
+        runtime.Track(tileset);
         if(imagery)
         {
             auto overlay = vsgCs::CsTileMapServiceRasterOverlay::create();
@@ -1109,7 +1203,7 @@ vsg::ref_ptr<vsg::Node> MapRenderer::BuildDefaultWorld(const std::string& imager
             overlay->maximumLevel = std::max(0, HighestImageryZoom(imageryDir));
             if(m_tiandituEnabled) overlay->layerNumber = 1;
             overlay->addToTileset(tileset);
-            if(m_tiandituEnabled) AddTiandituOverlay(tileset,m_tiandituTiles);
+            if(m_tiandituEnabled) AddTiandituOverlay(tileset,m_tiandituTiles,tileset->Lifetime());
         }
         world->tilesetNodes().push_back(tileset);
         m_worldNode = world;
@@ -1118,30 +1212,36 @@ vsg::ref_ptr<vsg::Node> MapRenderer::BuildDefaultWorld(const std::string& imager
     }
     catch(const std::exception& ex)
     {
+        SceneRuntime::Current().RetireWorld();
         qWarning() << "Cesium world failed" << ex.what();
-        return CreateTexturedGlobe(imagery ? imageryDir : std::string());
+        m_fallbackWorld = true;
+        return CreateTexturedGlobe();
     }
     catch(...)
     {
+        SceneRuntime::Current().RetireWorld();
         qWarning() << "Cesium world failed";
-        return CreateTexturedGlobe(imagery ? imageryDir : std::string());
+        m_fallbackWorld = true;
+        return CreateTexturedGlobe();
     }
 }
 
-vsg::ref_ptr<vsg::Node> MapRenderer::BuildUserWorld(const std::string& path)
+vsg::ref_ptr<vsg::Node> WorldRenderer::BuildUserWorld(const std::string& path, unsigned& modelBudget)
 {
     try
     {
         auto world = vsgCs::WorldNode::create();
         if(path.find(".json") != std::string::npos)
         {
-            auto env = vsgCs::RuntimeEnvironment::get();
+            auto& runtime = SceneRuntime::Current();
+            auto env = runtime.Environment();
             vsgCs::TilesetSource source;
             source.url = ToFileUrl(path);
             Cesium3DTilesSelection::TilesetOptions tileOptions;
             tileOptions.ellipsoid = CesiumGeospatial::Ellipsoid(
                 GeoMath::SemiMajorAxis(), GeoMath::SemiMajorAxis(), GeoMath::SemiMinorAxis());
-            auto tileset = vsgCs::TilesetNode::create(env->features, source, tileOptions, env->options);
+            auto tileset = SceneTileset::create(env->features, source, tileOptions, env->options);
+            runtime.Track(tileset);
             world->tilesetNodes().push_back(tileset);
             m_worldNode = world;
             return world;
@@ -1149,24 +1249,27 @@ vsg::ref_ptr<vsg::Node> MapRenderer::BuildUserWorld(const std::string& path)
     }
     catch(...)
     {
+        SceneRuntime::Current().RetireWorld();
     }
 
-    const auto searchOptions = SceneOptions();
-    const auto resolved = vsg::findFile(path, searchOptions);
-    const QString source = QString::fromStdString(resolved ? resolved.string() : path);
-    auto loaded = vsg::read_cast<vsg::Node>(path, SceneOptions(QFileInfo(source).absolutePath()));
-    if(loaded)
+    if(m_userModelInstance) return m_userModelInstance;
+    if(!m_userModelTicket || m_userModelTicket->status.load(std::memory_order_acquire) != ModelLoader::Status::Ready ||
+        modelBudget == 0) return {};
+    --modelBudget;
+    auto loaded = m_userModelTicket->model;
+    if(auto instance = ModelSupport::Instantiate(loaded))
     {
-        ModelSupport::LogMaterials(*loaded, QString::fromStdString(path), source);
-        if(auto instance = ModelSupport::Instantiate(loaded))
-        {
-            BindModelEnvironment(*instance);
-            loaded = instance;
-        }
-        else
-        {
-            loaded->setValue(kModelFlags, kModelLoaded);
-        }
+        m_lighting.BindModelEnvironment(*instance);
+        m_userModelInstance = instance;
     }
-    return loaded;
+    else
+    {
+        // Preserve the historical uninstantiable-node fallback without writing
+        // renderer facts onto the immutable shared prototype.
+        auto wrapper = vsg::Group::create();
+        wrapper->addChild(loaded);
+        wrapper->setValue(kModelFlags, kModelLoaded);
+        m_userModelInstance = wrapper;
+    }
+    return m_userModelInstance;
 }

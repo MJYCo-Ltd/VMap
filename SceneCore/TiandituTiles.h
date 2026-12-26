@@ -13,7 +13,8 @@ public:
     // Highest imagery level confirmed to contain real DataServer imagery.
     // Consumers select their own LOD below this shared service capability.
     static constexpr int MaximumImageLevel = 18;
-    enum class Priority { Background, Foreground };
+    // Critical is the visible image/eye-height centre, including its ancestors.
+    enum class Priority { Background, Foreground, Critical };
     static std::shared_ptr<TiandituTiles> Acquire();
     ~TiandituTiles();
     void Start();
@@ -25,6 +26,8 @@ public:
                  std::function<void(QByteArray)> ready, std::function<bool()> cancelled);
     // Priority belongs to this consumer, so a shared tile returns to background
     // FIFO scheduling once its last foreground consumer has cancelled.
+    // Merging a new centre consumer promotes an already queued tile; retiring
+    // it restores the highest remaining consumer's priority.
     void Request(bool terrain, int level, int x, int y,
                  std::function<void(QByteArray)> ready, std::function<bool()> cancelled, Priority priority);
 

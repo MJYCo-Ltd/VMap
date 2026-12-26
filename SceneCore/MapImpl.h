@@ -4,7 +4,6 @@
 #include <Plot/Map/IMap.h>
 #include <Plot/Map/IMapLayer.h>
 #include <Plot/Map/IMapObserver.h>
-#include <Inner/OsgExtern/IOsgMapSceneNode.h>
 #include <Inner/IOsgSceneNode.h>
 #include <Detail/ObserverList.h>
 #include "AlwaysOnTop.h"
@@ -29,16 +28,17 @@ public:
     void RemoveSceneNode(IMapSceneNode* node) override;
     void Clear() override;
     void SetVisible(bool visible) override;
-    bool IsVisible() override { return m_visible; }
+    bool IsVisible() override;
 
 private:
+    friend class CMapImpl;
     std::string m_name;
     CMapImpl* m_map{};
     bool m_visible{true};
     std::vector<IMapSceneNode*> m_nodes;
 };
 
-class CMapImpl : public IMap, public IOsgSceneNode, public IOsgMapStateProvider
+class CMapImpl : public IMap, public IOsgSceneNode
 {
 public:
     CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type);
@@ -67,10 +67,10 @@ public:
     void GetPOS(double x, double y, double z, double& lon, double& lat, double& height) override;
     void SetLockView(bool lock) override;
     void SetViewPos(const ScenePos& pos) override;
-    double getSimulationTime() override { return m_dMJD; }
+    double getSimulationTime() override;
     double getEvelation(double lon, double lat) override;
-    OsgMapState CurrentMapState() const override;
     MapBusinessState Snapshot() const;
+    std::vector<ISceneNode*> Children() const;
 
     bool AddSceneNode(ISceneNode* node) override;
     bool ContainsSceneNode(const ISceneNode* node) const override;
@@ -78,8 +78,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { RequestRender(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
     void HandleMouseMove(int x, int y);
     void HandleMouseDown(MouseButtonMask mask, int x, int y);
@@ -91,11 +89,17 @@ protected:
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestRender(); }
     void DateChanged() override;
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
 
 private:
+    friend class CMapLayerImpl;
+    unsigned int AddLayerNode(CMapLayerImpl* layer, IMapSceneNode* node);
+    void RemoveLayerNode(CMapLayerImpl* layer, IMapSceneNode* node);
+    void ClearLayer(CMapLayerImpl* layer);
+    bool LayerVisible(const CMapLayerImpl* layer) const;
+    void SetLayerVisible(CMapLayerImpl* layer, bool visible);
+    void ChangeLayerVisibility(const std::string& name, bool visible, bool toggle);
+    bool EraseLayer(IMapLayer* layer, IMapLayer** caller, const std::string* name = nullptr);
+    void RebuildChildrenLocked();
     void RequestRender();
     bool ScreenToGeo(int x, int y, ScenePos& pos);
     bool GeoToScreen(const ScenePos& pos, int& x, int& y);
@@ -106,6 +110,8 @@ private:
     CSpaceEnvImpl m_spaceEnv;
     ObserverList<IMapMessageObserver> m_observers;
     std::vector<std::unique_ptr<CMapLayerImpl>> m_layers;
+    std::vector<ISceneNode*> m_directChildren;
+    std::vector<ISceneNode*> m_children;
 };
 
 #endif

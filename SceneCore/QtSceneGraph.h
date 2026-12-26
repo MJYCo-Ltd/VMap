@@ -2,8 +2,9 @@
 #define VMAP_QTSCENEGRAPH_H
 
 #include <SceneGraph/ISceneGraph.h>
-#include <vsg/nodes/Group.h>
-#include <memory>
+#include "PlotChanges.h"
+#include <atomic>
+#include <cstdint>
 
 class QQuickItem;
 
@@ -31,6 +32,14 @@ public:
     void Run() override;
 
     static void RequestRender(ISceneGraph* scene);
+    // Publish after the effective business edges change, under the edge lock.
+    static void StructureChanged(const ISceneGraph* scene)
+    {
+        if(auto* graph = dynamic_cast<const QtSceneGraph*>(scene))
+            graph->m_structureRevision.fetch_add(1, std::memory_order_release);
+    }
+    std::uint64_t StructureRevision() const { return m_structureRevision.load(std::memory_order_acquire); }
+    SceneTree::PlotChanges& PlotChanges() { return m_plotChanges; }
 
     QtWindow* mainQtWindow() const { return m_mainWindow; }
     QtRender* render() const { return m_render; }
@@ -39,6 +48,8 @@ public:
     bool InitializeGraphics();
 
 private:
+    SceneTree::PlotChanges m_plotChanges;
+    mutable std::atomic<std::uint64_t> m_structureRevision{1};
     QtWindow* m_mainWindow{};
     QtRender* m_render{};
     CMapImpl* m_map{};
@@ -46,7 +57,6 @@ private:
     CTool* m_toolImpl{};
     CSceneGroupImpl* m_userRoot{};
     QQuickItem* m_quickItem{};
-    bool m_running{false};
 };
 
 #endif

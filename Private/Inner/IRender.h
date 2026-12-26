@@ -9,7 +9,6 @@
 #include <mutex>
 
 class RenderQueue;
-struct OsgMapState;
 
 struct RenderCall
 {
@@ -144,6 +143,14 @@ public:
         }
     }
 
+    // Called only after the previous render worker has joined. Pending calls
+    // from the stopped generation were discarded by Close().
+    void Open()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_closed = false;
+    }
+
     bool Empty() const
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -198,8 +205,6 @@ public:
     virtual void RequestRender() {}
 protected:
     virtual ~IRender(){}
-public:
-    virtual void SyncMapViews(const OsgMapState&) {}
 };
 
 #endif

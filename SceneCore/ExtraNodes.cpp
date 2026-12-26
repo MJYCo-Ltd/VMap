@@ -6,7 +6,6 @@ CImageImpl::CImageImpl(ISceneGraph* scene):
     IImage(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 void CImageImpl::SetQImage(const QImage& image)
@@ -28,7 +27,6 @@ CMapCoverImageImpl::CMapCoverImageImpl(ISceneGraph* scene):
     IMapCoverImage(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 void CMapCoverImageImpl::SetCoverInfo(const CoverInfo& info)
@@ -124,7 +122,6 @@ CPolygon3DImpl::CPolygon3DImpl(ISceneGraph* scene):
     IPolygon3D(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 void CPolygon3DImpl::AddPoint(int index, const ScenePos& pos)
@@ -152,7 +149,6 @@ CMapPolygon3DImpl::CMapPolygon3DImpl(ISceneGraph* scene):
     IMapPolygon3D(scene),
     CPlotNodeBase(scene)
 {
-    Init();
     m_polygon = new CPolygon3DImpl(scene);
     m_pDrawPolygon = m_polygon;
 }
@@ -166,7 +162,6 @@ CSceneModelImpl::CSceneModelImpl(ISceneGraph* scene):
     ISceneModel(scene),
     CPlotNodeBase(scene)
 {
-    Init();
 }
 
 CSensorImpl::CSensorImpl(ISceneGraph* scene):
@@ -193,7 +188,6 @@ CConeSensorImpl::CConeSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 CBoxSensorImpl::CBoxSensorImpl(ISceneGraph* scene):
@@ -201,7 +195,6 @@ CBoxSensorImpl::CBoxSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 CSConeSensorImpl::CSConeSensorImpl(ISceneGraph* scene):
@@ -209,7 +202,6 @@ CSConeSensorImpl::CSConeSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 CEllipsoidSensorImpl::CEllipsoidSensorImpl(ISceneGraph* scene):
@@ -217,7 +209,6 @@ CEllipsoidSensorImpl::CEllipsoidSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 CRadarSensorImpl::CRadarSensorImpl(ISceneGraph* scene):
@@ -225,7 +216,6 @@ CRadarSensorImpl::CRadarSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 void CRadarSensorImpl::SetRadarData(const std::string& path, bool)
@@ -242,7 +232,6 @@ CBeamSensorImpl::CBeamSensorImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }
 
 CDonutImpl::CDonutImpl(ISceneGraph* scene):
@@ -250,5 +239,4 @@ CDonutImpl::CDonutImpl(ISceneGraph* scene):
     CSensorImpl(scene)
 {
     m_sensor = this;
-    Init();
 }

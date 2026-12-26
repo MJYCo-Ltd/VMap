@@ -1,4 +1,5 @@
 #include "QtRender.h"
+#include "SceneRuntime.h"
 #include <Detail/UtcTime.h>
 #include "SceneConstants.h"
 #include "QtSceneGraph.h"
@@ -10,7 +11,6 @@
 #include "EarthSurface.h"
 #include "TerrainShaderPrepare.h"
 #include "GeoMath.h"
-#include "WinCapture.h"
 
 #include <vsg/all.h>
 #include <vsg/ui/ApplicationEvent.h>
@@ -18,7 +18,6 @@
 #include <vsgCs/RuntimeEnvironment.h>
 #include <vsgCs/TilesetNode.h>
 #include <vsgCs/WorldNode.h>
-#include <vsgCs/runtimeSupport.h>
 #ifdef forever
 #undef forever
 #endif
@@ -30,14 +29,17 @@
 #endif
 #include "MapControl.h"
 
-#include <QCoreApplication>
 #include <QDateTime>
+#include <QDebug>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
+#include <exception>
+#include <stdexcept>
+#include <shared_mutex>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -48,6 +50,17 @@
 
 namespace
 {
+thread_local const QtRender* currentRender = nullptr;
+
+void TestSlowRelease(const char* phase)
+{
+    const int delay = qEnvironmentVariableIntValue("VMAP_TEST_SCENE_SLOW_RELEASE_MS");
+    if(delay <= 0) return;
+    qInfo("VMap scene release: begin %s", phase);
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(delay, 5000)));
+    qInfo("VMap scene release: end %s", phase);
+}
+
 class FrameWaiter
 {
 public:
@@ -98,15 +111,66 @@ public:
 
     bool pollEvents(bool discardPreviousEvents = true) override
     {
-        if(discardPreviousEvents)
+        // advanceToNextFrame polls before acquisition. Preserve undelivered
+        // input across timeout/resize retries, until a frame handles it.
+        if(discardPreviousEvents && !m_acquirePending)
         {
             getEvents().clear();
         }
         return m_render && m_render->DrainEvents(getEvents());
     }
 
+    bool advanceToNextFrame(double simulationTime = UseTimeSinceStartPoint) override
+    {
+        // The owner stops/joins before releasing the native handle. These flags
+        // therefore stay stable on this worker across the base active() check.
+        // Only the inactive path calls native deviceWaitIdle in VSG 1.1.18.
+        if(_close || std::any_of(_windows.begin(), _windows.end(), [](const auto& window) { return !window->valid(); }))
+        {
+            m_acquirePending = false;
+            std::unique_lock gate(SceneRuntime::DeviceGate());
+            return vsg::Viewer::advanceToNextFrame(simulationTime);
+        }
+        return vsg::Viewer::advanceToNextFrame(simulationTime);
+    }
+
+    bool acquireNextFrame() override
+    {
+        m_acquirePending = false;
+        // QtViewer owns exactly one native window. Unlike VSG's unbounded
+        // acquire/rebuild loop, timeout and resize yield to Stop and other scenes.
+        for(auto& window : _windows)
+        {
+            if(!window->visible()) continue;
+            VkResult result;
+            {
+                std::shared_lock gate(SceneRuntime::DeviceGate());
+                result = SceneRuntime::AcquireNextImage(*window);
+            }
+            if(result == VK_SUCCESS) continue;
+            if(result == VK_TIMEOUT || result == VK_NOT_READY)
+            {
+                m_acquirePending = true;
+                return false;
+            }
+            if(result == VK_ERROR_SURFACE_LOST_KHR || result == VK_ERROR_OUT_OF_DATE_KHR ||
+               result == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
+            {
+                std::unique_lock gate(SceneRuntime::DeviceGate());
+                window->resize();
+                m_acquirePending = true;
+                return false;
+            }
+            throw vsg::Exception{"Swapchain acquisition failed", result};
+        }
+        return true;
+    }
+
+    bool acquirePending() const { return m_acquirePending; }
+
 private:
     QtRender* m_render{};
+    bool m_acquirePending{false};
 };
 }
 
@@ -169,7 +233,7 @@ void QtRender::UpdateRender()
 
 bool QtRender::IsRenderThread() const
 {
-    return m_renderThreadId != std::thread::id{} && std::this_thread::get_id() == m_renderThreadId;
+    return currentRender == this;
 }
 
 void QtRender::PushEvent(vsg::ref_ptr<vsg::UIEvent> event)
@@ -201,6 +265,11 @@ CameraSnapshot QtRender::cameraSnapshot() const
 
 bool QtRender::SetupViewer()
 {
+    if(!m_testFailInitializationConsumed && qEnvironmentVariableIntValue("VMAP_TEST_RENDER_INIT_FAIL_ONCE") == 1)
+    {
+        m_testFailInitializationConsumed = true;
+        throw std::runtime_error("injected render initialization failure");
+    }
     if(m_ready.load())
     {
         return true;
@@ -216,24 +285,12 @@ bool QtRender::SetupViewer()
         return false;
     }
 
-    vsgCs::startup();
-    vsgCs::setMainThread();
-    auto env = vsgCs::RuntimeEnvironment::get();
-    if(!env->options)
-    {
-        env->options = vsg::Options::create();
-        env->options->sharedObjects = vsg::SharedObjects::create();
-        env->options->paths.push_back((QCoreApplication::applicationDirPath() + "/share/vsgCs").toStdString());
-        env->options->paths.push_back("share/vsgCs");
-        const auto extraPaths = vsg::getEnvPaths("VSG_FILE_PATH");
-        env->options->paths.insert(env->options->paths.end(), extraPaths.begin(), extraPaths.end());
-    }
-    env->initializeFromWindow(window, env->options);
-    PrepareEarthSurfaceShaders();
-
+    auto& runtime = SceneRuntime::Current();
+    m_testSceneDiagnostics = qEnvironmentVariableIntValue("VMAP_TEST_SCENE_DIAGNOSTICS") == 1;
     m_viewer = QtViewer::create(this);
-    m_viewer->addWindow(window);
-    env->setViewer(m_viewer);
+    auto commandGraph = runtime.Initialize(window, *m_viewer, m_gpuFrames);
+    PrepareEarthSurfaceShaders();
+    runtime.Environment()->setViewer(m_viewer);
 
     m_mapRenderer = std::make_unique<MapRenderer>(m_scene);
     if(!m_mapRenderer->Setup(window))
@@ -247,7 +304,6 @@ bool QtRender::SetupViewer()
                                  static_cast<int>(window->extent2D().height));
     }
 
-    auto commandGraph = vsg::CommandGraph::create(window);
     m_renderGraph = vsg::RenderGraph::create(window);
     m_renderGraph->setClearValues({{0.0002f, 0.0003f, 0.0006f, 1.0f}});
     m_renderGraph->windowResizeHandler = {};
@@ -289,10 +345,10 @@ bool QtRender::SetupViewer()
         m_hudGraph->addChild(hudView);
         commandGraph->addChild(m_hudGraph);
     }
-    m_viewer->assignRecordAndSubmitTaskAndPresentation({commandGraph});
     // Align the native extent before Match initializes cameras and map views;
     // the first compile below includes any HDR targets rebuilt by this call.
     SyncSurfaceSize();
+    std::shared_lock gate(SceneRuntime::DeviceGate());
     m_mapRenderer->Match();
 
     if(m_mapRenderer->TakeWorldInitRequest())
@@ -302,9 +358,6 @@ bool QtRender::SetupViewer()
             InitializeWorld(*world, m_viewer);
         }
     }
-    m_mapRenderer->PrepareLightingCompile();
-    m_viewer->compile();
-    m_mapRenderer->TakeCompileRequest();
     EnsureManipulator();
 
     if(viewPort)
@@ -317,12 +370,17 @@ bool QtRender::SetupViewer()
     {
         m_manipulator->RefreshCamera();
     }
+    // Use the manipulator's actual home pose, including target altitude. The
+    // initial constraint can queue local mesh work while the scene compiles.
     const bool cameraConstrained = m_mapRenderer->ConstrainCamera();
     if(m_manipulator)
     {
-        m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->m_cameraTerrainAdjusted);
+        m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->cameraTerrainAdjusted());
     }
     m_mapRenderer->UpdateViewDependent(m_manipulator ? m_manipulator->Distance() : 0.0);
+    m_mapRenderer->PrepareLightingCompile();
+    m_viewer->compile();
+    m_mapRenderer->TakeCompileRequest();
     m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
     const bool hdrNeedsCompile = m_hdrPass && m_hdrPass->Update(*m_mapRenderer);
     if(m_mapRenderer->TakeCompileRequest() || hdrNeedsCompile)
@@ -337,21 +395,43 @@ bool QtRender::SetupViewer()
 
 void QtRender::Start()
 {
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     if(m_running.load())
     {
         return;
     }
-    if(m_scene && m_scene->mainQtWindow())
+    // A failed or completed worker remains joinable until its owner reaps it.
+    const bool restarting = m_thread.joinable();
+    if(restarting) m_thread.join();
+    try
     {
-        m_scene->mainQtWindow()->EnsureVsgWindow();
+        if(m_scene && m_scene->mainQtWindow())
+        {
+            if(restarting) m_scene->mainQtWindow()->ReleaseGraphicsWindow();
+            m_scene->mainQtWindow()->EnsureVsgWindow();
+        }
+        m_queue.Open();
+        m_stop.store(false);
+        m_running.store(true);
+        m_thread = std::thread([this]() { RenderLoop(); });
     }
-    m_stop.store(false);
-    m_running.store(true);
-    m_thread = std::thread([this]() { RenderLoop(); });
+    catch(const std::exception& error)
+    {
+        m_running.store(false);
+        m_queue.Close();
+        std::fprintf(stderr, "VMap render start failed: %s\n", error.what());
+    }
 }
 
 void QtRender::Stop()
 {
+    // A render callback may request stop, but only the owner may join/reset.
+    if(IsRenderThread())
+    {
+        m_stop.store(true);
+        return;
+    }
+    std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
     m_stop.store(true);
     if(m_thread.joinable())
     {
@@ -359,9 +439,14 @@ void QtRender::Stop()
     }
     m_queue.Close();
     m_running.store(false);
+    ResetResources();
+    if(m_scene && m_scene->mainQtWindow()) m_scene->mainQtWindow()->ReleaseGraphicsWindow();
+}
+
+void QtRender::ResetResources()
+{
     m_ready.store(false);
-    m_renderThreadId = {};
-    m_viewer = {};
+    if(m_mapRenderer) TestSlowRelease("resources");
     m_hdrPass.reset();
     m_renderGraph = {};
     m_hudGraph = {};
@@ -369,74 +454,150 @@ void QtRender::Stop()
     m_fallbackControl = {};
     m_mapRenderer.reset();
     m_appliedHomeRevision = 0;
+    m_rotateMjd = 0.0;
+    if(m_scene && m_scene->mainQtWindow()) m_scene->mainQtWindow()->CancelCapture();
+    {
+        std::lock_guard<std::mutex> lock(m_opMutex);
+        m_ops.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_eventMutex);
+        m_pendingEvents.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_snapshotMutex);
+        m_snapshot = {};
+    }
+    // Keep the viewer alive across renderer/worker joins. VSG's Viewer
+    // destructor calls native vkDeviceWaitIdle, so only its final release
+    // needs exclusivity; model, terrain, text and weather shutdown do not.
+    if(m_viewer)
+    {
+        std::unique_lock gate(SceneRuntime::DeviceGate());
+        m_viewer = {};
+    }
 }
 
 void QtRender::RenderLoop()
 {
-    m_renderThreadId = std::this_thread::get_id();
+    currentRender = this;
     try
     {
-        if(!SetupViewer())
+        SceneRuntime runtime;
+        auto reset = [](QtRender* render)
         {
-            m_running.store(false);
-            return;
-        }
-    }
-    catch(...)
-    {
-        m_running.store(false);
-        return;
-    }
-
-    // Test-only present timestamps stay in memory until rendering has stopped.
-    const bool measureFrameTimes = qEnvironmentVariable("VMAP_TEST_FRAME_TIMES") == "1";
-    constexpr size_t maximumPresentTimes = 65536;
-    std::vector<std::pair<std::uint64_t, std::int64_t>> presentTimes;
-    if(measureFrameTimes) presentTimes.reserve(maximumPresentTimes);
-    bool presentTimesOverflow = false;
-    FrameWaiter frameWaiter;
-    while(!m_stop.load())
-    {
-        const auto begin = std::chrono::steady_clock::now();
-        std::pair<std::uint64_t, std::int64_t> presentation{0, -1};
+            render->ResetResources();
+        };
+        std::unique_ptr<QtRender, decltype(reset)> resources(this, reset);
         try
         {
-            Frame(measureFrameTimes ? &presentation : nullptr);
+            const bool initialized = SetupViewer();
+            if(!initialized)
+            {
+                std::fprintf(stderr, "VMap render initialization failed: window or renderer unavailable\n");
+            }
+            else
+            {
+                // Test-only present timestamps stay in memory until rendering has stopped.
+                const bool measureFrameTimes = qEnvironmentVariable("VMAP_TEST_FRAME_TIMES") == "1";
+                constexpr size_t maximumPresentTimes = 65536;
+                std::vector<std::pair<std::uint64_t, std::int64_t>> presentTimes;
+                if(measureFrameTimes) presentTimes.reserve(maximumPresentTimes);
+                bool presentTimesOverflow = false;
+                FrameWaiter frameWaiter;
+                while(!m_stop.load())
+                {
+                    const auto begin = std::chrono::steady_clock::now();
+                    std::pair<std::uint64_t, std::int64_t> presentation{0, -1};
+                    try
+                    {
+                        Frame(measureFrameTimes ? &presentation : nullptr);
+                    }
+                    catch(const std::exception& error)
+                    {
+                        std::fprintf(stderr, "VMap render frame failed: %s\n", error.what());
+                        break;
+                    }
+                    catch(...)
+                    {
+                        std::fprintf(stderr, "VMap render frame failed: unknown exception\n");
+                        break;
+                    }
+                    if(measureFrameTimes && presentation.second >= 0)
+                    {
+                        if(presentTimes.size() < maximumPresentTimes) presentTimes.push_back(presentation);
+                        else presentTimesOverflow = true;
+                    }
+                    const int fps = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->GetFrameRate() : 60;
+                    const auto budget = std::chrono::duration<double>(1.0 / std::max(1, fps));
+                    const auto elapsed = std::chrono::steady_clock::now() - begin;
+                    if(elapsed < budget) frameWaiter.Wait(budget - elapsed);
+                }
+                if(measureFrameTimes)
+                {
+                    std::fprintf(stderr, "VMap frame times: begin count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
+                    for(const auto& [frame, time] : presentTimes)
+                        std::fprintf(stderr, "VMap present: frame %llu time_us %lld\n", static_cast<unsigned long long>(frame), static_cast<long long>(time));
+                    std::fprintf(stderr, "VMap frame times: end count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
+                    std::fflush(stderr);
+                }
+            }
+        }
+        catch(const std::exception& error)
+        {
+            std::fprintf(stderr, "VMap render run failed: %s\n", error.what());
         }
         catch(...)
         {
+            std::fprintf(stderr, "VMap render run failed: unknown exception\n");
         }
-        if(measureFrameTimes && presentation.second >= 0)
-        {
-            if(presentTimes.size() < maximumPresentTimes) presentTimes.push_back(presentation);
-            else presentTimesOverflow = true;
-        }
-        const int fps = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->GetFrameRate() : 60;
-        const auto budget = std::chrono::duration<double>(1.0 / std::max(1, fps));
-        const auto elapsed = std::chrono::steady_clock::now() - begin;
-        if(elapsed < budget)
-        {
-            frameWaiter.Wait(budget - elapsed);
-        }
-    }
 
-    if(measureFrameTimes)
-    {
-        std::fprintf(stderr, "VMap frame times: begin count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
-        for(const auto& [frame, time] : presentTimes)
-            std::fprintf(stderr, "VMap present: frame %llu time_us %lld\n", static_cast<unsigned long long>(frame), static_cast<long long>(time));
-        std::fprintf(stderr, "VMap frame times: end count %zu overflow %d\n", presentTimes.size(), int(presentTimesOverflow));
-        std::fflush(stderr);
-    }
-
-    if(m_viewer)
-    {
-        m_viewer->deviceWaitIdle();
-        m_viewer->close();
-        m_viewer = {};
+        m_queue.Close();
+        // Keep viewer and renderer alive until their worlds finish work.
+        // Runtime/TLS access stays on this worker, before runtime destruction.
+        try
+        {
+            std::unique_lock gate(SceneRuntime::DeviceGate());
+            if(m_viewer) m_viewer->deviceWaitIdle();
+        }
+        catch(const std::exception& error)
+        {
+            std::fprintf(stderr, "VMap render idle wait failed: %s\n", error.what());
+        }
+        catch(...)
+        {
+            std::fprintf(stderr, "VMap render idle wait failed: unknown exception\n");
+        }
+        m_gpuFrames.Clear();
+        try
+        {
+            if(m_mapRenderer) TestSlowRelease("worlds");
+            SceneRuntime::Current().ShutdownWorlds();
+        }
+        catch(const std::exception& error)
+        {
+            std::fprintf(stderr, "VMap render world shutdown failed: %s\n", error.what());
+        }
+        catch(...)
+        {
+            std::fprintf(stderr, "VMap render world shutdown failed: unknown exception\n");
+        }
+        if(m_viewer) m_viewer->close();
+        ResetResources();
+        resources.release();
         MapRendererDetail::TerrainShaderPrepare::Drain();
     }
+    catch(const std::exception& error)
+    {
+        std::fprintf(stderr, "VMap render runtime failed: %s\n", error.what());
+    }
+    catch(...)
+    {
+        std::fprintf(stderr, "VMap render runtime failed: unknown exception\n");
+    }
+    currentRender = nullptr;
     m_ready.store(false);
+    m_running.store(false);
 }
 
 void QtRender::SyncRenderArea(uint32_t width, uint32_t height)
@@ -458,7 +619,7 @@ void QtRender::SyncRenderArea(uint32_t width, uint32_t height)
     apply(m_hudGraph);
 }
 
-void QtRender::SyncSurfaceSize()
+void QtRender::SyncSurfaceSize(bool resizeWindow)
 {
     if(!m_scene || !m_scene->mainQtWindow())
     {
@@ -474,13 +635,15 @@ void QtRender::SyncSurfaceSize()
 
     int pixelWidth = 0;
     int pixelHeight = 0;
-    if(!qtWindow->NativePixelSize(pixelWidth, pixelHeight))
+    if(resizeWindow && !qtWindow->NativePixelSize(pixelWidth, pixelHeight))
     {
         return;
     }
     const auto current = window->extent2D();
-    if(static_cast<int>(current.width) != pixelWidth || static_cast<int>(current.height) != pixelHeight)
+    if(resizeWindow && (static_cast<int>(current.width) != pixelWidth || static_cast<int>(current.height) != pixelHeight))
     {
+        m_gpuFrames.Drain();
+        std::unique_lock gate(SceneRuntime::DeviceGate());
         window->resize();
     }
     const auto extent = window->extent2D();
@@ -489,6 +652,7 @@ void QtRender::SyncSurfaceSize()
     SyncRenderArea(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
     if(m_hdrPass && m_hdrPass->Resize(static_cast<uint32_t>(width), static_cast<uint32_t>(height)) && m_ready.load())
     {
+        std::shared_lock gate(SceneRuntime::DeviceGate());
         m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
     }
@@ -569,7 +733,7 @@ void QtRender::MatchViewControl()
         m_rotateMjd = 0.0;
         return;
     }
-    const double simulation = map->getSimulationTime();
+    const double simulation = state.simulationTime;
     const double mjd = simulation > 1.0
         ? simulation
         : VMap::Detail::ToMjd(QDateTime::currentMSecsSinceEpoch());
@@ -607,23 +771,20 @@ void QtRender::CaptureFrame()
         return;
     }
     auto* viewPort = m_scene->mainQtWindow()->mainView();
-    if(!viewPort->Snapshot().capturing)
+    auto* qtWindow = m_scene->mainQtWindow();
+    const auto state = viewPort->Snapshot();
+    if(!state.capturing)
     {
-        return;
-    }
-    auto* qtWindow = m_scene->mainQtWindow()->vsgWindow();
-    if(!qtWindow)
-    {
+        qtWindow->CancelCapture();
         return;
     }
     std::vector<unsigned char> rgba;
     int width = 0;
     int height = 0;
-    if(!CaptureWindowRgba(reinterpret_cast<void*>(qtWindow->winId()), rgba, width, height))
-    {
-        return;
-    }
-    viewPort->DeliverCaptureImage(width, height, rgba.data(), static_cast<int>(rgba.size()));
+    const bool captured = qtWindow->TakeCapture(state.captureRevision, rgba, width, height);
+    qtWindow->RequestCapture(state.captureRevision);
+    if(captured)
+        viewPort->DeliverCaptureImage(state.captureRevision, width, height, rgba.data(), static_cast<int>(rgba.size()));
 }
 
 void QtRender::PublishCameraSnapshot()
@@ -658,12 +819,23 @@ void QtRender::PublishCameraSnapshot()
 
 void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
 {
-    if(!m_ready.load() || !m_viewer || !m_viewer->advanceToNextFrame())
+    if(!m_ready.load() || !m_viewer) return;
+    auto window = m_mapRenderer->window();
+    if(!window->visible())
     {
+        // No swapchain image and no submission fence for a hidden window.
+        UpdateRender();
         return;
     }
+    m_gpuFrames.Begin();
     SyncSurfaceSize();
+    if(!m_viewer->advanceToNextFrame())
+    {
+        if(!static_cast<QtViewer&>(*m_viewer).acquirePending()) m_stop.store(true);
+        return;
+    }
     UpdateRender();
+    std::shared_lock gate(SceneRuntime::DeviceGate());
     if(m_mapRenderer)
     {
         m_mapRenderer->Match();
@@ -691,7 +863,7 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         const bool cameraConstrained = m_mapRenderer->ConstrainCamera();
         if(m_manipulator)
         {
-            m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->m_cameraTerrainAdjusted);
+            m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->cameraTerrainAdjusted());
         }
         m_mapRenderer->UpdateViewDependent(m_manipulator ? m_manipulator->Distance() : 0.0);
     }
@@ -700,20 +872,19 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
     }
-    if(auto env = vsgCs::RuntimeEnvironment::get())
-    {
-        env->update();
-    }
+    SceneRuntime::Current().Update();
     m_viewer->update();
     m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
-    if(m_hdrPass && m_mapRenderer && m_hdrPass->Update(*m_mapRenderer))
+    if(m_hdrPass && m_mapRenderer && m_hdrPass->Update(*m_mapRenderer, &m_gpuFrames))
     {
         m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
     }
     PublishCameraSnapshot();
-    m_viewer->recordAndSubmit();
+    m_gpuFrames.Submit(*m_viewer);
     m_viewer->present();
+    gate.unlock();
+    if(m_testSceneDiagnostics) qInfo("VMap scene presented: %llu", static_cast<unsigned long long>(m_viewer->getFrameStamp()->frameCount));
     if(presentation)
     {
         presentation->second = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -721,13 +892,6 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         presentation->first = m_viewer->getFrameStamp()->frameCount;
     }
     if(m_hdrPass) m_hdrPass->OnPresented();
-    if(m_mapRenderer)
-    {
-        if(m_viewer)
-        {
-            m_viewer->deviceWaitIdle();
-        }
-        m_mapRenderer->CaptureVisualDepths();
-    }
+    m_mapRenderer->CaptureVisualDepths();
     CaptureFrame();
 }

@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #ifdef Q_OS_WIN
 static const char s_cSeparator('\\');
@@ -48,6 +49,11 @@ ISceneCore* GetSceneCore()
     return s_gMapCore;
 }
 
+CSceneCore* ExistingSceneCore()
+{
+    return s_gMapCore;
+}
+
 void CloseSceneCore()
 {
     QCoreApplication* application = QCoreApplication::instance();
@@ -56,8 +62,7 @@ void CloseSceneCore()
         QMetaObject::invokeMethod(application, []() { CloseSceneCore(); }, Qt::QueuedConnection);
         return;
     }
-    delete s_gMapCore;
-    s_gMapCore = nullptr;
+    delete std::exchange(s_gMapCore, nullptr);
 }
 
 bool CheckPC(char* argv[])

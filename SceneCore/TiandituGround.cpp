@@ -52,7 +52,8 @@ std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<Ti
 
 std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<TiandituTiles>& tiles,
     double longitude, double latitude, bool imagery, int imageLevel, int terrainLevel,
-    const TiandituView& view)
+    const TiandituView& view, const std::shared_ptr<TiandituGround>& displayedTerrain,
+    const std::shared_ptr<TiandituGround>& requestedTerrain)
 {
     auto patch = std::shared_ptr<TiandituGround>(new TiandituGround);
     patch->m_tiles = tiles;
@@ -91,7 +92,7 @@ std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<Ti
                 requests.push_back({true, layer * 9 + y * 3 + x, terrain,
                     Wrap(patch->m_terrainX[layer] + x, terrainTiles), patch->m_terrainY[layer] + y,
                     x == 1 && y == 1 ? (layer ? 5 : -100)
-                        : 12 + layer * 4 + (x - 1) * (x - 1) + (y - 1) * (y - 1)});
+                        : -10 + layer * 2 + (x - 1) * (x - 1) + (y - 1) * (y - 1)});
     }
     if(imagery)
         for(int layer = 0; layer < ImageLayerCount; ++layer)
@@ -115,33 +116,69 @@ std::shared_ptr<TiandituGround> TiandituGround::Request(const std::shared_ptr<Ti
                         (layer == 2 ? 2 : layer * 3) + dx * dx + dy * dy});
                 }
         }
-    std::stable_sort(requests.begin(), requests.end(), [](const auto& a, const auto& b) { return a.priority < b.priority; });
+    // A view changes imagery independently of its eye terrain. Reuse real
+    // height tiles by identity across both terrain partitions, before any new
+    // callback can publish. A partial new batch must not erase an already
+    // complete neighbouring surface and change the next frame's focus rays.
+    for(const auto& source : {displayedTerrain, requestedTerrain})
+    {
+        if(!source || (!source->m_snapshotData && !source->Ready())) continue;
+        for(const auto& request : requests)
+        {
+            if(!request.terrain) continue;
+            for(int layer=0;layer<(source->m_coarse?2:1);++layer)
+            {
+                const int level=layer && source->m_view.overviewTerrainLevel?source->m_view.overviewTerrainLevel
+                    : std::max(1,source->m_terrainLevel-layer*2);
+                if(level!=request.level) continue;
+                const int x=Wrap(request.x-source->m_terrainX[layer],1<<level),y=request.y-source->m_terrainY[layer];
+                if(x>=3 || y<0 || y>=3) continue;
+                const int index=layer*9+y*3+x;
+                if(source->m_heightLevels[index]<=patch->m_heightLevels[request.index]) continue;
+                if(!patch->m_heightLevels[request.index]) ++patch->m_terrainCount;
+                patch->m_heights[request.index]=source->m_heights[index];
+                patch->m_heightLevels[request.index]=source->m_heightLevels[index];
+            }
+        }
+    }
+    const auto critical=[](const Request& request)
+    {
+        return request.terrain ? request.index == 4 || request.index == 13 : request.priority == 0;
+    };
+    // The worker can drain while this loop is still enqueuing. Submit all
+    // three centres before any ordinary terrain/image ring reaches it.
+    std::stable_sort(requests.begin(), requests.end(), [&](const auto& a, const auto& b)
+    {
+        if(critical(a)!=critical(b)) return critical(a);
+        return a.priority<b.priority;
+    });
     for(const auto& request : requests)
-        patch->RequestTile(request.terrain, request.index, request.level, request.x, request.y);
+        patch->RequestTile(request.terrain, request.index, request.level, request.x, request.y,
+            critical(request) ? TiandituTiles::Priority::Critical : TiandituTiles::Priority::Foreground);
     return patch;
 }
 
-void TiandituGround::RequestTile(bool terrain, int index, int level, int x, int y)
+void TiandituGround::RequestTile(bool terrain, int index, int level, int x, int y, TiandituTiles::Priority priority)
 {
     const auto tiles = m_tiles.lock();
     if(!tiles) { Complete(terrain, index, 0, {}); return; }
     const std::weak_ptr<TiandituGround> weak = shared_from_this();
     tiles->Request(terrain, level, x, y,
-        [weak, terrain, index, level, x, y](QByteArray bytes)
+        [weak, terrain, index, level, x, y, priority](QByteArray bytes)
         {
             if(auto current = weak.lock())
             {
                 // Rows outside the projection must not become valid parent rows.
                 const int rows = (1 << level) / (terrain ? 2 : 1);
                 if(bytes.isEmpty() && level > 1 && y >= 0 && y < rows)
-                    current->RequestTile(terrain, index, level - 1, x / 2, y / 2);
+                    current->RequestTile(terrain, index, level - 1, x / 2, y / 2, priority);
                 else
                 {
                     const int source = bytes.isEmpty() ? 0 : level;
                     current->Complete(terrain, index, source, std::move(bytes));
                 }
             }
-        }, [weak] { return weak.expired(); }, TiandituTiles::Priority::Foreground);
+        }, [weak] { return weak.expired(); }, priority);
 }
 
 void TiandituGround::Complete(bool terrain, int index, int level, QByteArray bytes)
@@ -149,11 +186,12 @@ void TiandituGround::Complete(bool terrain, int index, int level, QByteArray byt
     std::lock_guard<std::mutex> lock(m_mutex);
     if(terrain)
     {
-        if(bytes.size() == 150 * 150 * 2)
+        if(bytes.size() == 150 * 150 * 2 && level >= m_heightLevels[index])
         {
+            if(!m_heightLevels[index]) ++m_terrainCount;
+            m_changedTerrain |= m_heightLevels[index]!=level || m_heights[index]!=bytes;
             m_heights[index] = std::move(bytes);
             m_heightLevels[index] = level;
-            ++m_terrainCount;
         }
     }
     else
@@ -206,17 +244,26 @@ void TiandituGround::Complete(bool terrain, int index, int level, QByteArray byt
         if(index == ImageOffset(layer) + y * side + x)
             m_publishMilestones |= 1u << (7 + layer);
     }
-    if(m_publishQueued || (m_pending && m_publishMilestones == m_publishedMilestones
+    // A newly resolved centre (including a real parent fallback) is useful
+    // immediately. It may replace a scheduled outer-ring publication, whose
+    // ticket then expires. Other arrivals retain the bounded coalescing window.
+    constexpr unsigned centres = (1u << 6) | (1u << 7) | (1u << 11);
+    const bool centre = ((m_publishMilestones ^ m_publishedMilestones) & centres) != 0;
+    if((m_publishQueued && (!centre || m_publishUrgent)) || (m_pending && !m_changedTerrain && m_publishMilestones == m_publishedMilestones
         && (m_snapshot || (!m_terrainCount && !m_imageryCount)))) return;
     m_publishQueued = true;
+    m_publishUrgent = centre;
+    const unsigned ticket = ++m_publishTicket;
     const std::weak_ptr<TiandituGround> weak = shared_from_this();
-    QTimer::singleShot(60, [weak] { if(auto patch = weak.lock()) patch->Publish(); });
+    QTimer::singleShot(centre ? 0 : 60, [weak, ticket] { if(auto patch = weak.lock()) patch->Publish(ticket); });
 }
 
-void TiandituGround::Publish()
+void TiandituGround::Publish(unsigned ticket)
 {
     std::unique_lock<std::mutex> lock(m_mutex);
+    if(ticket != m_publishTicket) return;
     m_publishQueued = false;
+    m_publishUrgent = false;
     m_publishedMilestones = m_publishMilestones;
     const bool complete = m_pending == 0;
     if(!m_terrainCount && !m_imageryCount)
@@ -224,7 +271,7 @@ void TiandituGround::Publish()
         if(complete) m_ready.store(true, std::memory_order_release);
         return;
     }
-    if(m_snapshot && m_snapshot->m_terrainCount == m_terrainCount
+    if(m_snapshot && !m_changedTerrain && m_snapshot->m_terrainCount == m_terrainCount
         && m_snapshot->m_imageryCount == m_imageryCount)
     {
         if(complete) m_ready.store(true, std::memory_order_release);
@@ -242,6 +289,7 @@ void TiandituGround::Publish()
     snapshot->m_heights = m_heights; snapshot->m_heightLevels = m_heightLevels;
     snapshot->m_images = m_images; snapshot->m_imageLevels = m_imageLevels;
     snapshot->m_terrainCount = m_terrainCount; snapshot->m_imageryCount = m_imageryCount;
+    m_changedTerrain = false;
     lock.unlock();
     snapshot->m_ready.store(complete, std::memory_order_release);
     snapshot->m_terrainRevision = 14695981039346656037ULL;

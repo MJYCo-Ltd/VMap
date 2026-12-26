@@ -23,8 +23,6 @@ public:
     void SetConstellationNamesVisible(bool bShow) override;
     void UpdateMatrix(const Math::CMatrix& matrix) override;
     void UpdatePos(const std::vector<Math::CVector>& positions) override;
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
     int MaxVisibleMagnitude() const;
     bool MilkywayVisible() const;
@@ -63,8 +61,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { RequestRender(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     void EnsureBackground();
     CSpaceBackGroundImpl* BackgroundImpl() const;
     void UpdateSky(double mjd);
@@ -83,9 +79,6 @@ protected:
     void VisibleChanged() override;
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
 
 private:
     void RequestRender();

@@ -16,8 +16,6 @@
     VMAP_ALWAYS_ON_TOP \
     VMAP_NODE_ABILITY \
     void AbilityChanged() override { RequestGroupRender(); } \
-    void BindVisualOverlay(vsg::StateGroup*) override {} \
-    void UnbindVisualOverlay(vsg::StateGroup*) override {} \
     bool AddSceneNode(ISceneNode* node) override; \
     bool ContainsSceneNode(const ISceneNode* node) const override; \
     bool RemoveSceneNode(ISceneNode* node) override; \
@@ -36,9 +34,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void FlashStatusChanged() override { RequestGroupRender(); }
     void FlashColorChanged() override { RequestGroupRender(); }
     void FlashFlashChanged() override { RequestGroupRender(); }
@@ -54,9 +49,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void ScalChanged() override { RequestGroupRender(); }
     void AutoScalChanged() override { RequestGroupRender(); }
     void MinScalChanged() override { RequestGroupRender(); }
@@ -73,9 +65,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void ChangeTypeChanged() override { RequestGroupRender(); }
     void LevelsChanged() override { RequestGroupRender(); }
 };
@@ -100,9 +89,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void RenderIndexChanged() { RequestGroupRender(); }
 
 private:
@@ -119,9 +105,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void PosChanged() override { RequestGroupRender(); }
     void AttitudeChanged() override { RequestGroupRender(); }
     void AttitudeMatrixChanged() override { RequestGroupRender(); }
@@ -138,9 +121,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void AvoidChanged() override { RequestGroupRender(); }
 };
 
@@ -154,9 +134,6 @@ protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
     void ParameterChanged() override { RequestGroupRender(); }
 };
 

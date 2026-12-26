@@ -3,14 +3,13 @@
 
 #include <QByteArray>
 #include <QImage>
+#include "TiandituTiles.h"
 #include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <utility>
 #include <cstdint>
-
-class TiandituTiles;
 
 struct TiandituView
 {
@@ -28,9 +27,12 @@ public:
     static constexpr int ImageLayerCount = 3;
     static std::shared_ptr<TiandituGround> Request(const std::shared_ptr<TiandituTiles>& tiles,
         double longitude, double latitude, bool imagery, int imageLevel = 12, int terrainLevel = 8);
+    // Matching height identities survive imagery/focus changes and failed new
+    // reads; sources are immutable snapshots, independent of the new owner.
     static std::shared_ptr<TiandituGround> Request(const std::shared_ptr<TiandituTiles>& tiles,
         double longitude, double latitude, bool imagery, int imageLevel, int terrainLevel,
-        const TiandituView& view);
+        const TiandituView& view, const std::shared_ptr<TiandituGround>& displayedTerrain = {},
+        const std::shared_ptr<TiandituGround>& requestedTerrain = {});
     static std::pair<int, int> Levels(double clearanceMeters, double latitude,
         double verticalFovRadians, int viewportHeight, int previousImage = 0, int previousTerrain = 0);
     bool Covers(double longitude, double latitude) const;
@@ -62,9 +64,9 @@ public:
     double Latitude() const { return m_latitude; }
 
 private:
-    void RequestTile(bool terrain, int index, int level, int x, int y);
+    void RequestTile(bool terrain, int index, int level, int x, int y, TiandituTiles::Priority priority);
     void Complete(bool terrain, int index, int level, QByteArray bytes);
-    void Publish();
+    void Publish(unsigned ticket);
     static constexpr int FineImageSide = 6;
     static constexpr int FineImageCount = FineImageSide * FineImageSide;
     static constexpr int CoarseImageSide = 4;
@@ -87,8 +89,8 @@ private:
     std::uint64_t m_terrainRevision{};
     std::shared_ptr<int> m_owner = std::make_shared<int>(0);
     std::shared_ptr<TiandituGround> m_snapshot;
-    bool m_snapshotData{}, m_publishQueued{};
-    unsigned m_publishMilestones{}, m_publishedMilestones{};
+    bool m_snapshotData{}, m_publishQueued{}, m_publishUrgent{}, m_changedTerrain{};
+    unsigned m_publishMilestones{}, m_publishedMilestones{}, m_publishTicket{};
     int m_completed{};
     mutable std::mutex m_mutex;
     int m_pending{}, m_terrainCount{}, m_imageryCount{};

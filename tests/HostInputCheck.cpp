@@ -4,6 +4,13 @@
 #include <QApplication>
 #include <QQuickWindow>
 #include <QWindow>
+#include <QElapsedTimer>
+#include <QThread>
+#include <QEventLoop>
+#include <QWidget>
+#include <SceneGraph/IViewPort.h>
+#include <atomic>
+#include <thread>
 #include <vsg/app/WindowTraits.h>
 #include <iostream>
 #include <stdexcept>
@@ -21,6 +28,45 @@ protected:
 void Require(bool value)
 {
     if(!value) throw std::runtime_error("host input regression failed");
+}
+
+void WaitForPresentedFrame(ISceneGraph* scene, bool retryRun = false, QSize expectedPixels = {})
+{
+    struct Capture : IViewPortMessageObserver
+    {
+        std::atomic<bool> presented{false};
+        const std::thread::id uiThread{std::this_thread::get_id()};
+        bool offUi{false};
+        QSize pixels;
+        void CaptureImage(const RGBAData* data) override
+        {
+            if(presented.load()) return;
+            if(data && data->pRGBAData && data->unWidth && data->unHeight &&
+               data->unDataSize == unsigned(data->unWidth) * data->unHeight * 4)
+            {
+                offUi = std::this_thread::get_id() != uiThread;
+                pixels = QSize(data->unWidth, data->unHeight);
+                presented.store(true);
+            }
+        }
+    } capture;
+    auto* view = scene->GetMainWindow()->GetMainViewPoint();
+    Require(view->SubMessage(&capture));
+    view->BeginCapture();
+    QElapsedTimer deadline;
+    deadline.start();
+    while(!capture.presented.load() && deadline.elapsed() < 30000)
+    {
+        view->BeginCapture(); // An idempotent Begin must not starve the mailbox.
+        if(retryRun) scene->Run();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(10);
+    }
+    view->EndCapture();
+    Require(view->UnSubMessage(&capture));
+    Require(capture.presented.load());
+    Require(capture.offUi);
+    Require(expectedPixels.isEmpty() || capture.pixels == expectedPixels);
 }
 }
 
@@ -131,5 +177,65 @@ int main(int argc, char** argv)
         } // QtOsgItem deletes its running scene before the QQuickWindow.
         QCoreApplication::processEvents();
     }
-    CloseSceneCore();    std::cout << "Host input conversion and dispatch passed\n";
+    CloseSceneCore();
+    if(qEnvironmentVariableIntValue("VMAP_TEST_SCENE_LIFECYCLE") == 1)
+    {
+        // Opt-in integration path uses the real Qt native surface, Vulkan
+        // renderer and post-present capture callback, never a mocked renderer.
+        QQuickWindow quick;
+        quick.resize(320, 240);
+        quick.show();
+        QtOsgItem item;
+        item.setSize(QSizeF(320, 240));
+        qputenv("VMAP_TEST_RENDER_INIT_FAIL_ONCE", "1");
+        item.setParentItem(quick.contentItem());
+        Require(item.sceneGraph());
+        WaitForPresentedFrame(item.sceneGraph(), true);
+        qunsetenv("VMAP_TEST_RENDER_INIT_FAIL_ONCE");
+        // End and Begin may both happen between render ticks. The first image
+        // in the new session must use the resized host, not the old mailbox.
+        item.setSize(QSizeF(384, 256));
+        auto* captureWindow = item.sceneGraph()->GetMainWindow()->ToWindow();
+        const QSize pixels(qRound(captureWindow->width() * captureWindow->devicePixelRatio()),
+                           qRound(captureWindow->height() * captureWindow->devicePixelRatio()));
+        WaitForPresentedFrame(item.sceneGraph(), false, pixels);
+        CloseSceneCore(); // Manager cleanup must invalidate the live QML borrower.
+        Require(!item.sceneGraph());
+        item.setSize(QSizeF(300, 200));
+        item.setFrameRate(30);
+        QCoreApplication::processEvents();
+        Require(!item.sceneGraph()); // Teardown events cannot recreate the core.
+        CloseSceneCore();
+
+        // A new item may deliberately recreate the core in this same process.
+        QtOsgItem recreated;
+        recreated.setSize(QSizeF(320, 240));
+        recreated.setParentItem(quick.contentItem());
+        Require(recreated.sceneGraph());
+        WaitForPresentedFrame(recreated.sceneGraph());
+        auto* manager = GetSceneCore()->GetSceneGraphManager();
+        auto* scene = recreated.sceneGraph();
+        Require(manager->DeleteSceneGraph(scene) && !scene && !recreated.sceneGraph());
+        CloseSceneCore();
+
+        manager = GetSceneCore()->GetSceneGraphManager();
+        scene = manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+        Require(scene);
+        {
+            QWidget widgetHost;
+            auto* container = scene->GetMainWindow()->ToWidget();
+            Require(container);
+            container->setParent(&widgetHost);
+            container->resize(640, 480);
+            container->show();
+            widgetHost.resize(640, 480);
+            widgetHost.show();
+            scene->Run();
+            WaitForPresentedFrame(scene);
+        } // QWidget deletes the native host before the manager deletes its scene.
+        Require(manager->DeleteSceneGraph(scene) && !scene);
+        CloseSceneCore();
+    }
+    CloseSceneCore();
+    std::cout << "Host input conversion, dispatch and enabled lifecycle checks passed\n";
 }

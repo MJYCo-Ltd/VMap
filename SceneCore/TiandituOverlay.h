@@ -8,4 +8,4 @@ namespace vsgCs { class TilesetNode; }
 class TiandituTiles;
 
 void AddTiandituOverlay(const vsg::ref_ptr<vsgCs::TilesetNode>& tileset,
-                       const std::shared_ptr<TiandituTiles>& tiles);
+                       const std::shared_ptr<TiandituTiles>& tiles, std::weak_ptr<void> lifetime);

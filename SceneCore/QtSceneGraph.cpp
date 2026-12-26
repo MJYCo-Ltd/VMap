@@ -115,5 +115,4 @@ void QtSceneGraph::Run()
     {
         m_render->Start();
     }
-    m_running = true;
 }

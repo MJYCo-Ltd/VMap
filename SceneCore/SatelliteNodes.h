@@ -44,8 +44,6 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
     std::string Name() const;
     std::string ModelPath() const;
@@ -103,8 +101,6 @@ public:
     void SetOribitColor(const SceneColor& color) override;
     void SetJ2000Oribit(const std::vector<Math::CVector>& samples) override;
     void SetGeoOribit(const std::vector<Math::CVector>& samples) override;
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
     SceneColor OrbitColor() const;
     std::vector<SatelliteEcefPoint> OrbitPoints() const;
 

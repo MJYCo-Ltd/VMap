@@ -20,16 +20,11 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { ShowTopChanged(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override;
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
-    void InitNode() override;
 
     mutable std::mutex m_stateMutex;
     std::vector<ISceneNode*> m_children;
@@ -42,15 +37,11 @@ public:
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { ShowTopChanged(); }
-    void BindVisualOverlay(vsg::StateGroup*) override {}
-    void UnbindVisualOverlay(vsg::StateGroup*) override {}
 
 protected:
     void VisibleChanged() override {}
     void PickStateChanged() override {}
     void ShowTopChanged() override;
-    void AddNode(vsg::Group*, vsg::Node*) override {}
-    void DelNode(vsg::Group*, vsg::Node*) override {}
 };
 
 #endif

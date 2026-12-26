@@ -23,12 +23,12 @@ struct MapBusinessState
     bool selfRotate{false};
     bool lockView{false};
     bool atmosphere{true};
+    double simulationTime{0.0};
     SceneColor nightColor{0.18f, 0.18f, 0.22f, 1.0f};
     std::string imageryDir;
     std::string userMapPath;
     std::uint64_t worldRevision{0};
     std::vector<MapLayerState> layers;
-    std::vector<ISceneNode*> children;
 };
 
 struct ViewBusinessState
@@ -39,6 +39,7 @@ struct ViewBusinessState
     std::uint64_t homeRevision{0};
     ISceneNode* trackNode{};
     bool capturing{false};
+    std::uint64_t captureRevision{0};
 };
 
 #endif

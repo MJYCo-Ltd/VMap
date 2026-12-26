@@ -5,7 +5,7 @@
 
 // Only the worker touches fonts and QPainter. Cache entries and VSG objects belong
 // to the rendering thread; publishing a completed image does not retain any node.
-class MapRenderer::TextCache
+class MapRendererDetail::HudRenderer::TextCache
 {
 public:
     enum Consumer { Hud = 1, Labels = 2 };

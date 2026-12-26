@@ -6,6 +6,7 @@
 #include <array>
 
 class MapRenderer;
+class GpuFrames;
 
 // Render-thread CPU depth/radiance atlas, shared by successive HDR targets.
 class ReflectionProbe
@@ -15,7 +16,7 @@ public:
     ~ReflectionProbe();
     void Setup(vsg::ref_ptr<vsg::Device> device);
     void Update(const MapRenderer& renderer, const vsg::dvec3& eye, const vsg::dvec3& forward,
-                vsg::DescriptorSet* descriptorSet);
+                vsg::BindDescriptorSet& binding, GpuFrames* frames);
     void Reset();
     vsg::ref_ptr<vsg::DescriptorImage> texture() const { return m_texture; }
     vsg::ref_ptr<vsg::DescriptorBuffer> geometryBuffer(uint32_t page = 0) const { return m_rayGeometryBuffer[page]; }
@@ -25,9 +26,9 @@ public:
 private:
     void CreateAtlasPixels();
     void ClearRaster();
-    void UpdateRayGeometry();
+    void UpdateRayGeometry(GpuFrames* frames);
     void LogRayUploads() const;
-    bool EnsureRayCapacity(size_t geometry, size_t instances, vsg::DescriptorSet* descriptorSet);
+    bool EnsureRayCapacity(size_t geometry, size_t instances, vsg::DescriptorSet& descriptorSet, GpuFrames* frames);
     void Rasterize(uint32_t probe, const std::vector<bool>& changedChunks, bool force);
     static constexpr uint32_t FaceSize = 144;
     struct RasterCache;

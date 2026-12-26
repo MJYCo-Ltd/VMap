@@ -6,6 +6,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -142,7 +143,9 @@ struct TiandituTiles::State
     std::map<Tile, std::shared_ptr<Transfer>> active;
     std::map<Tile, Failure> failures;
     int callbackCount = 0;
-    int foregroundStarts = 0;
+    struct Fairness { int critical = 0, foreground = 0; };
+    Fairness cacheStarts, networkStarts;
+    bool pumpQueued = false;
     bool logged[2][2]{};
 
     QString path(const Tile& tile) const
@@ -175,7 +178,7 @@ struct TiandituTiles::State
                 consumer.ready(stopped.load() || (consumer.cancelled && consumer.cancelled()) ? QByteArray() : bytes);
     }
 
-    void pruneCancelled()
+    void pruneCancelled(const std::deque<Incoming>* replacements = nullptr)
     {
         for (auto entry = pending.begin(); entry != pending.end();) {
             auto& consumers = entry->second.callbacks;
@@ -188,6 +191,12 @@ struct TiandituTiles::State
                 } else ++consumer;
             }
             if (!consumers.empty()) { ++entry; continue; }
+            // Keep an empty shared transfer only while this incoming batch
+            // replaces its retiring consumer. All other cancelled entries free
+            // capacity before the new centre is admitted, even at queue limits.
+            if (replacements && std::any_of(replacements->begin(), replacements->end(), [&](const Incoming& request) {
+                    return request.tile == entry->first;
+                })) { ++entry; continue; }
             const auto transfer = active.find(entry->first);
             if (transfer != active.end()) {
                 transfer->second->deadline->stop(); ProductIoPolicy::cancel(transfer->second->reply, worker);
@@ -216,31 +225,66 @@ struct TiandituTiles::State
 
     void drainIncoming()
     {
-        pruneCancelled();
         std::deque<Incoming> requests;
         {
             std::lock_guard lock(incomingMutex);
             requests.swap(incoming);
             deliveryQueued = false;
         }
+        pruneCancelled(&requests);
         for (auto& request : requests)
             accept(std::move(request));
+    }
+
+    std::deque<Tile>::iterator select(bool cache, Fairness& starts)
+    {
+        auto background = queue.end(), foreground = queue.end(), critical = queue.end();
+        for (auto candidate = queue.begin(); candidate != queue.end(); ++candidate) {
+            const auto entry = pending.find(*candidate);
+            if (entry == pending.end() || active.contains(*candidate) || entry->second.cacheChecked == cache)
+                continue;
+            Priority priority = Priority::Background;
+            for (const auto& consumer : entry->second.callbacks)
+                if ((!consumer.cancelled || !consumer.cancelled()) && consumer.priority > priority)
+                    priority = consumer.priority;
+            auto& first = priority == Priority::Critical ? critical : priority == Priority::Foreground ? foreground : background;
+            if (first == queue.end()) first = candidate;
+        }
+        // A centre cannot be held behind an old outer ring. Bounded service
+        // also lets ordinary visible tiles and the global background advance.
+        auto chosen = background;
+        if (starts.foreground < 7 || background == queue.end()) {
+            if (critical != queue.end() && (starts.critical < 3 || foreground == queue.end())) chosen = critical;
+            else if (foreground != queue.end()) chosen = foreground;
+            else if (critical != queue.end()) chosen = critical;
+        }
+        if (chosen != queue.end()) {
+            if (chosen == background) starts = {};
+            else {
+                starts.foreground = std::min(starts.foreground + 1, 7);
+                starts.critical = chosen == critical ? std::min(starts.critical + 1, 3) : 0;
+            }
+        }
+        return chosen;
     }
 
     void pump(const std::shared_ptr<State>& self)
     {
         if (!started || stopped.load())
             return;
-        pruneCancelled();
-        // Cache hits never consume or wait for a network slot. Scan each newly
-        // queued tile once, retaining original priority for actual downloads.
-        const size_t queued = queue.size();
-        for(size_t i = 0; i < queued && !stopped.load(); ++i) {
-            const Tile tile = queue.front();
-            queue.pop_front();
+        drainIncoming();
+        // Bound synchronous disk validation/decoding as well as networking.
+        // Returning to the event loop admits a new camera centre and publishes
+        // its usable snapshot before a hot-cache outer ring has all decoded.
+        QElapsedTimer cacheTime;
+        cacheTime.start();
+        for (int checked = 0; checked < 8 && !stopped.load(); ++checked) {
+            if (checked && cacheTime.elapsed() >= 3) break;
+            const auto selected = select(true, cacheStarts);
+            if (selected == queue.end()) break;
+            const Tile tile = *selected;
+            queue.erase(selected);
             const auto entry = pending.find(tile);
-            if (entry == pending.end() || active.contains(tile)) continue;
-            if(entry->second.cacheChecked) { queue.push_back(tile); continue; }
             entry->second.cacheChecked = true;
             if (disabled) {
                 complete(tile, {});
@@ -266,29 +310,10 @@ struct TiandituTiles::State
             queue.push_back(tile);
         }
         while (!queue.empty() && active.size() < MaximumInflight && !stopped.load()) {
-            const auto foreground = [this](const Tile& tile)
-            {
-                const auto found = pending.find(tile);
-                return found != pending.end() && std::any_of(found->second.callbacks.begin(), found->second.callbacks.end(),
-                    [](const Consumer& consumer)
-                    {
-                        return consumer.priority == Priority::Foreground
-                            && (!consumer.cancelled || !consumer.cancelled());
-                    });
-            };
-            auto selected = queue.begin();
-            const bool yieldToOldest = foregroundStarts >= 7;
-            if(!yieldToOldest)
-                if(const auto visible = std::find_if(queue.begin(), queue.end(), foreground); visible != queue.end())
-                    selected = visible;
+            const auto selected = select(false, networkStarts);
+            if (selected == queue.end()) break;
             const Tile tile = *selected;
             queue.erase(selected);
-            if (!pending.contains(tile) || active.contains(tile)) continue;
-            // Count actual network starts, never cache hits. One in every eight
-            // foreground-driven slots serves the old FIFO head; active transfers
-            // are never preempted and each priority retains its original order.
-            if(yieldToOldest || !foreground(tile)) foregroundStarts = 0;
-            else ++foregroundStarts;
             QUrl url(tile.terrain ? "https://t0.tianditu.gov.cn/mapservice/swdx" :
                                     "https://t0.tianditu.gov.cn/DataServer");
             QUrlQuery query;
@@ -323,6 +348,17 @@ struct TiandituTiles::State
                 self->finished(transfer, self);
             });
             transfer->deadline->start(20000);
+        }
+        const bool unchecked = std::any_of(queue.begin(), queue.end(), [this](const Tile& tile) {
+            const auto entry = pending.find(tile);
+            return entry != pending.end() && !entry->second.cacheChecked;
+        });
+        if (unchecked && !pumpQueued && !stopped.load()) {
+            pumpQueued = true;
+            QTimer::singleShot(0, worker, [self] {
+                self->pumpQueued = false;
+                self->pump(self);
+            });
         }
     }
 
@@ -396,6 +432,16 @@ TiandituTiles::TiandituTiles() : state(std::make_shared<State>())
     state->worker->moveToThread(state->thread);
     QObject::connect(state->thread, &QThread::finished, state->worker, &QObject::deleteLater);
     state->thread->start();
+    // An overlay can disappear after queuing a request but before the first
+    // present calls Start(). Complete only cancelled consumers in that interval.
+    QMetaObject::invokeMethod(state->worker, [shared = state] {
+        auto cancellationTimer = new QTimer(shared->worker);
+        QObject::connect(cancellationTimer, &QTimer::timeout, shared->worker, [shared] {
+            if(shared->started) shared->pump(shared);
+            else shared->pruneCancelled();
+        });
+        cancellationTimer->start(250);
+    }, Qt::QueuedConnection);
 }
 
 void TiandituTiles::Start()
@@ -414,13 +460,7 @@ void TiandituTiles::Start()
             shared->key = runtimeKey();
             shared->network = new QNetworkAccessManager(shared->worker);
         }
-        shared->drainIncoming();
         shared->pump(shared);
-        auto cancellationTimer = new QTimer(shared->worker);
-        QObject::connect(cancellationTimer, &QTimer::timeout, shared->worker, [shared] {
-            shared->pump(shared);
-        });
-        cancellationTimer->start(250);
     }, Qt::QueuedConnection);
 }
 
@@ -442,7 +482,7 @@ void TiandituTiles::Request(bool terrain, int level, int x, int y, Callback read
     bool overflow = false;
     {
         std::lock_guard lock(shared->incomingMutex);
-        overflow = shared->incoming.size() >= MaximumPending;
+        overflow = shared->incoming.size() >= MaximumCallbacks;
         if (!overflow) {
             shared->incoming.push_back({{terrain, level, x, y}, {std::move(ready), std::move(cancelled), priority}});
             if (shared->deliveryQueued)
@@ -458,8 +498,8 @@ void TiandituTiles::Request(bool terrain, int level, int x, int y, Callback read
         return;
     }
     QMetaObject::invokeMethod(shared->worker, [shared] {
-        shared->drainIncoming();
-        shared->pump(shared);
+        if (shared->started) shared->pump(shared);
+        else shared->drainIncoming();
     }, Qt::QueuedConnection);
 }
 

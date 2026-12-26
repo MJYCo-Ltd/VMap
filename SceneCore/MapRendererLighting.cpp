@@ -1,11 +1,45 @@
 #include "MapRendererInternal.h"
-#include "SceneConstants.h"
 #include "RenderPipeline.h"
-#include "RenderView.h"
 
 using namespace MapRendererDetail;
 
-void MapRenderer::ConfigureLightingView(vsg::ref_ptr<vsg::View> view)
+LightingRenderer::LightingRenderer() = default;
+LightingRenderer::~LightingRenderer() = default;
+
+void LightingRenderer::Setup(vsg::Group& root, vsg::ref_ptr<vsg::Window> window)
+{
+    m_window = std::move(window);
+    m_ambient = vsg::AmbientLight::create();
+    m_ambient->intensity = 0.055f;
+    m_sunLight = vsg::DirectionalLight::create();
+    // PBR diffuse includes 1/pi; keep energy linear until the HDR output pass.
+    m_sunLight->intensity = 3.3f;
+    m_sunLight->direction = m_appliedSunDir;
+    m_sunShadows = vsg::HardShadows::create(0);
+    m_sunLight->shadowSettings = m_sunShadows;
+    m_skyFill = vsg::DirectionalLight::create();
+    m_groundFill = vsg::DirectionalLight::create();
+    m_skyFill->intensity = 0.0f;
+    m_groundFill->intensity = 0.0f;
+    root.addChild(m_ambient);
+    root.addChild(m_sunLight);
+    m_fillDraw = vsg::Switch::create();
+    m_fillDraw->addChild(false, m_skyFill);
+    m_fillDraw->addChild(false, m_groundFill);
+    root.addChild(m_fillDraw);
+}
+
+vsg::vec3 LightingRenderer::directLight() const
+{
+    return m_sunLight ? m_sunLight->color * m_sunLight->intensity : vsg::vec3(0.0f, 0.0f, 0.0f);
+}
+
+vsg::vec3 LightingRenderer::ambientLight() const
+{
+    return m_ambient ? m_ambient->color * m_ambient->intensity : vsg::vec3(0.0f, 0.0f, 0.0f);
+}
+
+void LightingRenderer::ConfigureLightingView(vsg::ref_ptr<vsg::View> view)
 {
     m_lightingView = std::move(view);
     auto device = m_window->getDevice();
@@ -45,15 +79,16 @@ void MapRenderer::ConfigureLightingView(vsg::ref_ptr<vsg::View> view)
     }
 }
 
-void MapRenderer::PrepareLightingCompile()
+void LightingRenderer::PrepareLightingCompile(vsg::Group& root)
 {
     ColorOnlyStages stages(kColorOnlyMask);
     // ShaderSet::getShaderStages in this VSG does not copy stage masks into newly
     // compiled variants. Set masks on actual pipelines, including newly loaded models.
-    m_sceneRoot->accept(stages);
+    root.accept(stages);
 }
 
-void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
+void LightingRenderer::UpdateLightingView(const RenderViewport& viewport, uint32_t modelFlags,
+                                          double targetDistance, bool hdrActive)
 {
     m_reflectionDistance = targetDistance;
     if(!m_lightingView)
@@ -61,7 +96,7 @@ void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
         m_reflectionWeight = 0.0f;
         return;
     }
-    const auto inverseView = vsg::inverse(m_camera->viewMatrix->transform());
+    const auto inverseView = vsg::inverse(viewport.camera->viewMatrix->transform());
     const vsg::dvec3 eye(inverseView[3][0], inverseView[3][1], inverseView[3][2]);
     const auto forward = -vsg::normalize(vsg::dvec3(inverseView[2][0], inverseView[2][1], inverseView[2][2]));
     double distance = targetDistance;
@@ -74,7 +109,7 @@ void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
             const auto ground = GeoMath::IntersectEllipsoid(eye, forward);
             distance = ground ? vsg::length(*ground - eye) : 1.0e12;
         }
-        else if(const auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+        else if(const auto lookAt = viewport.camera->viewMatrix.cast<vsg::LookAt>())
         {
             distance = vsg::length(lookAt->eye - lookAt->center);
         }
@@ -86,15 +121,15 @@ void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
     m_reflectionDistance = distance;
     const vsg::dvec3 focus = eye + forward * distance;
     const vsg::dvec3 up = vsg::length(focus) > 1.0e6 ? vsg::normalize(focus) : vsg::dvec3(0.0, 0.0, 1.0);
-    const bool map2d = m_appliedType == MAP_2D;
+    const bool map2d = viewport.type == MAP_2D;
     const auto& night = m_lightNightColor;
     const bool modelIbl = m_modelEnvironment && m_modelEnvironment->Active();
-    const bool hasModels = (m_sceneModelFlags & kModelLoaded) != 0;
-    const auto projection = m_camera->projectionMatrix->transform();
+    const bool hasModels = (modelFlags & kModelLoaded) != 0;
+    const auto projection = viewport.camera->projectionMatrix->transform();
     const bool perspective = !map2d && std::abs(projection[2][3] + 1.0) < 1.0e-6 && std::abs(projection[3][3]) < 1.0e-6;
     const bool wasReflecting = m_reflectionWeight > 0.0f;
     m_reflectionWeight = 0.0f;
-    if(hdrActive && perspective && (m_sceneModelFlags & kModelReflections) != 0 && std::isfinite(distance) && distance > 0.0)
+    if(hdrActive && perspective && (modelFlags & kModelReflections) != 0 && std::isfinite(distance) && distance > 0.0)
     {
         const float range = static_cast<float>(std::clamp((18000.0 - distance) / 6000.0, 0.0, 1.0));
         m_reflectionWeight = range * range * (3.0f - 2.0f * range);
@@ -135,7 +170,7 @@ void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
     m_sunLight->color = vsg::vec3(1.0f, 1.0f, 1.0f) * (1.0f - local * (1.0f - daylight))
         + vsg::vec3(1.0f, 0.72f, 0.45f) * (local * (1.0f - daylight));
     m_sunLight->intensity = map2d ? 0.0f : 3.3f * (1.0f - local + local * daylight);
-    const bool enabled = m_shadowSupported && hasModels && m_appliedType != MAP_2D
+    const bool enabled = m_shadowSupported && hasModels && viewport.type != MAP_2D
         && distance < 12000.0 && sunHeight > -0.03f;
     m_sunShadows->shadowMapCount = enabled ? 1 : 0;
     // Bound the native cascade independently of the astronomical main far plane.
@@ -148,126 +183,16 @@ void MapRenderer::UpdateLightingView(double targetDistance, bool hdrActive)
     }
 }
 
-void MapRenderer::BindModelEnvironment(vsg::Node& instance)
+void LightingRenderer::BindModelEnvironment(vsg::Node& instance)
 {
     if(!m_modelEnvironment) m_modelEnvironment = std::make_unique<ModelEnvironment>();
     const bool bound = m_modelEnvironment->Bind(instance, m_window->getDevice());
     instance.setValue(kModelFlags, kModelLoaded | (bound ? kModelReflections : 0u));
 }
 
-bool MapRenderer::EnsureVisualDepth()
+void LightingRenderer::MatchLighting(const SceneColor& night, const CSpaceEnvImpl::SkySnapshot& sky)
 {
-    if(m_visualDepthInitialization != VisualDepthInitialization::Pending)
-    {
-        return m_visualDepthInitialization == VisualDepthInitialization::Prepared;
-    }
-    // Capture runs on the render thread after the main frame's deviceWaitIdle.
-    // Prepared means resources and pipelines exist; Ready() additionally needs
-    // depth samples, so it cannot be used to decide whether Setup is necessary.
-    m_visualDepthInitialization = VisualDepthInitialization::Failed;
-    auto scene = m_worldGroup ? vsg::ref_ptr<vsg::Node>(m_worldGroup) : vsg::ref_ptr<vsg::Node>(m_sceneRoot);
-    try
-    {
-        if(m_window && m_viewer && scene && m_visualDepth.Setup(m_window, scene) && m_visualDepth.Compile(m_viewer.get()))
-        {
-            m_visualDepthInitialization = VisualDepthInitialization::Prepared;
-            qInfo() << "Visual depth initialized on demand:" << VisualDepthPass::kSize << "x" << VisualDepthPass::kSize;
-            return true;
-        }
-    }
-    catch(const std::exception& error)
-    {
-        qWarning() << "Visual depth initialization failed:" << error.what();
-    }
-    // Do not allocate/compile again every frame after the same failure. A new
-    // renderer owns a new initialization attempt; visibility falls back to Earth.
-    qWarning() << "Visual depth unavailable; using ellipsoid visibility";
-    return false;
-}
-
-void MapRenderer::CaptureVisualDepths()
-{
-    if(!m_scene)
-    {
-        return;
-    }
-    std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
-    {
-        if(!current)
-        {
-            return;
-        }
-        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current))
-        {
-            // Only this group's children consume its depth map. Added children are
-            // picked up on the next traversal without disabling capture permanently.
-            if(visual->Children().empty())
-            {
-                m_visualDepthMaps.erase(visual);
-                return;
-            }
-            if(!EnsureVisualDepth())
-            {
-                m_visualDepthMaps.erase(visual);
-                return;
-            }
-            const auto view = visual->ViewPoint();
-            const auto eye = visual->PosIsGeo()
-                ? GeoMath::GeodeticToEcef(view.stPos.dX, view.stPos.dY, view.stPos.dZ)
-                : vsg::dvec3(view.stPos.dX, view.stPos.dY, view.stPos.dZ);
-            const double distance = std::max(1000.0, static_cast<double>(view.fDistance));
-            vsg::dvec3 look, up;
-            VisualLook(view, visual->PosIsGeo(), eye, distance, look, up);
-            m_visualDepth.SetLook(eye, look, up, visual->Fovy(), visual->Aspect(),
-                                  std::max(1.0, distance * 1.0e-4),
-                                  distance + 2.0 * GeoMath::SemiMajorAxis());
-            if(m_visualDepth.Capture())
-            {
-                m_visualDepthMaps[visual] = m_visualDepth.Depth();
-            }
-            else
-            {
-                m_visualDepthMaps.erase(visual);
-            }
-        }
-        if(auto* mapNode = dynamic_cast<CMapImpl*>(current)) { for(auto* child : mapNode->Snapshot().children) collect(child); }
-        if(auto* group = dynamic_cast<CSceneGroupImpl*>(current)) { for(auto* child : group->Children()) collect(child); }
-        if(auto* flash = dynamic_cast<CFlashGroupImpl*>(current)) { for(auto* child : flash->Children()) collect(child); }
-        if(auto* scale = dynamic_cast<CScaleGroupImpl*>(current)) { for(auto* child : scale->Children()) collect(child); }
-        if(auto* lod = dynamic_cast<CLodGroupImpl*>(current)) { for(auto* child : lod->Children()) collect(child); }
-        if(auto* camera = dynamic_cast<CCameraGroupImpl*>(current)) { for(auto* child : camera->Children()) collect(child); }
-        if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(current)) { for(auto* child : attitude->Children()) collect(child); }
-        if(auto* screen = dynamic_cast<CScreenGroupImpl*>(current)) { for(auto* child : screen->Children()) collect(child); }
-        if(auto* visual = dynamic_cast<CVisualGroupImpl*>(current)) { for(auto* child : visual->Children()) collect(child); }
-        if(auto* satellite = dynamic_cast<CSatelliteImpl*>(current)) { for(auto* child : satellite->Children()) collect(child); }
-        if(auto* env = dynamic_cast<CSpaceEnvImpl*>(current)) { for(auto* child : env->Children()) collect(child); }
-        if(auto* location = dynamic_cast<CMapLocationImpl*>(current)) { collect(location->SceneNode()); }
-    };
-    if(m_scene->userRoot())
-    {
-        // userRoot already owns the map, as well as nodes attached directly to the scene.
-        collect(m_scene->userRoot());
-    }
-    else if(m_scene->mapImpl())
-    {
-        collect(m_scene->mapImpl());
-    }
-}
-
-void MapRenderer::MatchLighting(const MapBusinessState& map)
-{
-    if(!m_sunLight || !m_ambient || !m_scene || !m_scene->mapImpl())
-    {
-        return;
-    }
-    auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
-    if(!env)
-    {
-        return;
-    }
-    // Refresh ephemerides before MatchSky/MatchPlanets. All rendered sun state uses this sample.
-    m_skySnapshot = env->SnapshotSky();
-    const auto& sun = m_skySnapshot.sun;
+    const auto& sun = sky.sun;
     vsg::dvec3 sunEcef(sun.GetX(), sun.GetY(), sun.GetZ());
     if(vsg::length(sunEcef) < 1.0)
     {
@@ -279,24 +204,5 @@ void MapRenderer::MatchLighting(const MapBusinessState& map)
         m_sunLight->direction = dir;
         m_appliedSunDir = dir;
     }
-    m_lightNightColor = map.nightColor;
-    const bool mapVisible = map.type != MAP_2D && m_scene->mapImpl()->IsVisible();
-    m_atmosphereEnabled = mapVisible && map.atmosphere;
-    const auto* background = env->BackgroundImpl();
-    m_sunVisible = mapVisible && env->IsVisible() && background && background->IsVisible();
-}
-
-float MapRenderer::cloudWindPhase() const
-{
-    constexpr double twoPi = (2.0 * VMapConstants::Pi);
-    const double turns = m_skySnapshot.simulationMjd / 18.0;
-    return static_cast<float>((turns - std::floor(turns)) * twoPi);
-}
-
-float MapRenderer::waterWavePhase() const
-{
-    constexpr double twoPi = (2.0 * VMapConstants::Pi);
-    const double turns = m_skySnapshot.simulationMjd * (86400.0 / 120.0);
-    const float phase = static_cast<float>((turns - std::floor(turns)) * twoPi);
-    return phase < twoPi ? phase : 0.0f;
+    m_lightNightColor = night;
 }

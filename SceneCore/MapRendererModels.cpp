@@ -1,15 +1,10 @@
 #include "MapRendererInternal.h"
-#include "ResourcePaths.h"
 #include "SceneConstants.h"
+#include "ModelLoader.h"
+#include "SceneRuntime.h"
 
 namespace MapRendererDetail
 {
-bool UnsupportedModelExtension(const QString& path)
-{
-    const QString suffix = QFileInfo(path).suffix().toLower();
-    return suffix == "ive" || suffix == "flt";
-}
-
 vsg::dmat4 SatelliteLocalToWorld(const vsg::dvec3& ecef)
 {
     auto nadir = -vsg::normalize(ecef);
@@ -35,95 +30,132 @@ vsg::dmat4 SatelliteLocalToWorld(const vsg::dvec3& ecef)
     return vsg::translate(ecef) * rotation;
 }
 
-vsg::ref_ptr<vsg::Node> LoadReadableModel(const std::string& path)
-{
-    if(path.empty())
-    {
-        return {};
-    }
-    const QString requested = ResourcePaths::Resolve(path, ResourcePaths::Search::ExistingThenData);
-    const QFileInfo info(requested);
-    const std::string key = info.absoluteFilePath().toStdString();
-    static std::mutex cacheMutex;
-    static std::unordered_map<std::string, vsg::ref_ptr<vsg::Node>> cache;
-    std::lock_guard<std::mutex> lock(cacheMutex);
-    if(auto found = cache.find(key); found != cache.end()) return ModelSupport::Instantiate(found->second);
-    auto options = SceneOptions(info.absolutePath());
-    vsg::ref_ptr<vsg::Node> loaded;
-    QString loadedPath = info.absoluteFilePath();
-    if(!UnsupportedModelExtension(info.filePath()))
-    {
-        loaded = vsg::read_cast<vsg::Node>(loadedPath.toStdString(), options);
-    }
-    if(!loaded)
-    {
-        const QString stem = info.absolutePath() + "/" + info.completeBaseName();
-        QStringList converted{stem + ".vsgt", stem + ".vsgb", stem + ".gltf", stem + ".glb", stem + ".obj"};
-        const QString cacheObj = QString::fromStdString(GetExePath()) + "Cache/models/" + info.completeBaseName() + ".obj";
-        if(UnsupportedModelExtension(info.filePath()) || info.suffix().toLower() == "osg" ||
-           info.suffix().toLower() == "osgb" || info.suffix().toLower() == "osgt")
-        {
-            if(!QDir(info.absolutePath()).entryList({"*.rgb"}, QDir::Files).isEmpty())
-            {
-                converted.removeAll(stem + ".obj");
-                converted.prepend(stem + ".obj");
-            }
-            if(QFileInfo::exists(cacheObj)) converted.prepend(cacheObj);
-        }
-        for(const auto& candidate : converted)
-        {
-            if(!QFileInfo::exists(candidate) || UnsupportedModelExtension(candidate))
-            {
-                continue;
-            }
-            loaded = vsg::read_cast<vsg::Node>(candidate.toStdString(), options);
-            if(loaded)
-            {
-                loadedPath = candidate;
-                break;
-            }
-        }
-        if(!loaded && (UnsupportedModelExtension(info.filePath()) || info.suffix().toLower() == "osg" ||
-            info.suffix().toLower() == "osgb" || info.suffix().toLower() == "osgt") &&
-            !QFileInfo::exists(cacheObj) && ModelSupport::ConvertModelWithOsgConv(info.absoluteFilePath(), cacheObj,
-                QString::fromStdString(GetExePath())))
-        {
-            loaded = vsg::read_cast<vsg::Node>(cacheObj.toStdString(), options);
-            loadedPath = cacheObj;
-        }
-        if(!loaded)
-        {
-            qWarning() << "VMap cannot read model" << info.filePath();
-        }
-    }
-    if(loaded)
-    {
-        ModelSupport::LogMaterials(*loaded, info.absoluteFilePath(), loadedPath);
-    }
-    if(!loaded) return {};
-    cache[key] = loaded;
-    return ModelSupport::Instantiate(loaded);
-}
 }
 
 using namespace MapRendererDetail;
 
-void MapRenderer::RebuildPlot(CPlotNodeBase* node)
+namespace
 {
-    auto* group = node ? dynamic_cast<vsg::Group*>(node->GetRealNode()) : nullptr;
+constexpr const char* kModelBinding = "vmapModelLoadingBinding";
+class ModelBinding : public vsg::Inherit<vsg::Object, ModelBinding>
+{
+public:
+    ModelLoader::Ticket ticket;
+    ModelLoader::Status status{ModelLoader::Status::Queued};
+    vsg::ref_ptr<vsg::Node> instance;
+    bool instanceAttempted{false};
+};
+}
+
+ModelLoader& ModelRenderer::Resources()
+{
+    if(!m_modelLoader)
+    {
+        auto* runtime = &SceneRuntime::Current();
+        const auto paths = runtime->Environment()->options->paths;
+        const auto directory = QString::fromStdString(GetExePath());
+        m_modelLoader = std::make_unique<ModelLoader>(
+            [runtime, paths, directory, options = vsg::ref_ptr<vsg::Options>{}]
+            (const QString& source, const std::atomic_bool& cancel) mutable {
+                SceneRuntime::Scope scope(*runtime);
+                if(!options)
+                {
+                    options = vsg::Options::create();
+                    options->paths = paths;
+                    options->shaderSets["pbr"] = vsg::createPhysicsBasedRenderingShaderSet();
+                    options->shaderSets["flat"] = vsg::createFlatShadedShaderSet();
+                    options->add(ModelSupport::SgiReader::create());
+                    options->add(vsgXchange::all::create());
+                }
+                return ModelLoader::Read(source, options, directory, cancel);
+            }, QString::fromStdString(GetDataPath()), paths);
+    }
+    return *m_modelLoader;
+}
+
+bool ModelRenderer::ModelChanged(CPlotNodeBase* node, bool& resourcePolling)
+{
+    resourcePolling = false;
+    QString path;
+    auto source = ModelLoader::Source::Data;
+    bool image = false;
+    if(auto* model = dynamic_cast<CSceneModelImpl*>(node))
+    {
+        path = QString::fromStdString(model->Path());
+        source = ModelLoader::Source::ExistingThenData;
+    }
+    else if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
+    {
+        if(satellite->HasPosition()) path = QString::fromStdString(satellite->ModelPath());
+    }
+    else
+    {
+        image = true;
+        if(auto* point = dynamic_cast<CPointImpl*>(node)) path = QString::fromStdString(point->Image());
+        else if(auto* picture = dynamic_cast<CImageImpl*>(node))
+        {
+            if(picture->Image().isNull()) path = QString::fromStdString(picture->Path());
+        }
+        else if(auto* cover = dynamic_cast<CMapCoverImageImpl*>(node)) path = QString::fromStdString(cover->BoundImage());
+        else if(auto* ellipsoid = dynamic_cast<CEllipsoidSensorImpl*>(node)) path = QString::fromStdString(ellipsoid->Image());
+        else return false;
+    }
+    auto* group = m_nodes.Group(node);
+    if(!group) return false;
+    resourcePolling = !path.isEmpty();
+    auto* binding = group->getObject<ModelBinding>(kModelBinding);
+    if(!binding)
+    {
+        auto created = ModelBinding::create();
+        group->setObject(kModelBinding, created);
+        binding = created;
+    }
+    const auto ticket = path.isEmpty() ? ModelLoader::Ticket{} : (image ? Resources().RequestImage(path) : Resources().Request(path, source));
+    const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : ModelLoader::Status::Queued;
+    const bool changed = ticket != binding->ticket || status != binding->status;
+    if(ticket != binding->ticket)
+    {
+        binding->instance = {};
+        binding->instanceAttempted = false;
+    }
+    binding->ticket = ticket;
+    binding->status = status;
+    return changed || (!image && status == ModelLoader::Status::Ready && !binding->instanceAttempted && m_modelBudget > 0);
+}
+
+vsg::ref_ptr<vsg::Node> ModelRenderer::ModelInstance(CPlotNodeBase* node)
+{
+    auto* group = m_nodes.Group(node);
+    auto* binding = group ? group->getObject<ModelBinding>(kModelBinding) : nullptr;
+    if(!binding || !binding->ticket || binding->ticket->status.load(std::memory_order_acquire) != ModelLoader::Status::Ready)
+        return {};
+    if(!binding->instanceAttempted && m_modelBudget > 0)
+    {
+        --m_modelBudget;
+        binding->instanceAttempted = true;
+        binding->instance = ModelSupport::Instantiate(binding->ticket->model);
+        if(binding->instance) m_lighting.BindModelEnvironment(*binding->instance);
+    }
+    return binding->instance;
+}
+
+void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
+{
+    auto* group = node ? m_nodes.Group(node) : nullptr;
     if(!group)
     {
         return;
     }
     group->children.clear();
     m_screenSized.erase(node);
+    auto picture = [&]() { return m_models.Image(node); };
 
     if(auto* point = dynamic_cast<CPointImpl*>(node))
     {
         if(point->GetCount() > 0)
         {
             vsg::ref_ptr<vsg::Node> geom;
-            if(auto texture = CreateRgbaTexture(LoadPicture(point->Image())))
+            if(auto texture = CreateRgbaTexture(picture()))
             {
                 geom = CreatePbrTexturedQuad(vsg::dvec3(-1.0, -1.0, 0.0), vsg::dvec3(2.0, 0.0, 0.0), vsg::dvec3(0.0, 2.0, 0.0), texture, point->DrawColor(), true);
             }
@@ -137,7 +169,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
                 sized.transform = vsg::MatrixTransform::create();
                 sized.ecef = ToEcef(point->Position());
                 sized.pixels = std::max(2.0, 0.5 * static_cast<double>(point->DrawSize()));
-                const double radius = sized.pixels * MetersPerPixel(sized.ecef);
+                const double radius = sized.pixels * m_view.MetersPerPixel(sized.ecef);
                 sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
                 sized.transform->addChild(geom);
                 group->addChild(sized.transform);
@@ -184,12 +216,9 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     }
     if(auto* image = dynamic_cast<CImageImpl*>(node))
     {
-        QImage picture = image->Image();
-        if(picture.isNull())
-        {
-            picture = LoadPicture(image->Path());
-        }
-        if(auto texture = CreateRgbaTexture(picture))
+        QImage pixels = image->Image();
+        if(pixels.isNull()) pixels = picture();
+        if(auto texture = CreateRgbaTexture(pixels))
         {
             const auto size = image->DrawSize();
             const float width = size.unWidth > 0 ? static_cast<float>(size.unWidth) * 2000.0f : 180000.0f;
@@ -232,7 +261,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
         const auto origin = ToEcef(left);
         const auto dx = ToEcef(rightUp) - origin;
         const auto dy = ToEcef(leftDown) - origin;
-        if(auto texture = CreateRgbaTexture(LoadPicture(cover->BoundImage())))
+        if(auto texture = CreateRgbaTexture(picture()))
         {
             if(auto geom = CreatePbrTexturedQuad(origin, dx, dy, texture, cover->MaxColor()))
             {
@@ -284,9 +313,8 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     }
     if(auto* model = dynamic_cast<CSceneModelImpl*>(node))
     {
-        if(auto loaded = LoadReadableModel(model->Path()))
+        if(auto loaded = m_models.ModelInstance(model))
         {
-            BindModelEnvironment(*loaded);
             group->addChild(loaded);
         }
         return;
@@ -345,7 +373,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
             {
                 const double equator = std::max(1.0, ellipsoid->Equator());
                 const double polar = std::max(1.0, ellipsoid->Polar() > 0.0 ? ellipsoid->Polar() : equator);
-                if(auto geom = CreateTexturedEllipsoid(equator, polar, CreateRgbaTexture(LoadPicture(ellipsoid->Image())), color))
+                if(auto geom = CreateTexturedEllipsoid(equator, polar, CreateRgbaTexture(picture()), color))
                 {
                     group->addChild(geom);
                 }
@@ -359,22 +387,22 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     }
     if(auto* mapPoint = dynamic_cast<CMapPointImpl*>(node))
     {
-        AttachChild(group, mapPoint->DrawPoint());
+        AttachChild(m_nodes, group, mapPoint->DrawPoint());
         return;
     }
     if(auto* mapLine = dynamic_cast<CMapLineImpl*>(node))
     {
-        AttachChild(group, mapLine->DrawLine());
+        AttachChild(m_nodes, group, mapLine->DrawLine());
         return;
     }
     if(auto* mapPolygon = dynamic_cast<CMapPolygonImpl*>(node))
     {
-        AttachChild(group, mapPolygon->DrawPolygon());
+        AttachChild(m_nodes, group, mapPolygon->DrawPolygon());
         return;
     }
     if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node))
     {
-        AttachChild(group, mapPolygon3d->DrawPolygon());
+        AttachChild(m_nodes, group, mapPolygon3d->DrawPolygon());
         return;
     }
     if(auto* location = dynamic_cast<CMapLocationImpl*>(node))
@@ -383,7 +411,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
         const auto ecef = ToEcef(geo);
         auto transform = vsg::MatrixTransform::create();
         transform->matrix = GeoMath::LocalToWorldMatrix(geo.dX, geo.dY, ecef);
-        AttachChild(transform, location->SceneNode());
+        for(auto* child : SceneTree::ChildrenView(location)) AttachChild(m_nodes, transform, child);
         group->addChild(transform);
         return;
     }
@@ -409,10 +437,8 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
         transform->matrix = SatelliteLocalToWorld(ecef);
         if(!modelPath.empty())
         {
-            const std::string resolved = ResourcePaths::Resolve(modelPath, ResourcePaths::Search::Data).toStdString();
-            if(auto model = LoadReadableModel(resolved))
+            if(auto model = m_models.ModelInstance(node))
             {
-                BindModelEnvironment(*model);
                 const double modelScale = std::max(1.0e-6, scale);
                 auto modelTransform = vsg::MatrixTransform::create();
                 modelTransform->matrix = vsg::scale(modelScale, modelScale, modelScale);
@@ -428,7 +454,7 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
                 sized.transform = vsg::MatrixTransform::create();
                 sized.ecef = ecef;
                 sized.pixels = 6.0;
-                const double radius = sized.pixels * MetersPerPixel(ecef);
+                const double radius = sized.pixels * m_view.MetersPerPixel(ecef);
                 sized.transform->matrix = vsg::translate(ecef) * vsg::scale(radius, radius, radius);
                 sized.transform->addChild(geom);
                 group->addChild(sized.transform);
@@ -450,4 +476,34 @@ void MapRenderer::RebuildPlot(CPlotNodeBase* node)
     {
         addOrbitAndMarker(orbit->OrbitPoints(), orbit->OrbitColor(), 3, false, {}, {}, {}, 1.0);
     }
+}
+
+ModelRenderer::~ModelRenderer() { Stop(); }
+
+void ModelRenderer::Stop()
+{
+    if(m_modelLoader) m_modelLoader->Stop();
+    // The coordinator calls Stop before destroying GPU pass and scene modules.
+    // Release CPU prototypes at the same point as the former loader member.
+    m_modelLoader.reset();
+}
+
+void ModelRenderer::BeginFrame()
+{
+    m_modelBudget = 4;
+    Resources().BeginFrame();
+    m_sceneModelFlags = 0;
+}
+
+void ModelRenderer::EndFrame()
+{
+    if(m_modelLoader) m_modelLoader->EndFrame();
+}
+
+QImage ModelRenderer::Image(CPlotNodeBase* node) const
+{
+    auto* group = m_nodes.Find(node);
+    auto* binding = group ? group->getObject<ModelBinding>(kModelBinding) : nullptr;
+    return binding && binding->ticket && binding->ticket->status.load(std::memory_order_acquire) == ModelLoader::Status::Ready
+        ? binding->ticket->image : QImage{};
 }

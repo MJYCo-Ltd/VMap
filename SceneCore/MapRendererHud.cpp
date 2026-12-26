@@ -1,32 +1,59 @@
 #include "MapRendererInternal.h"
-#include "ResourcePaths.h"
 #include "SceneTraversal.h"
 #include "RenderData.h"
 #include "MapRendererText.h"
 
 using namespace MapRendererDetail;
 
-void MapRenderer::MatchHud()
+HudRenderer::HudRenderer(const RenderViewport& viewport, bool& compileNeeded)
+    : m_view(viewport), m_compileNeeded(compileNeeded), m_textCache(std::make_unique<TextCache>())
 {
-    if(!m_hudRoot || !m_scene || !m_scene->mainQtWindow() || !m_scene->mainQtWindow()->mainView())
+}
+
+HudRenderer::~HudRenderer() = default;
+
+void HudRenderer::Setup(VkExtent2D extent)
+{
+    m_hudRoot = vsg::Group::create();
+    m_labelRoot = vsg::Group::create();
+    m_hudRoot->addChild(m_labelRoot);
+    auto hudLookAt = vsg::LookAt::create(vsg::dvec3(0.0, 0.0, 1.0), vsg::dvec3(0.0, 0.0, 0.0), vsg::dvec3(0.0, 1.0, 0.0));
+    auto hudOrtho = vsg::Orthographic::create(0.0, static_cast<double>(extent.width), 0.0, static_cast<double>(extent.height), 0.1, 10.0);
+    m_hudCamera = vsg::Camera::create(hudOrtho, hudLookAt, vsg::ViewportState::create(extent));
+}
+
+void HudRenderer::ApplyHudProjection(int width, int height)
+{
+    if(!m_hudCamera)
     {
         return;
     }
-    auto* view = m_scene->mainQtWindow()->mainView();
-    const auto snapshot = view->Snapshot();
-    int hudWidth = snapshot.width;
-    int hudHeight = snapshot.height;
-    if(m_window)
+    width = std::max(1, width);
+    height = std::max(1, height);
+    m_hudCamera->projectionMatrix = vsg::Orthographic::create(0.0, static_cast<double>(width), 0.0, static_cast<double>(height), 0.1, 10.0);
+    if(m_hudCamera->viewportState)
     {
-        const auto extent = m_window->extent2D();
-        if(extent.width > 0 && extent.height > 0)
-        {
-            hudWidth = static_cast<int>(extent.width);
-            hudHeight = static_cast<int>(extent.height);
-        }
+        m_hudCamera->viewportState->set(0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
     }
+}
+
+void HudRenderer::Match(CViewHud* hud, ModelLoader& resources)
+{
+    if(!hud) m_images.Clear();
+    m_hudTextDirty |= m_images.Poll(resources);
+    const int textReady = m_textCache->Poll();
+    m_hudTextDirty |= (textReady & TextCache::Hud) != 0;
+    m_labelTextDirty |= (textReady & TextCache::Labels) != 0;
+    MatchHud(hud);
+    m_textCache->Trim();
+}
+
+void HudRenderer::MatchHud(CViewHud* hud)
+{
+    if(!m_hudRoot) return;
+    const int hudWidth = m_view.width;
+    const int hudHeight = m_view.height;
     ApplyHudProjection(hudWidth, hudHeight);
-    auto* hud = view->hudImpl();
     if(!hud)
     {
         m_textCache->Release(TextCache::Hud);
@@ -35,75 +62,52 @@ void MapRenderer::MatchHud()
         {
             m_compileNeeded = true;
         }
+        m_appliedHudChildren.clear();
         m_appliedHudRevision = 0;
         return;
     }
-    hud->Init();
     const auto revision = hud->Revision();
     if(!m_hudTextDirty && revision == m_appliedHudRevision && hudWidth == m_appliedHudWidth && hudHeight == m_appliedHudHeight)
     {
-        bool childChanged = false;
-        for(auto* child : hud->Children())
+        if(!hud->IsVisible()) return;
+        const auto changed = [this](const auto& self, IHudNode* child) -> bool
         {
             if(auto* plot = dynamic_cast<CPlotNodeBase*>(child))
             {
-                plot->Init();
-                const auto childRevision = plot->Revision();
-                auto applied = m_appliedPlotRevision.find(plot);
-                if(applied == m_appliedPlotRevision.end() || applied->second != childRevision)
-                {
-                    childChanged = true;
-                    break;
-                }
+                const auto applied = m_appliedHudChildren.find(plot);
+                if(applied == m_appliedHudChildren.end() || applied->second != plot->Revision()) return true;
             }
+            if(!child || !child->IsVisible()) return false;
             if(auto* layout = dynamic_cast<CHudLayoutImpl*>(child))
             {
                 for(auto* nested : layout->Children())
                 {
-                    if(auto* plot = dynamic_cast<CPlotNodeBase*>(nested))
-                    {
-                        plot->Init();
-                        const auto nestedRevision = plot->Revision();
-                        auto applied = m_appliedPlotRevision.find(plot);
-                        if(applied == m_appliedPlotRevision.end() || applied->second != nestedRevision)
-                        {
-                            childChanged = true;
-                            break;
-                        }
-                    }
+                    if(self(self, nested)) return true;
                 }
             }
-            if(childChanged)
-            {
-                break;
-            }
-        }
-        if(!childChanged)
-        {
-            return;
-        }
+            return false;
+        };
+        const auto children = hud->Children();
+        if(std::none_of(children.begin(), children.end(), [&](auto* node) { return changed(changed, node); })) return;
     }
-    RebuildHud(hudWidth, hudHeight);
+    RebuildHud(hud, hudWidth, hudHeight);
     m_hudTextDirty = false;
     m_appliedHudRevision = revision;
     m_appliedHudWidth = hudWidth;
     m_appliedHudHeight = hudHeight;
 }
 
-void MapRenderer::RebuildHud(int width, int height)
+void HudRenderer::RebuildHud(CViewHud* hud, int width, int height)
 {
-    if(!m_hudRoot || !m_scene || !m_scene->mainQtWindow() || !m_scene->mainQtWindow()->mainView())
-    {
-        return;
-    }
+    m_images.Clear();
+    m_appliedHudChildren.clear();
     m_hudRoot->children.clear();
     m_textCache->Release(TextCache::Hud);
     if(m_labelRoot)
     {
         m_hudRoot->addChild(m_labelRoot);
     }
-    auto* hud = m_scene->mainQtWindow()->mainView()->hudImpl();
-    if(!hud || !hud->IsVisible())
+    if(!hud->IsVisible())
     {
         m_compileNeeded = true;
         return;
@@ -135,15 +139,14 @@ void MapRenderer::RebuildHud(int width, int height)
         m_textCache->Add(parent, text, fontSize, color, 0.15f, box.x + 4.0f, box.y + 4.0f, 0.1f, TextCache::Hud);
     };
 
-    auto addImage = [](vsg::Group* parent, const HudScreenBox& box, const std::string& path)
+    auto addImage = [this](vsg::Group* parent, const HudScreenBox& box, const std::string& path)
     {
         if(!parent || path.empty())
         {
             return;
         }
-        const QString file = ResourcePaths::Resolve(path, ResourcePaths::Search::Data);
-        QImage image;
-        if(!image.load(file))
+        const auto image = m_images.Read(path);
+        if(image.isNull())
         {
             return;
         }
@@ -167,15 +170,14 @@ void MapRenderer::RebuildHud(int width, int height)
     std::function<void(IHudNode*, const HudScreenBox&)> addNode;
     addNode = [&](IHudNode* node, const HudScreenBox& box)
     {
-        if(!node || !node->IsVisible())
-        {
-            return;
-        }
+        if(!node) return;
+        // Hidden nodes still participate in revision matching so showing them
+        // invalidates the layout, without rebuilding while they stay hidden.
         if(auto* plot = dynamic_cast<CPlotNodeBase*>(node))
         {
-            plot->Init();
-            m_appliedPlotRevision[plot] = plot->Revision();
+            m_appliedHudChildren[plot] = plot->Revision();
         }
+        if(!node->IsVisible()) return;
         if(auto* text = dynamic_cast<CHudTextImpl*>(node))
         {
             addText(m_hudRoot, box, text->Text(), text->FontSize(), text->Color());
@@ -211,16 +213,15 @@ void MapRenderer::RebuildHud(int width, int height)
     m_compileNeeded = true;
 }
 
-bool MapRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& hudY) const
+bool HudRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& hudY) const
 {
-    if(!m_camera || !m_camera->projectionMatrix || !m_camera->viewMatrix || !m_window)
+    if(!m_view.camera || !m_view.camera->projectionMatrix || !m_view.camera->viewMatrix)
     {
         return false;
     }
-    const auto extent = m_window->extent2D();
-    const double width = std::max(1u, extent.width);
-    const double height = std::max(1u, extent.height);
-    const auto clip = m_camera->projectionMatrix->transform() * m_camera->viewMatrix->transform() *
+    const double width = std::max(1, m_view.width);
+    const double height = std::max(1, m_view.height);
+    const auto clip = m_view.camera->projectionMatrix->transform() * m_view.camera->viewMatrix->transform() *
                       vsg::dvec4(ecef.x, ecef.y, ecef.z, 1.0);
     if(clip.w <= 1.0e-6)
     {
@@ -231,7 +232,7 @@ bool MapRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& h
     {
         return false;
     }
-    if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
+    if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
     {
         const auto eye = lookAt->eye;
         const auto hit = GeoMath::IntersectEllipsoid(eye, ecef - eye);
@@ -247,7 +248,7 @@ bool MapRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& h
     return true;
 }
 
-void MapRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels) const
+void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels) const
 {
     if(!node || !node->IsVisible())
     {
@@ -274,10 +275,10 @@ void MapRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
                               std::max(12, satellite->FontSize())});
         }
     }
-    for(auto* child : SceneTree::Children(node)) CollectScreenLabels(child, labels);
+    for(auto* child : SceneTree::ChildrenView(node)) CollectScreenLabels(child, labels);
 }
 
-void MapRenderer::MatchScreenLabels()
+void HudRenderer::MatchScreenLabels(ISceneNode* root, const SkyRenderer& sky, double mjd)
 {
     if(!m_hudRoot || !m_labelRoot)
     {
@@ -289,47 +290,10 @@ void MapRenderer::MatchScreenLabels()
         m_hudRoot->addChild(m_labelRoot);
         m_compileNeeded = true;
     }
-    if(!m_scene || !m_scene->mapImpl())
-    {
-        return;
-    }
+    if(!root) return;
     std::vector<ScreenLabel> labels;
-    if(m_scene->userRoot())
-    {
-        CollectScreenLabels(m_scene->userRoot(), labels);
-    }
-    else
-    {
-        CollectScreenLabels(m_scene->mapImpl(), labels);
-    }
-    if(m_appliedSkyVisible && m_appliedSkyNames && m_camera && m_deepSkyVisibility > 0.05f)
-    {
-        if(auto lookAt = m_camera->viewMatrix.cast<vsg::LookAt>())
-        {
-            const double mjd = m_skySnapshot.mjd;
-            Math::CMatrix custom;
-            if(auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv()))
-            {
-                if(auto* background = env->BackgroundImpl())
-                {
-                    custom = background->BackgroundMatrix();
-                }
-            }
-            const auto rotation = SkyRotationMatrix(mjd, custom);
-            const auto& hips = m_starCatalog.HipPositions();
-            for(const auto& starName : m_starCatalog.Names())
-            {
-                auto found = hips.find(starName.hip);
-                if(found == hips.end() || starName.name.empty())
-                {
-                    continue;
-                }
-                const auto dir = RotateJ2000(found->second, rotation);
-                labels.push_back({lookAt->eye + vsg::normalize(dir) * 1.0e7, starName.name,
-                                  SceneColor(0.85f, 0.9f, 1.0f, 1.0f), 14});
-            }
-        }
-    }
+    CollectScreenLabels(root, labels);
+    sky.CollectStarLabels(labels, mjd);
     std::string signature;
     for(const auto& label : labels)
     {

@@ -97,7 +97,11 @@ void QtViewPort::BeginCapture()
 {
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_state.capturing = true;
+        if(!m_state.capturing)
+        {
+            m_state.capturing = true;
+            ++m_state.captureRevision;
+        }
     }
     RequestRender();
 }
@@ -106,12 +110,16 @@ void QtViewPort::EndCapture()
 {
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_state.capturing = false;
+        if(m_state.capturing)
+        {
+            m_state.capturing = false;
+            ++m_state.captureRevision;
+        }
     }
     RequestRender();
 }
 
-void QtViewPort::DeliverCaptureImage(int width, int height, const unsigned char* rgba, int size)
+void QtViewPort::DeliverCaptureImage(std::uint64_t revision, int width, int height, const unsigned char* rgba, int size)
 {
     if(!rgba || width <= 0 || height <= 0 || width > 65535 || height > 65535)
     {
@@ -128,8 +136,13 @@ void QtViewPort::DeliverCaptureImage(int width, int height, const unsigned char*
     data.unDataSize = static_cast<unsigned int>(size);
     data.pRGBAData = new unsigned char[static_cast<size_t>(size)];
     memcpy(data.pRGBAData, rgba, static_cast<size_t>(size));
-    m_observers.Notify([&data](IViewPortMessageObserver* observer)
+    m_observers.Notify([this, revision, &data](IViewPortMessageObserver* observer)
     {
+        {
+            std::lock_guard<std::mutex> lock(m_stateMutex);
+            if(!m_state.capturing || m_state.captureRevision != revision) return;
+        }
+        // No business lock spans callbacks: observers may EndCapture here.
         observer->CaptureImage(&data);
     });
 }

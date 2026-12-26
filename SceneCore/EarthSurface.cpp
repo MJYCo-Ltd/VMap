@@ -35,6 +35,7 @@
 #include <unordered_set>
 #include <vsg/state/ShaderStage.h>
 #include <vsgCs/RuntimeEnvironment.h>
+#include "SceneRuntime.h"
 #include <vsgCs/vsgResourcePreparer.h>
 
 namespace
@@ -328,7 +329,7 @@ void PrepareEarthTileResources(const vsg::ref_ptr<vsgCs::RuntimeEnvironment>& en
 
 void PrepareEarthSurfaceShaders()
 {
-    const auto environment = vsgCs::RuntimeEnvironment::get();
+    const auto environment = SceneRuntime::Current().Environment();
     if(!environment || !environment->genv || !environment->genv->shaderFactory) return;
     auto shader = environment->genv->shaderFactory->getShaderSet(vsgCs::TILESET,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
