@@ -444,12 +444,16 @@ void VisibilityRenderer::MatchFlatRegions(ISceneNode* root)
     {
         return;
     }
+    const auto revision = SceneTree::RenderMatchIndex::Revision(SceneTree::MatchKind::Flat);
+    if(m_flatRevision == revision && m_flatReady) return;
+    m_flatRevision = revision;
+    m_flatReady = true;
     std::string signature;
     std::vector<FlatArea> holes;
     std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* node)
     {
-        if(!node || !m_plots.LocalVisible(node) || !visited.insert(node).second)
+        if(!node || !SceneTree::RenderMatchIndex::Contains(node, SceneTree::MatchKind::Flat) || !m_plots.LocalVisible(node) || !visited.insert(node).second)
         {
             return;
         }
@@ -462,14 +466,15 @@ void VisibilityRenderer::MatchFlatRegions(ISceneNode* root)
                     for(const auto& item : flat->Holes())
                     {
                         holes.push_back(item.second);
-                        signature += std::to_string(item.first) + ":" +
-                                     std::to_string(item.second.stLeftUp.dX) + "," +
-                                     std::to_string(item.second.stLeftUp.dY) + ";";
+                        for(const auto& corner : {item.second.stLeftUp, item.second.stRightUp,
+                                                  item.second.stRightDown, item.second.stLeftDown})
+                            for(const double coordinate : {corner.dX, corner.dY, corner.dZ})
+                                signature.append(reinterpret_cast<const char*>(&coordinate), sizeof(coordinate));
                     }
                 }
             }
         }
-        for(auto* child : SceneTree::ChildrenView(node)) collect(child);
+        for(auto* child : SceneTree::RenderMatchIndex::Children(node, SceneTree::MatchKind::Flat)) collect(child);
     };
     collect(root);
     if(signature == m_appliedFlatSignature)

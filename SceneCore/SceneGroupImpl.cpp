@@ -36,6 +36,7 @@ std::vector<ISceneNode*> CSceneGroupImpl::Children() const
 
 void CSceneGroupImpl::ShowTopChanged()
 {
+    if(auto* scene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph)) scene->PlotChanges().Publish(static_cast<ISceneNode*>(this));
     QtSceneGraph::RequestRender(m_pSceneGraph);
 }
 
@@ -46,5 +47,6 @@ CCommonNodeImpl::CCommonNodeImpl(ISceneGraph* scene):
 
 void CCommonNodeImpl::ShowTopChanged()
 {
+    if(auto* scene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph)) scene->PlotChanges().Publish(static_cast<ISceneNode*>(this));
     QtSceneGraph::RequestRender(m_pSceneGraph);
 }

@@ -2,6 +2,7 @@
 #define VMAP_MAPRENDERER_TEXT_H
 
 #include "MapRendererInternal.h"
+#include "MatchMetrics.h"
 
 // Only the worker touches fonts and QPainter. Cache entries and VSG objects belong
 // to the rendering thread; publishing a completed image does not retain any node.
@@ -31,6 +32,9 @@ public:
 
     void Release(Consumer consumer)
     {
+        if((m_consumers & consumer) == 0) return;
+        m_consumers &= ~consumer;
+        m_trimNeeded = true;
         for(auto& [key, entry] : m_entries)
         {
             entry.consumers &= ~consumer;
@@ -39,6 +43,7 @@ public:
 
     int Poll()
     {
+        if(!m_completed.exchange(false, std::memory_order_acq_rel)) return 0;
         int changed = 0;
         for(auto& [key, entry] : m_entries)
         {
@@ -47,17 +52,18 @@ public:
                 entry.observed = true;
                 entry.bytes = entry.job->image.sizeInBytes();
                 changed |= entry.consumers;
+                m_trimNeeded = true;
             }
         }
         return changed;
     }
 
-    void Add(vsg::Group* parent, const std::string& text, int fontSize, const SceneColor& color,
+    bool Add(vsg::Group* parent, const std::string& text, int fontSize, const SceneColor& color,
              float outline, float x, float y, float z, Consumer consumer)
     {
         if(!parent || text.empty())
         {
-            return;
+            return false;
         }
         const int size = std::max(12, fontSize);
         const QRgb rgba = TextColor(color);
@@ -87,10 +93,11 @@ public:
         }
         auto& entry = found->second;
         entry.consumers |= consumer;
+        m_consumers |= consumer;
         entry.used = ++m_clock;
         if(!entry.observed || (entry.job->image.isNull() && !entry.texture))
         {
-            return;
+            return false;
         }
         if(!entry.texture)
         {
@@ -98,6 +105,13 @@ public:
             entry.height = entry.job->image.height();
             entry.texture = MapRendererDetail::CreateRgbaTexture(entry.job->image);
             entry.job->image = {};
+        }
+        // Label instances place this immutable local quad with a transform.
+        // Idle quads share their texture entry's existing eviction budget.
+        if(consumer == Labels && entry.labelQuad)
+        {
+            parent->addChild(entry.labelQuad);
+            return false;
         }
         auto builder = vsg::Builder::create();
         vsg::StateInfo state;
@@ -112,12 +126,18 @@ public:
         geom.color = vsg::vec4(1.0f, 1.0f, 1.0f, 1.0f);
         if(auto quad = builder->createQuad(geom, state))
         {
+            if(consumer == Labels && MatchMetrics::Enabled()) ++MatchMetrics::counters.labels;
+            if(consumer == Labels) entry.labelQuad = quad;
             parent->addChild(quad);
+            return true;
         }
+        return false;
     }
 
     void Trim()
     {
+        if(!m_trimNeeded) return;
+        m_trimNeeded = false;
         // Visible consumers own their textures, even when a large scene exceeds
         // the reuse budget. Only idle entries count against this bounded cache.
         std::size_t idleCount = 0;
@@ -178,6 +198,7 @@ private:
     {
         std::shared_ptr<Job> job;
         vsg::ref_ptr<vsg::Data> texture;
+        vsg::ref_ptr<vsg::Node> labelQuad;
         std::uint64_t used{};
         qsizetype bytes{};
         int width{};
@@ -262,12 +283,16 @@ private:
             {
                 job->image = Rasterize(*job);
                 job->done.store(true, std::memory_order_release);
+                m_completed.store(true, std::memory_order_release);
             }
         }
     }
 
     std::unordered_map<std::string, Entry> m_entries;
     std::uint64_t m_clock{};
+    int m_consumers{};
+    bool m_trimNeeded{false};
+    std::atomic_bool m_completed{false};
     std::mutex m_mutex;
     std::condition_variable m_wake;
     std::deque<std::weak_ptr<Job>> m_queue;

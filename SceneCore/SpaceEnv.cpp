@@ -268,6 +268,7 @@ void CSpaceEnvImpl::UpdateSkyAtTime(double useMjd)
 
 void CSpaceEnvImpl::RequestRender()
 {
+    if(auto* scene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph)) scene->PlotChanges().Publish(static_cast<ISceneNode*>(this));
     QtSceneGraph::RequestRender(m_pSceneGraph);
 }
 

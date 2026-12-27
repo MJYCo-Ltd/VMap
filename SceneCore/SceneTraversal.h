@@ -8,6 +8,7 @@
 #include "SatelliteNodes.h"
 #include "SpaceEnv.h"
 #include "RenderTopology.h"
+#include "RenderMatchIndex.h"
 #include <unordered_set>
 namespace SceneTree
 {

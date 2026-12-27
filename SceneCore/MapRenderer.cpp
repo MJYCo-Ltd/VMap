@@ -120,6 +120,7 @@ void MapRenderer::Match(const RenderFrameState& frame)
     m_view.satellites.clear();
     RefreshRenderNodes();
     SceneTree::RenderReadScope readScope(m_topology);
+    SceneTree::RenderMatchIndex::Scope matchScope(m_matchIndex);
     m_models.BeginFrame();
     m_frameMonotonicSeconds = FlashTiming::MonotonicSeconds();
     m_atmosphereEnabled = false;
@@ -141,8 +142,33 @@ void MapRenderer::Match(const RenderFrameState& frame)
     if(frame.hasView) MatchView(map, frame.view);
     ISceneNode* root = m_scene ? static_cast<ISceneNode*>(m_scene->userRoot()) : nullptr;
     if(!root && m_scene) root = m_scene->mapImpl();
-    m_plots.Match(root, m_frameMonotonicSeconds, m_topology,
-        m_plotChanges ? m_plotChanges->Take() : std::unordered_set<const void*>{});
+    const auto changes = m_plotChanges ? m_plotChanges->Take() : std::unordered_set<const void*>{};
+    m_hud.InvalidateLabelHosts(changes);
+    m_matchIndex.Update(m_topology, changes, [](ISceneNode* node)
+    {
+        using Kind = SceneTree::MatchKind;
+        unsigned flags = 0;
+        const auto include = [&](Kind kind) { flags |= SceneTree::RenderMatchIndex::Bit(kind); };
+        if(dynamic_cast<CVisualGroupImpl*>(node)) include(Kind::Visual);
+        if(dynamic_cast<CCameraGroupImpl*>(node)) include(Kind::Clip);
+        if(dynamic_cast<CLabelImpl*>(node) || dynamic_cast<CSatelliteImpl*>(node)) include(Kind::Labels);
+        if(auto* common = node->AsCommonSceneNode())
+        {
+            if(common->IsAlwasOnTop()) include(Kind::OnTop);
+            if(auto* abilities = NodeAbilityStore::Of(common))
+            {
+                if(abilities->Flat()) include(Kind::Flat);
+                if(abilities->Flash()) include(Kind::Ability);
+            }
+        }
+        return flags;
+    }, [](ISceneNode* node) -> const void*
+    {
+        if(auto* plot = dynamic_cast<CPlotNodeBase*>(node)) return plot;
+        return node;
+    });
+    for(auto* node : m_dynamicMatchNodes) m_matchIndex.Invalidate(node);
+    m_plots.Match(root, m_frameMonotonicSeconds, m_topology, changes);
     m_visibility.MatchFlatRegions(root);
     const bool visible = root && m_plots.LocalVisible(root) &&
         (!frame.hasMap || m_plots.LocalVisible(m_scene->mapImpl()));
@@ -164,9 +190,9 @@ void MapRenderer::Match(const RenderFrameState& frame)
         m_atmosphereEnabled = mapVisible && map.atmosphere;
     }
     if(m_sky.Match(background, m_sunVisible, m_skySnapshot, m_models.Resources())) UpdateViewDependent(0.0);
+    if(root) m_visibility.MatchAbilities(root, m_frameMonotonicSeconds);
     if(root) m_visibility.MatchAlwaysOnTop(root, false);
     m_visibility.SyncAlwaysOnTopOverlay(root, *m_sceneRoot);
-    if(root) m_visibility.MatchAbilities(root, m_frameMonotonicSeconds);
     auto* view = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->mainView() : nullptr;
     m_hud.Match(view ? view->hudImpl() : nullptr, m_models.Resources());
     m_models.EndFrame();
@@ -186,8 +212,11 @@ void MapRenderer::RefreshRenderNodes()
     m_renderNodesChanged = true;
     std::vector<RenderNodeRegistry::Source> sources;
     sources.reserve(m_topology.Entries().size());
+    m_dynamicMatchNodes.clear();
     for(const auto& [node, entry] : m_topology.Entries())
     {
+        if(dynamic_cast<CSatelliteImpl*>(node) || dynamic_cast<CFlashGroupImpl*>(node))
+            m_dynamicMatchNodes.push_back(node);
         if(entry.internal)
         {
             auto* plot = dynamic_cast<CPlotNodeBase*>(node);
@@ -272,6 +301,7 @@ bool MapRenderer::TrackCenter(ISceneNode* node, vsg::dvec3& center) const
 bool MapRenderer::ConstrainCamera()
 {
     SceneTree::RenderReadScope readScope(m_topology);
+    SceneTree::RenderMatchIndex::Scope matchScope(m_matchIndex);
     auto* userRoot = m_scene ? m_scene->userRoot() : nullptr;
     const bool constrained = m_camera.ConstrainCamera(userRoot, m_viewer.get(), m_defaultEarthVisible, m_frameMonotonicSeconds);
     if(!m_view.camera || !m_view.camera->viewMatrix) return constrained;
@@ -295,6 +325,7 @@ void MapRenderer::UpdateViewDependent(double distance)
 void MapRenderer::CaptureVisualDepths()
 {
     SceneTree::RenderReadScope readScope(m_topology);
+    SceneTree::RenderMatchIndex::Scope matchScope(m_matchIndex);
     if(!m_scene) return;
     ISceneNode* root = m_scene->userRoot() ? static_cast<ISceneNode*>(m_scene->userRoot()) : m_scene->mapImpl();
     auto* world = m_world.root();

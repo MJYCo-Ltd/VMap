@@ -31,7 +31,7 @@ public:
     ISceneFlashGroup* AsSceneFlashGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void FlashStatusChanged() override { RequestGroupRender(); }
@@ -46,7 +46,7 @@ public:
     ISceneScaleGroup* AsSceneScaleGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void ScalChanged() override { RequestGroupRender(); }
@@ -62,7 +62,7 @@ public:
     ISceneLodGroup* AsSceneLodGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void ChangeTypeChanged() override { RequestGroupRender(); }
@@ -86,7 +86,7 @@ public:
     }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void RenderIndexChanged() { RequestGroupRender(); }
@@ -102,7 +102,7 @@ public:
     ISceneAttitudeGroup* AsSceneAttitudeGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void PosChanged() override { RequestGroupRender(); }
@@ -118,7 +118,7 @@ public:
     ISceneScreenGroup* AsSceneScreenGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void AvoidChanged() override { RequestGroupRender(); }
@@ -131,7 +131,7 @@ public:
     ISceneVisualGroup* AsSceneVisualGroup() override { return this; }
     VMAP_GROUP_STUBS
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestGroupRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestGroupRender(); }
     void ParameterChanged() override { RequestGroupRender(); }

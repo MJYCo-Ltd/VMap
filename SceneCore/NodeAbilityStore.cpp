@@ -131,6 +131,9 @@ INodeAbility* NodeAbilityStore::GetOrCreate(ABILITY_TYPE type)
     {
         BindAbility(one.second.get(), nullptr);
     }
+    // Binding precedes insertion; publish after the store is observable.
+    if(result && missing)
+        if(auto* internal = dynamic_cast<IOsgSceneNode*>(m_owner)) internal->AbilityChanged();
     return result;
 }
 

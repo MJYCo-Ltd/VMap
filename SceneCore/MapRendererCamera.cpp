@@ -325,6 +325,7 @@ bool CameraController::TrackCenter(ISceneNode* node, vsg::dvec3& center) const
 void CameraController::MatchCameraClip(ISceneNode* node, double& nearest, double& farthest)
 {
     struct MatchCameraClipVisit;
+    if(!SceneTree::RenderMatchIndex::Contains(node, SceneTree::MatchKind::Clip)) return;
     SceneTree::Visit<MatchCameraClipVisit> visit(node);
     if(!visit) return;
     if(!node || !m_view.camera)
@@ -362,5 +363,5 @@ void CameraController::MatchCameraClip(ISceneNode* node, double& nearest, double
             }
         }
     }
-    for(auto* child : SceneTree::ChildrenView(node)) MatchCameraClip(child, nearest, farthest);
+    for(auto* child : SceneTree::RenderMatchIndex::Children(node, SceneTree::MatchKind::Clip)) MatchCameraClip(child, nearest, farthest);
 }

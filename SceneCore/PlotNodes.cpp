@@ -160,17 +160,24 @@ CLabelImpl::CLabelImpl(ISceneGraph* scene):
 
 bool CLabelImpl::SetAttachNode(ISceneNode* node)
 {
-    if(node == nullptr || node == this)
+    if(!node || node == this || node->GetBoundSceneGraph() != GetBoundSceneGraph())
     {
         return false;
     }
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        if(m_attachNode == node)
+        // Collection takes this edge lock before reading attachment properties.
+        // Publish the pointer and its weak identity together before it can retire.
+        std::lock_guard edges(SceneTree::edgeMutex);
+        auto* internal = dynamic_cast<IOsgSceneNode*>(node);
+        const auto lifetime = internal ? internal->GetLifetime() : std::weak_ptr<void>{};
+        if(lifetime.expired()) return false;
+        std::lock_guard lock(m_propertyMutex);
+        if(m_pAttachNode == node && !m_attachLifetime.expired())
         {
             return true;
         }
-        m_attachNode = node;
+        m_pAttachNode = node;
+        m_attachLifetime = lifetime;
     }
     Touch();
     return true;
@@ -179,26 +186,21 @@ bool CLabelImpl::SetAttachNode(ISceneNode* node)
 bool CLabelImpl::DisAttachNode(ISceneNode* node)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        if(m_attachNode != node)
+        std::lock_guard lock(m_propertyMutex);
+        if(m_pAttachNode != node)
         {
             return false;
         }
-        m_attachNode = nullptr;
+        m_pAttachNode = nullptr;
+        m_attachLifetime.reset();
     }
     Touch();
     return true;
 }
 
-ISceneNode* CLabelImpl::AttachNode() const
+ScenePos CLabelImpl::DrawPos(ISceneNode* host) const
 {
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_attachNode;
-}
-
-ScenePos CLabelImpl::DrawPos() const
-{
-    if(auto* host = AttachNode())
+    if(host)
     {
         if(auto* point = dynamic_cast<CPointImpl*>(host); point && point->GetCount() > 0)
         {

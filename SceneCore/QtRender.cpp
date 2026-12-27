@@ -11,6 +11,7 @@
 #include "EarthSurface.h"
 #include "TerrainShaderPrepare.h"
 #include "GeoMath.h"
+#include "MatchMetrics.h"
 
 #include <vsg/all.h>
 #include <vsg/ui/ApplicationEvent.h>
@@ -381,6 +382,7 @@ bool QtRender::SetupViewer()
     }
     m_mapRenderer->UpdateViewDependent(m_manipulator ? m_manipulator->Distance() : 0.0);
     m_mapRenderer->PrepareLightingCompile();
+    if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
     m_viewer->compile();
     m_mapRenderer->TakeCompileRequest();
     m_mapRenderer->UpdateLightingView(m_manipulator ? m_manipulator->Distance() : 0.0, m_hdrPass && m_hdrPass->Active());
@@ -388,6 +390,7 @@ bool QtRender::SetupViewer()
     if(m_mapRenderer->TakeCompileRequest() || hdrNeedsCompile)
     {
         m_mapRenderer->PrepareLightingCompile();
+        if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
         m_viewer->compile();
     }
     PublishCameraSnapshot();
@@ -659,6 +662,7 @@ void QtRender::SyncSurfaceSize(bool resizeWindow)
     {
         std::shared_lock gate(SceneRuntime::DeviceGate());
         m_mapRenderer->PrepareLightingCompile();
+        if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
         m_viewer->compile();
     }
     if(m_surfaceWidth != width || m_surfaceHeight != height)
@@ -843,11 +847,14 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         if(!static_cast<QtViewer&>(*m_viewer).acquirePending()) m_stop.store(true);
         return;
     }
+    MatchMetrics::Frame bench(m_viewer->getFrameStamp()->frameCount);
     UpdateRender();
     std::shared_lock gate(SceneRuntime::DeviceGate());
     if(m_mapRenderer)
     {
+        const auto start = MatchMetrics::Enabled() ? MatchMetrics::Clock::now() : MatchMetrics::Clock::time_point{};
         MatchFrame();
+        if(MatchMetrics::Enabled()) bench.matchUs = MatchMetrics::Microseconds(start);
     }
     if(m_mapRenderer && m_mapRenderer->TakeWorldInitRequest())
     {
@@ -855,6 +862,7 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         {
             InitializeWorld(*world, m_viewer);
             m_mapRenderer->PrepareLightingCompile();
+            if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
             m_viewer->compile();
         }
     }
@@ -869,7 +877,9 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
     }
     if(m_mapRenderer)
     {
+        const auto start = MatchMetrics::Enabled() ? MatchMetrics::Clock::now() : MatchMetrics::Clock::time_point{};
         const bool cameraConstrained = m_mapRenderer->ConstrainCamera();
+        if(MatchMetrics::Enabled()) bench.constrainUs = MatchMetrics::Microseconds(start);
         if(m_manipulator)
         {
             m_manipulator->SyncCameraCache(cameraConstrained,m_mapRenderer->cameraTerrainAdjusted());
@@ -879,6 +889,7 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
     if(m_mapRenderer && m_mapRenderer->TakeCompileRequest())
     {
         m_mapRenderer->PrepareLightingCompile();
+        if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
         m_viewer->compile();
     }
     SceneRuntime::Current().Update();
@@ -887,12 +898,15 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
     if(m_hdrPass && m_mapRenderer && m_hdrPass->Update(*m_mapRenderer, &m_gpuFrames))
     {
         m_mapRenderer->PrepareLightingCompile();
+        if(MatchMetrics::Enabled()) ++MatchMetrics::counters.compiles;
         m_viewer->compile();
     }
     PublishCameraSnapshot();
     m_gpuFrames.Submit(*m_viewer);
+    bench.Submitted();
     m_viewer->present();
     gate.unlock();
+    bench.Report();
     if(m_testSceneDiagnostics) qInfo("VMap scene presented: %llu", static_cast<unsigned long long>(m_viewer->getFrameStamp()->frameCount));
     if(presentation)
     {

@@ -68,9 +68,6 @@
 
 namespace MapRendererDetail
 {
-// VSG's native shadow View uses mask 1. Normal rendering retains MASK_ALL.
-inline constexpr vsg::Mask kSunShadowMask = 0x1;
-inline constexpr vsg::Mask kColorOnlyMask = ~kSunShadowMask;
 using MapModelState::kModelLoaded;
 using MapModelState::kModelReflections;
 using MapModelState::kModelFlags;
@@ -88,6 +85,7 @@ vsg::ref_ptr<vsg::PbrMaterialValue> MakePbrMaterial(const SceneColor& color, flo
 void ApplyPbrMaterial(vsg::Node* node, const SceneColor& color, float metallic, float roughness, bool emissive);
 
 void ApplyPlotTint(vsg::Node* node, const SceneColor& color, float metallic, float roughness, bool emissive, bool& compileNeeded);
+bool RestorePlotTint(vsg::Node* node);
 
 vsg::ref_ptr<vsg::Node> CreateTexturedEllipsoid(double equator, double polar, vsg::ref_ptr<vsg::Data> texture, const SceneColor& color);
 vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor);

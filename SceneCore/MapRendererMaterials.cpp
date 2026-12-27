@@ -124,6 +124,19 @@ vsg::ref_ptr<vsg::PbrMaterialValue> MakePbrMaterial(const SceneColor& color, flo
     return material;
 }
 
+namespace
+{
+constexpr const char* kPlotTintOriginal = "vmapPlotTintOriginalData";
+constexpr const char* kPlotTintMaterial = "vmapPlotTintMaterial";
+class PlotTintData : public vsg::Inherit<vsg::Object, PlotTintData>
+{
+public:
+    vsg::ref_ptr<vsg::Data> original;
+    const vsg::Data* applied{};
+};
+
+}
+
 void ReplaceDescriptorMaterial(vsg::DescriptorSet* descriptorSet, const vsg::ref_ptr<vsg::PbrMaterialValue>& material)
 {
     if(!descriptorSet || !material)
@@ -213,8 +226,19 @@ bool RecolorBufferInfos(vsg::BufferInfoList& arrays, const vsg::vec4& color)
         {
             continue;
         }
+        auto* saved = info->getObject<PlotTintData>(kPlotTintOriginal);
+        if(!saved)
+        {
+            auto created = PlotTintData::create();
+            info->setObject(kPlotTintOriginal, created);
+            saved = created;
+        }
+        if(info->data.get() != saved->applied) saved->original = info->data;
+        // Check ownership before taking a temporary ref. The original array is
+        // retained on first tint; our isolated dynamic array is reused afterward.
+        const bool copy = colors->referenceCount() > 1 || colors->properties.dataVariance < vsg::DYNAMIC_DATA;
         vsg::ref_ptr<vsg::vec4Array> target(colors);
-        if(colors->referenceCount() > 1 || colors->properties.dataVariance < vsg::DYNAMIC_DATA)
+        if(copy)
         {
             target = vsg::vec4Array::create(colors->size());
             target->properties = colors->properties;
@@ -222,6 +246,7 @@ bool RecolorBufferInfos(vsg::BufferInfoList& arrays, const vsg::vec4& color)
             info->data = target;
             replaced = true;
         }
+        saved->applied = info->data.get();
         bool changed = replaced;
         for(std::size_t i = 0; i < target->size(); ++i)
         {
@@ -253,7 +278,56 @@ public:
 
     void apply(vsg::StateGroup& group) override
     {
-        ReplaceGroupMaterial(group, m_material);
+        auto* original = group.getObject<ModelSupport::OriginalCommands>(RenderMetadata::ModelOriginalMaterial);
+        if(!original)
+        {
+            auto saved = ModelSupport::OriginalCommands::create();
+            saved->commands = group.stateCommands;
+            group.setObject(RenderMetadata::ModelOriginalMaterial, saved);
+            original = saved;
+        }
+        auto* applied = group.getObject<vsg::PbrMaterialValue>(kPlotTintMaterial);
+        if(!applied || m_material->compare(*applied) != 0 || group.stateCommands != original->tinted)
+        {
+            // Reuse the model material isolation and restoration contract. White
+            // tint clones only material descriptors; replace those new values
+            // with the existing plot material before they are ever compiled.
+            for(std::size_t i = 0; i < group.stateCommands.size() && i < original->commands.size(); ++i)
+            {
+                const auto& source = original->commands[i];
+                if(auto* bind = source ? source->cast<vsg::BindDescriptorSet>() : nullptr)
+                {
+                    auto set = ModelSupport::TintedSet(bind->descriptorSet, vsg::vec4(1.0f, 1.0f, 1.0f, 1.0f), false);
+                    if(set != bind->descriptorSet)
+                    {
+                        ReplaceDescriptorMaterial(set, m_material);
+                        auto replacement = vsg::BindDescriptorSet::create(*bind);
+                        replacement->descriptorSet = set;
+                        group.stateCommands[i] = replacement;
+                        m_compileNeeded = true;
+                    }
+                }
+                else if(auto* binds = source ? source->cast<vsg::BindDescriptorSets>() : nullptr)
+                {
+                    auto sets = binds->descriptorSets;
+                    for(auto& set : sets)
+                    {
+                        auto isolated = ModelSupport::TintedSet(set, vsg::vec4(1.0f, 1.0f, 1.0f, 1.0f), false);
+                        if(isolated != set) ReplaceDescriptorMaterial(isolated, m_material);
+                        set = isolated;
+                    }
+                    if(sets != binds->descriptorSets)
+                    {
+                        auto replacement = vsg::BindDescriptorSets::create(*binds);
+                        replacement->descriptorSets = std::move(sets);
+                        group.stateCommands[i] = replacement;
+                        m_compileNeeded = true;
+                    }
+                }
+            }
+            original->tinted = group.stateCommands;
+            group.setObject(kPlotTintMaterial, m_material);
+        }
         group.traverse(*this);
     }
 
@@ -306,6 +380,52 @@ private:
     bool& m_compileNeeded;
 };
 
+bool RestorePlotTint(vsg::Node* root)
+{
+    if(!root) return false;
+    struct Restore : vsg::Visitor
+    {
+        bool changed{};
+        void Buffers(vsg::BufferInfoList& buffers)
+        {
+            for(auto& info : buffers)
+                if(info)
+                    if(auto* saved = info->getObject<PlotTintData>(kPlotTintOriginal))
+                    {
+                        // Restore only our override, never a later replacement
+                        // made by another owner of the buffer binding.
+                        if(info->data.get() == saved->applied && info->data != saved->original)
+                        {
+                            info->data = saved->original;
+                            // Data identities have independent modification counters.
+                            // Do not mistake the restored array for the last uploaded tint.
+                            info->copiedModifiedCounts.clear();
+                            info->data->dirty();
+                            changed = true;
+                        }
+                        info->removeObject(kPlotTintOriginal);
+                    }
+        }
+        void apply(vsg::StateGroup& group) override
+        {
+            group.removeObject(kPlotTintMaterial);
+            group.traverse(*this);
+        }
+        void apply(vsg::VertexIndexDraw& draw) override { Buffers(draw.arrays); }
+        void apply(vsg::VertexDraw& draw) override { Buffers(draw.arrays); }
+        void apply(vsg::Geometry& geometry) override { Buffers(geometry.arrays); }
+        void apply(vsg::BindVertexBuffers& bind) override { Buffers(bind.arrays); }
+        void apply(vsg::Node& node) override
+        {
+            if(!ModelSupport::IsInstance(node)) node.traverse(*this);
+        }
+    } restore;
+    // Descriptor bindings (including model instances) have one restore owner.
+    // The second walk only restores ordinary plot vertex arrays.
+    restore.changed = ModelSupport::Restore(root);
+    root->accept(restore);
+    return restore.changed;
+}
 void ApplyPlotTint(vsg::Node* node, const SceneColor& color, float metallic, float roughness, bool emissive, bool& compileNeeded)
 {
     if(!node)

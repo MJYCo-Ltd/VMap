@@ -198,14 +198,13 @@ void HudRenderer::RebuildHud(CViewHud* hud, int width, int height)
 
 bool HudRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& hudY) const
 {
-    if(!m_view.camera || !m_view.camera->projectionMatrix || !m_view.camera->viewMatrix)
+    if(!m_labelCameraValid)
     {
         return false;
     }
-    const double width = std::max(1, m_view.width);
-    const double height = std::max(1, m_view.height);
-    const auto clip = m_view.camera->projectionMatrix->transform() * m_view.camera->viewMatrix->transform() *
-                      vsg::dvec4(ecef.x, ecef.y, ecef.z, 1.0);
+    const double width = std::max(1, m_labelWidth);
+    const double height = std::max(1, m_labelHeight);
+    const auto clip = m_labelClip * vsg::dvec4(ecef.x, ecef.y, ecef.z, 1.0);
     if(clip.w <= 1.0e-6)
     {
         return false;
@@ -215,9 +214,9 @@ bool HudRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& h
     {
         return false;
     }
-    if(auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>())
+    if(m_labelLookAt)
     {
-        const auto eye = lookAt->eye;
+        const auto& eye = m_labelEye;
         const auto hit = GeoMath::IntersectEllipsoid(eye, ecef - eye);
         if(hit && vsg::length(*hit - eye) + 2000.0 < vsg::length(ecef - eye))
         {
@@ -231,9 +230,28 @@ bool HudRenderer::ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& h
     return true;
 }
 
-void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels) const
+void HudRenderer::InvalidateLabelHosts(const std::unordered_set<const void*>& changes)
 {
-    if(!node || !node->IsVisible())
+    for(const auto* source : changes)
+    {
+        if(m_labelHosts.contains(source))
+        {
+            m_labelCandidatesReady = false;
+            break;
+        }
+    }
+    const auto lifetimeRevision = IOsgSceneNode::LifetimeRevision();
+    if(m_labelHostLifetimeRevision == lifetimeRevision) return;
+    m_labelHostLifetimeRevision = lifetimeRevision;
+    // Weak identities are inspected only on retirement, never on static frames.
+    // Retirements in another scene do not invalidate this renderer's candidates.
+    if(std::any_of(m_labelHosts.begin(), m_labelHosts.end(), [](const auto& dependency)
+        { return dependency.second.expired(); })) m_labelCandidatesReady = false;
+}
+
+void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels)
+{
+    if(!node || !SceneTree::RenderMatchIndex::Contains(node, SceneTree::MatchKind::Labels) || !node->IsVisible())
     {
         return;
     }
@@ -244,7 +262,16 @@ void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
     {
         if(!label->Text().empty())
         {
-            labels.push_back({ToEcef(label->DrawPos()), label->Text(), label->FontFillColor(),
+            // Attachment ownership is distinct from render-tree reachability.
+            // Map-point positions are authored on their private drawing node.
+            auto* host = label->AttachNode();
+            const auto remember = [this](CPlotNodeBase* source)
+            {
+                if(source) m_labelHosts[source] = source->GetLifetime();
+            };
+            remember(dynamic_cast<CPlotNodeBase*>(host));
+            if(auto* point = dynamic_cast<CMapPointImpl*>(host)) remember(point->DrawPoint());
+            labels.push_back({ToEcef(label->DrawPos(host)), label->Text(), label->FontFillColor(),
                               static_cast<int>(std::max(12.0f, label->FontSize()))});
         }
         return;
@@ -259,7 +286,7 @@ void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
                               std::max(12, state.fontSize)});
         }
     }
-    for(auto* child : SceneTree::ChildrenView(node)) CollectScreenLabels(child, labels);
+    for(auto* child : SceneTree::RenderMatchIndex::Children(node, SceneTree::MatchKind::Labels)) CollectScreenLabels(child, labels);
 }
 
 void HudRenderer::MatchScreenLabels(ISceneNode* root, const SkyRenderer& sky, double mjd)
@@ -274,49 +301,117 @@ void HudRenderer::MatchScreenLabels(ISceneNode* root, const SkyRenderer& sky, do
         m_hudRoot->addChild(m_labelRoot);
         m_compileNeeded = true;
     }
-    if(!root) return;
-    std::vector<ScreenLabel> labels;
-    CollectScreenLabels(root, labels);
-    sky.CollectStarLabels(labels, mjd);
-    std::string signature;
-    for(const auto& label : labels)
+    const auto revision = SceneTree::RenderMatchIndex::Revision(SceneTree::MatchKind::Labels);
+    const bool candidatesRebuilt = !m_labelCandidatesReady || m_labelCandidatesRevision != revision ||
+        (!root && !m_labelCandidates.empty());
+    if(candidatesRebuilt)
     {
-        float hudX = 0.0f;
-        float hudY = 0.0f;
-        if(!ProjectEcefToHud(label.ecef, hudX, hudY))
-        {
-            continue;
-        }
-        const auto color = label.color.fA > 0.01f ? label.color : SceneColor(1.0f, 1.0f, 1.0f, 1.0f);
-        const auto key = TextCache::Key(label.text, label.fontSize, color, 0.18f, true);
-        const auto length = key.size();
-        signature.append(reinterpret_cast<const char*>(&length), sizeof(length));
-        signature += key;
-        signature += "@" + std::to_string(static_cast<int>(hudX)) + "," +
-                     std::to_string(static_cast<int>(hudY)) + ";";
+        m_labelCandidates.clear();
+        m_labelHosts.clear();
+        CollectScreenLabels(root, m_labelCandidates);
+        m_labelCandidatesRevision = revision;
+        m_labelCandidatesReady = true;
     }
-    if(!m_labelTextDirty && signature == m_labelSignature)
+    std::vector<ScreenLabel> starLabels;
+    sky.CollectStarLabels(starLabels, mjd);
+    const bool cameraValid = m_view.camera && m_view.camera->projectionMatrix && m_view.camera->viewMatrix;
+    const auto view = cameraValid ? m_view.camera->viewMatrix->transform() : vsg::dmat4();
+    const auto projection = cameraValid ? m_view.camera->projectionMatrix->transform() : vsg::dmat4();
+    const auto lookAt = cameraValid ? m_view.camera->viewMatrix.cast<vsg::LookAt>() : vsg::ref_ptr<vsg::LookAt>();
+    const auto eye = lookAt ? lookAt->eye : vsg::dvec3();
+    const auto candidateCount = m_labelCandidates.size();
+    const bool candidateCountEqual = candidateCount == m_appliedLabelCandidateCount;
+    const bool countsEqual = candidateCountEqual &&
+        candidateCount + starLabels.size() == m_appliedScreenLabels.size();
+    bool businessLabelsChanged = !candidateCountEqual || !m_labelProjectionApplied;
+    bool labelsChanged = !countsEqual || !m_labelProjectionApplied;
+    bool bindingsChanged = labelsChanged || m_labelTextDirty || !m_labelProjectionApplied;
+    const auto compare = [&](const ScreenLabel& a, const ScreenLabel& b)
+    {
+        const bool appearanceChanged = a.text != b.text || a.fontSize != b.fontSize ||
+            a.color.fR != b.color.fR || a.color.fG != b.color.fG ||
+            a.color.fB != b.color.fB || a.color.fA != b.color.fA;
+        const bool changed = appearanceChanged || a.ecef != b.ecef;
+        labelsChanged |= changed;
+        bindingsChanged |= appearanceChanged;
+        return changed;
+    };
+    // The business candidate revision is authoritative. Static frames only
+    // inspect the time/camera-dependent star subset, not every scene label.
+    if(candidateCountEqual && (candidatesRebuilt || m_appliedLabelCandidatesRevision != m_labelCandidatesRevision))
+    {
+        for(std::size_t i = 0; i < candidateCount; ++i)
+            businessLabelsChanged |= compare(m_labelCandidates[i], m_appliedScreenLabels[i]);
+    }
+    if(countsEqual)
+    {
+        for(std::size_t i = 0; i < starLabels.size(); ++i)
+            compare(starLabels[i], m_appliedScreenLabels[candidateCount + i]);
+    }
+    if(labelsChanged)
+    {
+        if(businessLabelsChanged)
+            m_appliedScreenLabels.assign(m_labelCandidates.begin(), m_labelCandidates.end());
+        else
+            m_appliedScreenLabels.resize(candidateCount);
+        m_appliedScreenLabels.insert(m_appliedScreenLabels.end(), starLabels.begin(), starLabels.end());
+    }
+    m_appliedLabelCandidateCount = candidateCount;
+    m_appliedLabelCandidatesRevision = m_labelCandidatesRevision;
+    const auto& labels = m_appliedScreenLabels;
+    const bool project = !m_labelProjectionApplied || labelsChanged ||
+        cameraValid != m_labelCameraValid || view != m_labelView || projection != m_labelProjection ||
+        static_cast<bool>(lookAt) != m_labelLookAt || eye != m_labelEye ||
+        m_view.width != m_labelWidth || m_view.height != m_labelHeight;
+    if(!project && !m_labelTextDirty)
     {
         return;
     }
-    m_labelSignature = signature;
-    m_labelTextDirty = false;
-    m_textCache->Release(TextCache::Labels);
-    const bool hadLabels = !m_labelRoot->children.empty();
-    m_labelRoot->children.clear();
-    for(const auto& label : labels)
+    if(project)
     {
-        float hudX = 0.0f;
-        float hudY = 0.0f;
-        if(!ProjectEcefToHud(label.ecef, hudX, hudY))
+        m_labelView = view;
+        m_labelProjection = projection;
+        m_labelClip = projection * view;
+        m_labelEye = eye;
+        m_labelCameraValid = cameraValid;
+        m_labelLookAt = static_cast<bool>(lookAt);
+        m_labelWidth = m_view.width;
+        m_labelHeight = m_view.height;
+        m_labelProjectionApplied = true;
+        m_labelPlacements.resize(labels.size());
+        for(std::size_t i = 0; i < labels.size(); ++i)
         {
-            continue;
+            auto& placement = m_labelPlacements[i];
+            const bool wasVisible = placement.visible;
+            placement.visible = ProjectEcefToHud(labels[i].ecef, placement.x, placement.y);
+            bindingsChanged |= wasVisible != placement.visible;
+            if(placement.visible && placement.transform)
+            {
+                placement.transform->matrix = vsg::translate(static_cast<double>(placement.x),
+                    static_cast<double>(placement.y + 8.0f), 0.2);
+            }
         }
-        const auto color = label.color.fA > 0.01f ? label.color : SceneColor(1.0f, 1.0f, 1.0f, 1.0f);
-        m_textCache->Add(m_labelRoot, label.text, label.fontSize, color, 0.18f, hudX, hudY + 8.0f, 0.2f, TextCache::Labels);
     }
-    if(hadLabels || !m_labelRoot->children.empty())
+    m_labelTextDirty = false;
+    if(!bindingsChanged) return;
+    m_textCache->Release(TextCache::Labels);
+    m_labelRoot->children.clear();
+    for(std::size_t i = 0; i < labels.size(); ++i)
     {
-        m_compileNeeded = true;
+        const auto& label = labels[i];
+        auto& placement = m_labelPlacements[i];
+        // Offscreen instances retain no texture references; TextCache can evict
+        // their idle quads under the same bounded budget as rasterized text.
+        if(placement.transform) placement.transform->children.clear();
+        if(!placement.visible) continue;
+        if(!placement.transform) placement.transform = vsg::MatrixTransform::create();
+        placement.transform->matrix = vsg::translate(static_cast<double>(placement.x),
+            static_cast<double>(placement.y + 8.0f), 0.2);
+        const auto color = label.color.fA > 0.01f ? label.color : SceneColor(1.0f, 1.0f, 1.0f, 1.0f);
+        // Only new GPU geometry needs compilation. Matrix placement, hiding,
+        // reordering, and reattaching an already compiled quad do not.
+        m_compileNeeded |= m_textCache->Add(placement.transform, label.text, label.fontSize,
+            color, 0.18f, 0.0f, 0.0f, 0.0f, TextCache::Labels);
+        if(!placement.transform->children.empty()) m_labelRoot->addChild(placement.transform);
     }
 }

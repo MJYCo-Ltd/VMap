@@ -1,6 +1,8 @@
 #include "ModelSupport.h"
 #include "ModelIbl.h"
 #include "ModelLoader.h"
+#include "MatchMetrics.h"
+#include "AlwaysOnTopCommands.h"
 #include <QCoreApplication>
 #include <QTemporaryDir>
 #include <QTextStream>
@@ -195,13 +197,50 @@ bool CheckLoader()
     firstView.Read("shared.png"); secondView.Read("shared.png");
     const auto image = images.RequestImage("shared.png");
     if(!Check(image == images.RequestImage(imagePath), "relative data and absolute image requests coalesce")) return false;
+    ModelLoader::Images abandonedView;
+    const auto abandonedPath = directory.filePath("abandoned.png");
+    if(!Check(pixels.save(abandonedPath), "abandoned queued image fixture")) return false;
+    abandonedView.Poll(images);
+    abandonedView.Read("abandoned.png");
+    const auto abandonedImage = images.RequestImage("abandoned.png");
     images.EndFrame();
+    // Keep the worker blocked across a frame boundary, so the old RequestImage
+    // heartbeat cannot mask a Clear/Read cancellation of the last binding.
+    images.BeginFrame();
+    images.Use(imageBlocker);
+    firstView.Clear();
+    secondView.Clear();
+    firstView.Read("shared.png");
+    secondView.Read("shared.png");
+    if(!Check(!image->cancel.load() && image->status.load() == ModelLoader::Status::Queued &&
+        images.RequestImage("shared.png") == image,
+        "queued image Clear/Read reuses the original uncancelled request in the same frame")) return false;
+    abandonedView.Clear();
+    images.EndFrame();
+    if(!Check(abandonedImage && abandonedImage->cancel.load() &&
+        abandonedImage->status.load() == ModelLoader::Status::Cancelled,
+        "queued image with no consumer at frame end is cancelled")) return false;
     imageGate = true;
     if(!WaitModel(image, ModelLoader::Status::Ready) ||
         !Check(firstView.Poll(images) && secondView.Poll(images) &&
             firstView.Read("shared.png").pixelColor(0, 0) == QColor(11, 22, 33, 44) &&
             firstView.Read("shared.png").pixelColor(0, 1) == QColor(99, 88, 77, 66) &&
             secondView.Read("shared.png").constBits() == image->image.constBits(), "shared image completion retains orientation and alpha")) return false;
+    // HUD and sky consumers clear and read their image set while rebuilding.
+    // A synchronous ready cache hit is consumed by that rebuild itself; it
+    // must not request another rebuild on the following frame.
+    for(int rebuild = 0; rebuild < 3; ++rebuild)
+    {
+        firstView.Clear();
+        if(!Check(firstView.Read("shared.png").constBits() == image->image.constBits(),
+            "consumer rebuild immediately reads the existing ready publication")) return false;
+        images.BeginFrame();
+        const bool firstChanged = firstView.Poll(images);
+        const bool secondChanged = secondView.Poll(images);
+        images.EndFrame();
+        if(!Check(!firstChanged && !secondChanged,
+            "ready Clear/Read rebuild does not dirty the next frame")) return false;
+    }
     pixels = QImage(3, 2, QImage::Format_RGBA8888);
     pixels.fill(QColor(55, 66, 77, 88));
     if(!Check(pixels.save(imagePath), "replace image data")) return false;
@@ -218,6 +257,26 @@ bool CheckLoader()
     if(!Check(updated && updated != image && firstView.Read("shared.png").width() == 3 &&
         secondView.Read("shared.png").pixelColor(0, 0) == QColor(55, 66, 77, 88) && image->image.width() == 2,
         "image source update reaches both consumers without mutating the old publication")) return false;
+    const auto waitViews = [&](bool ready) {
+        bool firstNotified = false, secondNotified = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while(std::chrono::steady_clock::now() < deadline)
+        {
+            images.BeginFrame();
+            firstNotified |= firstView.Poll(images);
+            secondNotified |= secondView.Poll(images);
+            const auto firstPixels = firstView.Read("shared.png");
+            const auto secondPixels = secondView.Read("shared.png");
+            images.EndFrame();
+            if(firstNotified && secondNotified && firstPixels.isNull() == !ready && secondPixels.isNull() == !ready &&
+                (!ready || (firstPixels.pixelColor(0, 0) == QColor(55, 66, 77, 88) && firstPixels.constBits() == secondPixels.constBits())))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return Check(false, ready ? "image recovery notifies both bound consumers" : "image loss notifies both bound consumers");
+    };
+    if(!Check(QFile::remove(imagePath), "remove shared image source") || !waitViews(false) ||
+        !Check(pixels.save(imagePath), "restore shared image source") || !waitViews(true)) return false;
     const auto broken = images.RequestImage("broken.png");
     if(!WaitModel(broken, ModelLoader::Status::Failed) ||
         !Check(images.RequestImage("broken.png") == broken, "image failures retain retry backoff")) return false;
@@ -258,6 +317,142 @@ bool CheckLoader()
     return Check(cancelledImage && cancelledImage->status.load() == ModelLoader::Status::Cancelled &&
         active->cancel.load() && active->status.load() == ModelLoader::Status::Cancelled &&
         std::chrono::steady_clock::now() - stopStarted < std::chrono::seconds(1), "shutdown cancels and joins active IO");
+}
+
+bool CheckBindings()
+{
+    QTemporaryDir directory;
+    if(!Check(directory.isValid(), "binding temporary directory")) return false;
+    const auto path = directory.filePath("bound.obj");
+    if(!Check(Save(path, "first"), "binding source fixture")) return false;
+    {
+        // Keep the next scheduled check far away, and expire this ready
+        // ticket explicitly. This exercises the real check task without a
+        // wall-clock race with another periodic deadline.
+        std::atomic_bool releaseCheckReader{false};
+        ModelLoader checks([&](const QString&, const std::atomic_bool& cancel) -> vsg::ref_ptr<vsg::Node> {
+            while(!releaseCheckReader.load() && !cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(cancel.load()) return {};
+            return vsg::Group::create();
+        }, {}, {}, std::chrono::hours(1));
+        checks.BeginFrame();
+        auto binding = checks.Bind(path, ModelLoader::Source::Direct, false);
+        const auto ticket = binding->Get();
+        if(!WaitModel(ticket, ModelLoader::Status::Loading)) return false;
+        releaseCheckReader = true;
+        const auto readyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while(binding->State() != ModelLoader::Status::Ready && std::chrono::steady_clock::now() < readyDeadline)
+        {
+            checks.Poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if(!Check(binding->State() == ModelLoader::Status::Ready && MatchMetrics::Enabled(),
+            "stable check fixture consumes its initial publication with request metrics enabled")) return false;
+        const auto requests = MatchMetrics::counters.requests;
+        ticket->nextCheck = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+        if(!Check(checks.Request(path) == ticket && MatchMetrics::counters.requests == requests + 1 && ticket->checking,
+            "expired stable version enters RequestResource once to enqueue its check")) return false;
+        const auto checkDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while(!ticket->checkDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < checkDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(!Check(ticket->checkDone.load(std::memory_order_acquire), "stable source check actually completes")) return false;
+        // checkDone is stored before publication enqueue. Completion of a
+        // later worker task proves that enqueue has also finished, so Poll
+        // below cannot pass merely by racing the check's publication.
+        const auto barrier = checks.Request(directory.filePath("check-barrier.obj"));
+        if(!WaitModel(barrier, ModelLoader::Status::Ready)) return false;
+        const auto beforePoll = MatchMetrics::counters.requests;
+        checks.Poll();
+        if(!Check(beforePoll == requests + 2 && MatchMetrics::counters.requests == beforePoll &&
+            binding->Get() == ticket && binding->State() == ModelLoader::Status::Ready,
+            "unchanged completed check does not reenter RequestResource through publication polling")) return false;
+        checks.EndFrame();
+    }
+    std::atomic_int reads{0};
+    std::atomic_bool gate{false};
+    ModelLoader loader([&](const QString& source, const std::atomic_bool& cancel) -> vsg::ref_ptr<vsg::Node> {
+        ++reads;
+        while(!gate.load() && !cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(cancel.load() || !QFileInfo::exists(source)) return {};
+        return vsg::Group::create();
+    }, {}, {}, std::chrono::milliseconds(20));
+    const auto pump = [&](const auto& condition) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while(std::chrono::steady_clock::now() < deadline)
+        {
+            loader.BeginFrame();
+            loader.EndFrame();
+            if(condition()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return Check(false, "bound publication deadline");
+    };
+    loader.BeginFrame();
+    unsigned notifications = 0;
+    auto first = loader.Bind(path, ModelLoader::Source::Direct, false, [&] { ++notifications; });
+    auto second = loader.Bind(path, ModelLoader::Source::Direct, false, [&] { ++notifications; });
+    const auto old = first->Get();
+    if(!Check(old == second->Get(), "two explicit bindings share one ticket") ||
+        !WaitModel(old, ModelLoader::Status::Loading)) return false;
+    first.reset();
+    loader.EndFrame();
+    if(!Check(!old->cancel.load(), "one remaining binding retains active IO without Request or Use")) return false;
+    gate = true;
+    if(!pump([&] { return second->State() == ModelLoader::Status::Ready; })) return false;
+    const auto stableNotifications = notifications;
+    for(int frame = 0; frame < 100; ++frame) { loader.BeginFrame(); loader.EndFrame(); }
+    if(!Check(second->Get() == old && reads.load() == 1 && notifications == stableNotifications,
+        "ready binding stays alive without per-frame requests or duplicate notifications")) return false;
+    if(!Check(Save(path, "replacement with a different size"), "replace bound source") ||
+        !pump([&] { return second->Get() != old && second->State() == ModelLoader::Status::Ready; }) ||
+        !Check(old->model && second->Get()->model != old->model, "bound version replacement preserves immutable old result")) return false;
+
+    const auto missingPath = directory.filePath("missing-bound.obj");
+    auto missing = loader.Bind(missingPath, ModelLoader::Source::Direct, false);
+    if(!pump([&] { return missing->State() == ModelLoader::Status::Failed; })) return false;
+    const auto failed = missing->Get();
+    loader.BeginFrame(); loader.EndFrame();
+    if(!Check(missing->Get() == failed, "bound failures retain retry backoff") ||
+        !pump([&] { return missing->Get() != failed && missing->State() == ModelLoader::Status::Failed; }) ||
+        !Check(missing->Get()->completed - failed->completed >= std::chrono::seconds(2), "unchanged bound failure retries after two seconds")) return false;
+    if(!Check(Save(missingPath, "restored"), "restore bound failure") ||
+        !pump([&] { return missing->State() == ModelLoader::Status::Ready; })) return false;
+
+    gate = false;
+    auto cancelled = loader.Bind(directory.filePath("cancel.obj"), ModelLoader::Source::Direct, false);
+    const auto abandoned = cancelled->Get();
+    if(!WaitModel(abandoned, ModelLoader::Status::Loading)) return false;
+    cancelled.reset();
+    if(!WaitModel(abandoned, ModelLoader::Status::Cancelled)) return false;
+    // The worker is blocked while all 32 queue slots are retained by bindings.
+    const auto blockerPath = directory.filePath("blocker.obj");
+    if(!Check(Save(blockerPath, "blocker"), "binding queue blocker fixture")) return false;
+    auto blocker = loader.Bind(blockerPath, ModelLoader::Source::Direct, false);
+    if(!WaitModel(blocker->Get(), ModelLoader::Status::Loading)) return false;
+    std::vector<ModelLoader::Bound> queued;
+    for(int index = 0; index < 33; ++index)
+    {
+        const auto queuedPath = directory.filePath(QString("queued-%1.obj").arg(index));
+        if(!Check(Save(queuedPath, "queued"), "queued binding fixture")) return false;
+        queued.push_back(loader.Bind(queuedPath, ModelLoader::Source::Direct, false));
+    }
+    if(!Check(!queued.back()->Get(), "full queue retains an explicit pending binding")) return false;
+    gate = true;
+    if(!pump([&] {
+        for(const auto& binding : queued) if(binding->State() != ModelLoader::Status::Ready) return false;
+        return true;
+    })) return false;
+    std::vector<ModelLoader::Ticket> cached;
+    for(const auto& binding : queued) cached.push_back(binding->Get());
+    queued.clear();
+    loader.EndFrame();
+    unsigned retained = 0;
+    for(std::size_t index = 0; index < cached.size(); ++index)
+        if(loader.Request(directory.filePath(QString("queued-%1.obj").arg(index))) == cached[index]) ++retained;
+    if(!Check(retained == 32, "released bindings retain at most 32 idle publications")) return false;
+    const auto stopped = second->Get();
+    loader.Stop();
+    return Check(!second->Connected(loader) && stopped->cancel.load(), "Stop detaches live bindings before their later destruction");
 }
 
 bool CheckConversion()
@@ -490,6 +685,7 @@ bool Same(const vsg::PbrMaterial& a, const vsg::PbrMaterial& b)
 
 int main(int argc, char** argv)
 {
+    qputenv("VMAP_TEST_MATCH_BENCH", "1");
     QCoreApplication app(argc, argv);
     if(argc == 3 && QString::fromLocal8Bit(argv[1]).endsWith(".vmap-conversion-wait"))
     {
@@ -506,7 +702,7 @@ int main(int argc, char** argv)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return Save(output, "complete OBJ") ? 0 : 1;
     }
-    if(!CheckConversion() || !CheckLoader()) return 1;
+    if(!CheckConversion() || !CheckLoader() || !CheckBindings()) return 1;
     QTemporaryDir directory;
     if(!Check(directory.isValid(), "temporary directory")) return 1;
     auto reader = ModelSupport::SgiReader::create();
@@ -614,7 +810,20 @@ int main(int argc, char** argv)
         hasEnvironment(*instanceStates, envA) && hasEnvironment(*otherStates, envB) &&
         prototype->stateCommands.size() == 3 && pipeline->layout == layout && layout->setLayouts.size() == 2,
         "binding twice is idempotent and two views keep separate environment descriptors")) return 1;
+    const auto originalInstancePipeline = instanceStates->stateCommands[0];
+    const auto otherInstancePipeline = otherStates->stateCommands[0];
+    std::unordered_map<const vsg::GraphicsPipeline*, vsg::ref_ptr<vsg::GraphicsPipeline>> onTopVariants;
+    const auto onTopPipeline = [](const vsg::GraphicsPipeline* source) {
+        return vsg::GraphicsPipeline::create(source->layout, source->stages, source->pipelineStates, source->subpass);
+    };
+    if(!Check(MapRendererDetail::ApplyAlwaysOnTopCommands(*instanceStates, true, onTopVariants, onTopPipeline) &&
+        instanceStates->stateCommands[0] != originalInstancePipeline && hasEnvironment(*instanceStates, envA),
+        "enable on-top pipeline on the real PBR instance before tint")) return 1;
     ModelSupport::Tint(*a, {1.0f,0.2f,0.3f,0.1f}, true);
+    if(!Check(MapRendererDetail::ApplyAlwaysOnTopCommands(*instanceStates, false, onTopVariants, onTopPipeline) &&
+        instanceStates->stateCommands[0] == originalInstancePipeline && otherStates->stateCommands[0] == otherInstancePipeline &&
+        hasEnvironment(*instanceStates, envA) && hasEnvironment(*otherStates, envB),
+        "disable on-top after tint restores only the pipeline and retains both IBL bindings")) return 1;
     Inspect first, second;
     a->accept(first); b->accept(second);
     if(!Check(first.material && second.material && first.material != material && second.material == material && Same(m,original),
@@ -633,7 +842,14 @@ int main(int argc, char** argv)
     ModelSupport::Tint(*b, {0.2f,1.0f,0.3f,1.0f}, true);
     auto wrapper = vsg::Group::create();
     wrapper->addChild(a);
+    if(!Check(MapRendererDetail::ApplyAlwaysOnTopCommands(*instanceStates, true, onTopVariants, onTopPipeline) &&
+        instanceStates->stateCommands[0] != originalInstancePipeline,
+        "enable on-top again before restoring the tinted PBR instance")) return 1;
     if(!Check(ModelSupport::Restore(wrapper), "restore through enclosing location-like group")) return 1;
+    if(!Check(MapRendererDetail::ApplyAlwaysOnTopCommands(*instanceStates, false, onTopVariants, onTopPipeline) &&
+        instanceStates->stateCommands[0] == originalInstancePipeline && otherStates->stateCommands[0] == otherInstancePipeline &&
+        hasEnvironment(*instanceStates, envA) && hasEnvironment(*otherStates, envB),
+        "disable on-top after material restoration recovers the pipeline without reviving tinted descriptors")) return 1;
     Inspect restored, stillTinted;
     a->accept(restored); b->accept(stillTinted);
     if(!Check(restored.material == material && Same(restored.material->value(),original) && Same(m,original) &&

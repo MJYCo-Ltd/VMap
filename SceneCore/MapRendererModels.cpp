@@ -2,6 +2,7 @@
 #include "SceneConstants.h"
 #include "ModelLoader.h"
 #include "SceneRuntime.h"
+#include "MatchMetrics.h"
 
 namespace MapRendererDetail
 {
@@ -40,6 +41,10 @@ constexpr const char* kModelBinding = "vmapModelLoadingBinding";
 class ModelBinding : public vsg::Inherit<vsg::Object, ModelBinding>
 {
 public:
+    ModelLoader::Bound resource;
+    QString path;
+    ModelLoader::Source source{ModelLoader::Source::Direct};
+    bool image{};
     ModelLoader::Ticket ticket;
     ModelLoader::Status status{ModelLoader::Status::Queued};
     vsg::ref_ptr<vsg::Node> instance;
@@ -103,7 +108,6 @@ bool ModelRenderer::ModelChanged(CPlotNodeBase* node, bool& resourcePolling)
     }
     auto* group = m_nodes.Group(node);
     if(!group) return false;
-    resourcePolling = !path.isEmpty();
     auto* binding = group->getObject<ModelBinding>(kModelBinding);
     if(!binding)
     {
@@ -111,11 +115,23 @@ bool ModelRenderer::ModelChanged(CPlotNodeBase* node, bool& resourcePolling)
         group->setObject(kModelBinding, created);
         binding = created;
     }
-    const auto ticket = path.isEmpty() ? ModelLoader::Ticket{} : (image ? Resources().RequestImage(path) : Resources().Request(path, source));
-    const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : ModelLoader::Status::Queued;
+    m_bindings[node] = binding;
+    if(binding->path != path || binding->source != source || binding->image != image || (!path.isEmpty() && !binding->resource))
+    {
+        binding->resource.reset();
+        m_instancePending.erase(node);
+        binding->path = path;
+        binding->source = source;
+        binding->image = image;
+        binding->resource = Resources().Bind(path, source, image, [this, node] { m_resourceChanges.insert(node); });
+        resourcePolling = true;
+    }
+    const auto ticket = binding->resource ? binding->resource->Get() : ModelLoader::Ticket{};
+    const auto status = binding->resource ? binding->resource->State() : ModelLoader::Status::Queued;
     const bool changed = ticket != binding->ticket || status != binding->status;
     if(ticket != binding->ticket)
     {
+        m_instancePending.erase(node);
         binding->instance = {};
         binding->instanceAttempted = false;
     }
@@ -137,7 +153,34 @@ vsg::ref_ptr<vsg::Node> ModelRenderer::ModelInstance(CPlotNodeBase* node)
         binding->instance = ModelSupport::Instantiate(binding->ticket->model);
         if(binding->instance) m_lighting.BindModelEnvironment(*binding->instance);
     }
+    if(!binding->instanceAttempted) m_instancePending.insert(node);
+    else m_instancePending.erase(node);
     return binding->instance;
+}
+
+std::unordered_set<const void*> ModelRenderer::TakeChanges()
+{
+    auto changes = std::move(m_resourceChanges);
+    m_resourceChanges.clear();
+    changes.insert(m_instancePending.begin(), m_instancePending.end());
+    return changes;
+}
+
+void ModelRenderer::Retire(const std::unordered_set<const void*>& retired)
+{
+    for(const auto* node : retired)
+    {
+        if(auto found = m_bindings.find(node); found != m_bindings.end())
+        {
+            auto* binding = found->second->cast<ModelBinding>();
+            binding->resource.reset();
+            binding->ticket = {};
+            binding->instance = {};
+            m_bindings.erase(found);
+        }
+        m_resourceChanges.erase(node);
+        m_instancePending.erase(node);
+    }
 }
 
 void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
@@ -149,6 +192,7 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
     }
     group->children.clear();
     m_screenSized.erase(node);
+    const auto billboardLookAt = m_view.camera ? m_view.camera->viewMatrix.cast<vsg::LookAt>() : vsg::ref_ptr<vsg::LookAt>{};
     auto picture = [&]() { return m_models.Image(node); };
 
     if(auto* point = dynamic_cast<CPointImpl*>(node))
@@ -159,6 +203,7 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
             if(auto texture = CreateRgbaTexture(picture()))
             {
                 geom = CreatePbrTexturedQuad(vsg::dvec3(-1.0, -1.0, 0.0), vsg::dvec3(2.0, 0.0, 0.0), vsg::dvec3(0.0, 2.0, 0.0), texture, point->DrawColor(), true);
+                if(geom && MatchMetrics::Enabled()) ++MatchMetrics::counters.textures;
             }
             if(!geom)
             {
@@ -170,8 +215,7 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
                 sized.transform = vsg::MatrixTransform::create();
                 sized.ecef = ToEcef(point->Position());
                 sized.pixels = std::max(2.0, 0.5 * static_cast<double>(point->DrawSize()));
-                const double radius = sized.pixels * m_view.MetersPerPixel(sized.ecef);
-                sized.transform->matrix = vsg::translate(sized.ecef) * vsg::scale(radius, radius, radius);
+                m_view.UpdateBillboard(sized, billboardLookAt.get());
                 sized.transform->addChild(geom);
                 group->addChild(sized.transform);
                 m_screenSized[node] = sized;
@@ -455,8 +499,7 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
                 sized.transform = vsg::MatrixTransform::create();
                 sized.ecef = ecef;
                 sized.pixels = 6.0;
-                const double radius = sized.pixels * m_view.MetersPerPixel(ecef);
-                sized.transform->matrix = vsg::translate(ecef) * vsg::scale(radius, radius, radius);
+                m_view.UpdateBillboard(sized, billboardLookAt.get());
                 sized.transform->addChild(geom);
                 group->addChild(sized.transform);
                 m_screenSized[node] = sized;
@@ -485,6 +528,16 @@ ModelRenderer::~ModelRenderer() { Stop(); }
 void ModelRenderer::Stop()
 {
     if(m_modelLoader) m_modelLoader->Stop();
+    for(auto& [node, object] : m_bindings)
+    {
+        auto* binding = object->cast<ModelBinding>();
+        binding->resource.reset();
+        binding->ticket = {};
+        binding->instance = {};
+    }
+    m_bindings.clear();
+    m_resourceChanges.clear();
+    m_instancePending.clear();
     // The coordinator calls Stop before destroying GPU pass and scene modules.
     // Release CPU prototypes at the same point as the former loader member.
     m_modelLoader.reset();

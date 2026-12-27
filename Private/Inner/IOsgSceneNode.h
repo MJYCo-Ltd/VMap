@@ -2,6 +2,7 @@
 #define INTERFACE_OSG_SCENE_NODE_H
 #include <Plot/SceneShape/ICommonSceneNode.h>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 
@@ -18,6 +19,7 @@ public:
 
     const NodeId& Id() const { return m_identity; }
     std::weak_ptr<void> GetLifetime() const { return std::atomic_load(&m_lifetime); }
+    static std::uint64_t LifetimeRevision() { return s_lifetimeRevision.load(std::memory_order_acquire); }
     virtual void AbilityChanged() {}
     virtual void PrepareForRemoval()
     {
@@ -25,8 +27,13 @@ public:
     }
 
 private:
+    inline static std::atomic<std::uint64_t> s_lifetimeRevision{};
+    struct LifetimeToken
+    {
+        ~LifetimeToken() { s_lifetimeRevision.fetch_add(1, std::memory_order_release); }
+    };
     const NodeId m_identity{std::make_shared<char>()};
-    std::shared_ptr<void> m_lifetime{std::make_shared<char>()};
+    std::shared_ptr<void> m_lifetime{std::make_shared<LifetimeToken>()};
 };
 
 /**

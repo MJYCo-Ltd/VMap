@@ -39,7 +39,7 @@ std::vector<ISceneNode*> CopyChildren(const Group* group)
 
 #define VMAP_GROUP_IMPL(Class, IFace) \
 Class::Class(ISceneGraph* scene): IFace(scene) {} \
-void Class::RequestGroupRender() { QtSceneGraph::RequestRender(m_pSceneGraph); } \
+void Class::RequestGroupRender() { if(auto* scene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph)) scene->PlotChanges().Publish(static_cast<ISceneNode*>(this)); QtSceneGraph::RequestRender(m_pSceneGraph); } \
 bool Class::AddSceneNode(ISceneNode* node) { return AddChild(this, node); } \
 bool Class::ContainsSceneNode(const ISceneNode* node) const { return ContainsChild(this, node); } \
 bool Class::RemoveSceneNode(ISceneNode* node) { return RemoveChild(this, node); } \

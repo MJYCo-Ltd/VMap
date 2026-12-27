@@ -24,6 +24,7 @@
 #include <vsg/lighting/HardShadows.h>
 #include <vsgCs/WorldNode.h>
 #include <cstdint>
+#include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -261,6 +262,7 @@ public:
     ~HudRenderer();
     void Setup(VkExtent2D extent);
     void Match(CViewHud* hud, ModelLoader& resources);
+    void InvalidateLabelHosts(const std::unordered_set<const void*>& changes);
     void MatchScreenLabels(ISceneNode* root, const SkyRenderer& sky, double mjd);
     vsg::ref_ptr<vsg::Camera> camera() const { return m_hudCamera; }
     vsg::ref_ptr<vsg::Group> root() const { return m_hudRoot; }
@@ -270,7 +272,7 @@ private:
     void RebuildHud(CViewHud* hud, int width, int height);
     void ApplyHudProjection(int width, int height);
     bool ProjectEcefToHud(const vsg::dvec3& ecef, float& hudX, float& hudY) const;
-    void CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels) const;
+    void CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>& labels);
 
     const RenderViewport& m_view;
     bool& m_compileNeeded;
@@ -286,7 +288,31 @@ private:
     ModelLoader::Images m_images;
     bool m_hudTextDirty{false};
     bool m_labelTextDirty{false};
-    std::string m_labelSignature;
+    struct LabelPlacement
+    {
+        vsg::ref_ptr<vsg::MatrixTransform> transform;
+        float x{};
+        float y{};
+        bool visible{false};
+    };
+    std::vector<ScreenLabel> m_appliedScreenLabels;
+    std::vector<LabelPlacement> m_labelPlacements;
+    vsg::dmat4 m_labelView;
+    vsg::dmat4 m_labelProjection;
+    vsg::dmat4 m_labelClip;
+    vsg::dvec3 m_labelEye;
+    int m_labelWidth{};
+    int m_labelHeight{};
+    bool m_labelCameraValid{false};
+    bool m_labelLookAt{false};
+    bool m_labelProjectionApplied{false};
+    std::vector<ScreenLabel> m_labelCandidates;
+    std::uint64_t m_labelCandidatesRevision{};
+    std::uint64_t m_appliedLabelCandidatesRevision{};
+    std::size_t m_appliedLabelCandidateCount{};
+    bool m_labelCandidatesReady{};
+    std::unordered_map<const void*, std::weak_ptr<void>> m_labelHosts;
+    std::uint64_t m_labelHostLifetimeRevision{};
 };
 
 // Per-renderer modules share the registry and viewport, never the coordinator.
@@ -302,6 +328,8 @@ public:
     void EndFrame();
     void Stop();
     bool ModelChanged(CPlotNodeBase* node, bool& resourcePolling);
+    std::unordered_set<const void*> TakeChanges();
+    void Retire(const std::unordered_set<const void*>& retired);
     vsg::ref_ptr<vsg::Node> ModelInstance(CPlotNodeBase* node);
     QImage Image(CPlotNodeBase* node) const;
     unsigned& Budget() { return m_modelBudget; }
@@ -315,6 +343,9 @@ private:
     std::unique_ptr<ModelLoader> m_modelLoader;
     unsigned m_modelBudget{4};
     uint32_t m_sceneModelFlags{0};
+    std::unordered_map<const void*, vsg::ref_ptr<vsg::Object>> m_bindings;
+    std::unordered_set<const void*> m_resourceChanges;
+    std::unordered_set<const void*> m_instancePending;
 };
 
 class CameraController
@@ -361,7 +392,7 @@ public:
         const auto found = m_localVisibility.find(node);
         return found != m_localVisibility.end() && found->second;
     }
-    void RestorePlot(CPlotNodeBase* node);
+    void RestorePlot(IOsgSceneNode* node);
     void UpdateViewDependent(double distance);
     void Retire(const std::unordered_set<const void*>& retired);
     void Invalidate(CPlotNodeBase* node)
@@ -374,18 +405,25 @@ private:
     void MatchPlotNode(ISceneNode* node, bool ancestorsVisible = true);
     void MatchChildren(ISceneNode* node, bool visible);
     void RebuildPlot(CPlotNodeBase* node);
+    void SetModelFlags(const void* node, uint32_t flags);
     const RenderViewport& m_view;
     RenderNodeRegistry& m_nodes;
     ModelRenderer& m_models;
     const CameraController& m_camera;
     bool& m_compileNeeded;
     std::unordered_map<CPlotNodeBase*, ScreenSizedNode> m_screenSized;
+    vsg::dmat4 m_screenView, m_screenProjection;
+    vsg::dvec3 m_screenEye, m_screenUp;
+    int m_screenWidth{}, m_screenHeight{};
+    bool m_screenViewValid{}, m_screenLookAt{}, m_screenOrthographic{};
     std::unordered_map<CPlotNodeBase*, std::uint64_t> m_appliedPlotRevision;
     std::unordered_map<ISceneNode*, int> m_appliedGroupState;
     SceneTree::PlotMatchPlan m_matchPlan;
     std::unordered_map<const void*, ISceneNode*> m_plotNodes;
     std::unordered_set<ISceneNode*> m_polled;
     std::unordered_set<const void*> m_invalidated;
+    std::unordered_map<const void*, uint32_t> m_modelFlags;
+    std::array<unsigned, 32> m_modelFlagCounts{};
     std::unordered_map<ISceneNode*, bool> m_localVisibility;
     std::uint64_t m_topologyRebuild{}, m_matchedNodes{}, m_revisionReads{}, m_modelPolls{}, m_frames{}, m_prunedNodes{};
     bool m_structureChanged{};
@@ -412,7 +450,6 @@ public:
 private:
     void MatchNodeAbilities(ISceneNode* node);
     void MatchVisualGroups(ISceneNode* node);
-    void CollectAlwaysOnTop(ISceneNode* node, bool inherited);
     bool EnsureVisualDepth(vsg::Window* window, vsg::Viewer* viewer, vsg::Node* scene);
     RenderNodeRegistry& m_nodes;
     PlotRenderer& m_plots;
@@ -429,6 +466,9 @@ private:
     VisualDepthInitialization m_visualDepthInitialization{VisualDepthInitialization::Pending};
     std::unordered_map<ISceneNode*, std::vector<float>> m_visualDepthMaps;
     std::string m_appliedFlatSignature;
+    std::uint64_t m_flatRevision{}, m_onTopRevision{};
+    bool m_flatReady{}, m_onTopReady{};
+    std::unordered_set<ISceneNode*> m_onTopNodes;
 };
 }
 

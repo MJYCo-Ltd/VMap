@@ -1,7 +1,11 @@
 #include "RenderData.h"
 #include "RenderNodeRegistry.h"
 #include "RenderTopology.h"
+#include "RenderMatchIndex.h"
+#include "AlwaysOnTopCommands.h"
+#include <vsg/state/BindDescriptorSet.h>
 #include "PlotChanges.h"
+#include <vsg/nodes/Layer.h>
 #include "FlashTiming.h"
 #include "SceneConstants.h"
 #include "EarthLightingTest.h"
@@ -39,8 +43,9 @@ void CheckRenderNodes()
     struct CountRecords : vsg::Inherit<vsg::Node, CountRecords>
     {
         mutable int records{};
+        mutable vsg::dmat4 matrix;
         using Inherit::accept;
-        void accept(vsg::RecordTraversal&) const override { ++records; }
+        void accept(vsg::RecordTraversal& visitor) const override { ++records; matrix = visitor.getState()->modelviewMatrixStack.top(); }
     };
     auto leaf = CountRecords::create();
     original->addChild(leaf);
@@ -111,6 +116,191 @@ void CheckRenderNodes()
     Require(scene.Group(reused) != oldGroup.get(), "reused addresses cannot inherit old render resources");
     reused->~IOsgSceneNode();
 }
+void CheckOnTopInstances()
+{
+    IOsgSceneNode identity, parentIdentity;
+    RenderNodeRegistry registry;
+    auto drawable = vsg::ref_ptr<vsg::Group>(registry.Group(&identity));
+    auto parent = vsg::ref_ptr<vsg::Group>(registry.Group(&parentIdentity));
+    parent->addChild(drawable);
+    struct Observe : vsg::Inherit<vsg::Node, Observe>
+    {
+        struct Draw { vsg::dmat4 matrix; const vsg::StateCommand* descriptor; };
+        mutable std::vector<Draw> draws;
+        using Inherit::accept;
+        void accept(vsg::RecordTraversal& visitor) const override
+        {
+            auto* state = visitor.getState();
+            const auto& descriptors = state->stateStacks[1];
+            draws.push_back({state->modelviewMatrixStack.top(), descriptors.empty() ? nullptr : descriptors.top()});
+        }
+    };
+    auto observed = Observe::create();
+    drawable->addChild(observed);
+    const auto matrixA = vsg::translate(3.0, 4.0, 5.0);
+    const auto matrixB = vsg::translate(-7.0, 8.0, 9.0);
+    auto firstPath = vsg::MatrixTransform::create(matrixA);
+    firstPath->addChild(drawable);
+    auto secondPath = vsg::MatrixTransform::create(matrixB);
+    secondPath->addChild(parent);
+    auto duplicatePath = vsg::MatrixTransform::create(matrixA);
+    duplicatePath->addChild(drawable);
+    auto overlay = registry.CreateOverlay();
+    auto root = vsg::Group::create();
+    root->children = {firstPath, secondPath, duplicatePath, overlay};
+    auto record = vsg::RecordTraversal::create(vsg::Slots{1, 0});
+    auto run = [&]
+    {
+        observed->draws.clear();
+        root->accept(*record);
+    };
+    int failures = 0;
+    auto check = [&](bool value, const char* message)
+    {
+        if(!value) { std::cerr << "FAIL: " << message << '\n'; ++failures; }
+    };
+    auto hasTwoMatrices = [&]
+    {
+        return observed->draws.size() == 2 && observed->draws[0].matrix == matrixA && observed->draws[1].matrix == matrixB;
+    };
+    registry.SetOnTop(&identity, true);
+    run();
+    check(hasTwoMatrices(), "on-top retains both transformed instances while identical matrix/state paths record once");
+    registry.SetOnTop(&parentIdentity, true);
+    run();
+    check(hasTwoMatrices(), "nested on-top parents retain distinct child instances and suppress duplicate paths");
+    record->traversalMask = MapRendererDetail::kSunShadowMask;
+    run();
+    check(observed->draws.empty(), "on-top instances are excluded from the actual shadow traversal");
+    record->traversalMask = vsg::MASK_ALL;
+    registry.SetVisible(&identity, false);
+    run();
+    check(observed->draws.empty(), "hidden shared on-top node suppresses every instance");
+    registry.SetVisible(&identity, true);
+    run();
+    check(hasTwoMatrices(), "hidden recovery restores both on-top instances");
+    registry.SetVisible(&parentIdentity, false);
+    run();
+    check(observed->draws.size() == 1 && observed->draws.front().matrix == matrixA,
+          "a hidden ancestor suppresses only its own transformed instance");
+    registry.SetVisible(&parentIdentity, true);
+
+    // The installed VSG default constructor leaves BindDescriptorSet in slot 0.
+    // Use its real set-0 constructor, which assigns the descriptor slot 1.
+    auto descriptorA = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, nullptr, 0u, static_cast<vsg::DescriptorSet*>(nullptr));
+    auto descriptorB = vsg::BindDescriptorSet::create(VK_PIPELINE_BIND_POINT_GRAPHICS, nullptr, 0u, static_cast<vsg::DescriptorSet*>(nullptr));
+    Require(descriptorA->slot == 1 && descriptorB->slot == 1, "descriptor-state fixture uses the observed slot");
+    auto stateA = vsg::StateGroup::create();
+    stateA->stateCommands = {descriptorA};
+    stateA->addChild(firstPath);
+    auto stateB = vsg::StateGroup::create();
+    stateB->stateCommands = {descriptorB};
+    stateB->addChild(duplicatePath);
+    root->children = {stateA, stateB, stateA, overlay};
+    run();
+    check(observed->draws.size() == 2 && observed->draws[0].matrix == matrixA && observed->draws[1].matrix == matrixA &&
+          observed->draws[0].descriptor == descriptorA.get() && observed->draws[1].descriptor == descriptorB.get(),
+          "equal transforms with different inherited descriptor state remain distinct on-top draws");
+
+    auto firstLayer = vsg::Layer::create(0, 0.0, firstPath);
+    auto secondLayer = vsg::Layer::create(0, 0.0, secondPath);
+    record->bins = {vsg::Bin::create(0, vsg::Bin::NO_SORT)};
+    root->children = {duplicatePath, firstLayer, secondLayer, overlay};
+    run();
+    check(hasTwoMatrices(), "Layer-delayed on-top instances retain both matrices and deduplicate the ordinary duplicate path");
+    run();
+    check(hasTwoMatrices(), "Layer queues preserve both instances without previous-frame draws or transform accumulation");
+    record->bins.clear();
+    registry.SetOnTop(&identity, false);
+    registry.SetOnTop(&parentIdentity, false);
+    root->children = {firstPath, secondPath, duplicatePath, overlay};
+    run();
+    check(observed->draws.size() == 3 && observed->draws[0].matrix == matrixA &&
+          observed->draws[1].matrix == matrixB && observed->draws[2].matrix == matrixA,
+          "closing on-top restores the original ordinary DAG instance paths and drawing order");
+    Require(failures == 0, "on-top instance regression failed");
+}
+
+void CheckAbilityRemovalDuringRebuild()
+{
+    struct Node : ISceneNode, IOsgSceneNode
+    {
+        Node(): ISceneNode(nullptr) {}
+        void VisibleChanged() override {}
+    } root, owner, unrelated;
+    auto removed = std::make_unique<Node>();
+    auto* removedKey = static_cast<ISceneNode*>(removed.get());
+    std::unordered_map<ISceneNode*, std::vector<ISceneNode*>> edges;
+    edges[&root] = {&owner, removedKey};
+    SceneTree::RenderTopology topology;
+    SceneTree::RenderMatchIndex index;
+    using Kind = SceneTree::MatchKind;
+    std::unordered_set<ISceneNode*> flashing{&owner, removedKey};
+    auto children = [&](ISceneNode* node) { return edges[node]; };
+    auto classify = [&](ISceneNode* node)
+    {
+        Require(topology.Entries().contains(node), "classification never dereferences a retired identity");
+        return flashing.contains(node) ? SceneTree::RenderMatchIndex::Bit(Kind::Ability) : 0u;
+    };
+    auto key = [](ISceneNode* node) -> const void* { return node; };
+    topology.Refresh(1, &root, children);
+    index.Update(topology, {}, classify, key);
+    SceneTree::RenderMatchIndex::Scope scope(index);
+    Require(SceneTree::RenderMatchIndex::Contains(&owner, Kind::Ability), "flash owner initially participates in matching");
+    flashing.clear();
+    edges[&root] = {&owner, &unrelated};
+    removed.reset();
+    topology.Refresh(2, &root, children);
+    index.Update(topology, {&owner, removedKey}, classify, key);
+    const bool restoreSurvivor = SceneTree::RenderMatchIndex::Contains(&owner, Kind::Ability);
+    const bool ignoredRetired = !SceneTree::RenderMatchIndex::Contains(removedKey, Kind::Ability);
+    index.Update(topology, {}, classify, key);
+    Require(ignoredRetired && !SceneTree::RenderMatchIndex::Contains(removedKey, Kind::Ability),
+            "same-frame topology removal never keeps an expired flash owner in the recovery plan");
+    Require(!SceneTree::RenderMatchIndex::Contains(&owner, Kind::Ability), "restored surviving flash owner exits on the following frame");
+    Require(restoreSurvivor, "flash removal plus topology rebuild preserves one recovery pass for the surviving owner");
+}
+
+void CheckOnTopCommandRestoration()
+{
+    auto originalPipeline = vsg::GraphicsPipeline::create();
+    auto originalBind = vsg::BindGraphicsPipeline::create(originalPipeline);
+    std::unordered_map<const vsg::GraphicsPipeline*, vsg::ref_ptr<vsg::GraphicsPipeline>> variants;
+    auto clone = [](const vsg::GraphicsPipeline*) { return vsg::GraphicsPipeline::create(); };
+    int failures = 0;
+    for(bool multipleSets : {false, true})
+        for(bool tintFirst : {false, true})
+        {
+            vsg::ref_ptr<vsg::StateCommand> originalMaterial, tintedMaterial;
+            if(multipleSets)
+            {
+                originalMaterial = vsg::BindDescriptorSets::create();
+                tintedMaterial = vsg::BindDescriptorSets::create();
+            }
+            else
+            {
+                originalMaterial = vsg::BindDescriptorSet::create();
+                tintedMaterial = vsg::BindDescriptorSet::create();
+            }
+            auto group = vsg::StateGroup::create();
+            group->stateCommands = {originalBind, tintFirst ? tintedMaterial : originalMaterial};
+            Require(MapRendererDetail::ApplyAlwaysOnTopCommands(*group, true, variants, clone), "enabling on-top replaces the real pipeline binding");
+            Require(group->stateCommands[0] != originalBind, "enabled on-top owns a separate pipeline binding");
+            // The material subsystem changes only its descriptor command while
+            // the on-top pipeline remains active. Test both tint and restoration.
+            const auto latestMaterial = tintFirst ? originalMaterial : tintedMaterial;
+            group->stateCommands[1] = latestMaterial;
+            Require(MapRendererDetail::ApplyAlwaysOnTopCommands(*group, false, variants, clone), "disabling on-top restores its pipeline binding");
+            Require(group->stateCommands[0] == originalBind, "closing on-top recovers the original graphics pipeline");
+            if(group->stateCommands[1] != latestMaterial)
+            {
+                ++failures;
+                std::cerr << "FAIL: closing on-top overwrote " << (multipleSets ? "BindDescriptorSets" : "BindDescriptorSet")
+                          << " after " << (tintFirst ? "tint restoration" : "tint application") << '\n';
+            }
+        }
+    Require(failures == 0, "on-top command restoration regression failed");
+}
 void CheckRenderTopology()
 {
     struct Node : ISceneNode, IOsgSceneNode
@@ -176,6 +366,48 @@ void CheckRenderTopology()
         Require(SceneTree::ChildrenView(&root).data() == childStorage, "frame traversals borrow the same child storage");
     }
     Require(reads == initialReads && topology.Rebuilds() == 1, "stable frames do not read or register the business tree again");
+    {
+        SceneTree::RenderMatchIndex index;
+        using Kind = SceneTree::MatchKind;
+        std::unordered_map<ISceneNode*, unsigned> flags;
+        flags[shared] = SceneTree::RenderMatchIndex::Bit(Kind::Labels);
+        auto classify = [&](ISceneNode* node) { return flags[node]; };
+        auto key = [](ISceneNode* node) -> const void* { return node; };
+        index.Update(topology, {}, classify, key);
+        SceneTree::RenderMatchIndex::Scope scope(index);
+        Require(SceneTree::RenderMatchIndex::Children(&root, Kind::Labels).size() == 2 &&
+                !SceneTree::RenderMatchIndex::Contains(instances[2].get(), Kind::Labels),
+                "label candidates share both DAG paths and prune 699 unrelated static siblings");
+        const auto labelRevision = SceneTree::RenderMatchIndex::Revision(Kind::Labels);
+        index.Update(topology, {instances[2].get()}, classify, key);
+        Require(SceneTree::RenderMatchIndex::Revision(Kind::Labels) == labelRevision,
+                "unrelated business changes do not invalidate cached label candidates");
+        index.Update(topology, {&branch}, classify, key);
+        Require(SceneTree::RenderMatchIndex::Revision(Kind::Labels) != labelRevision,
+                "ancestor visibility changes invalidate the shared label candidate cache");
+        flags[shared] |= SceneTree::RenderMatchIndex::Bit(Kind::Flat) | SceneTree::RenderMatchIndex::Bit(Kind::Ability);
+        index.Update(topology, {shared}, classify, key);
+        Require(SceneTree::RenderMatchIndex::Contains(shared, Kind::Flat) && SceneTree::RenderMatchIndex::Contains(shared, Kind::Ability),
+                "capability creation updates classified paths without a topology change");
+        flags[shared] = SceneTree::RenderMatchIndex::Bit(Kind::Labels);
+        index.Update(topology, {shared}, classify, key);
+        Require(!SceneTree::RenderMatchIndex::Contains(shared, Kind::Flat) && SceneTree::RenderMatchIndex::Contains(shared, Kind::Ability),
+                "capability removal drops flattening but retains one flash restoration pass");
+        index.Update(topology, {}, classify, key);
+        Require(!SceneTree::RenderMatchIndex::Contains(shared, Kind::Ability),
+                "restored flash owners leave the active index on the following frame");
+        flags[&branch] = SceneTree::RenderMatchIndex::Bit(Kind::OnTop);
+        index.Update(topology, {&branch}, classify, key);
+        Require(SceneTree::RenderMatchIndex::Contains(shared, Kind::OnTop) &&
+                !SceneTree::RenderMatchIndex::Contains(instances[2].get(), Kind::OnTop),
+                "on-top classification includes inherited descendants without ordinary siblings");
+    }
+    {
+        auto unrelated = std::make_unique<Node>();
+        unrelated.reset();
+        Require(topology.CanReuse(revision, &root) && !topology.Refresh(revision, &root, children) && reads == initialReads,
+                "another scene's lifetime retirement does not rebuild this scene");
+    }
     SceneTree::PlotMatchPlan plan;
     plan.Reset(topology);
     auto matchCount = [&]
@@ -371,8 +603,22 @@ void CheckRotations()
 }
 int main()
 {
-    try { CheckRenderNodes(); CheckRenderTopology(); CheckPlotChanges(); CheckSharedValues(); CheckImages(); CheckRotations(); }
-    catch(const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    int failures = 0;
+    const auto check = [&](auto test)
+    {
+        try { test(); }
+        catch(const std::exception& error) { std::cerr << error.what() << '\n'; ++failures; }
+    };
+    check(CheckRenderNodes);
+    check(CheckRenderTopology);
+    check(CheckPlotChanges);
+    check(CheckSharedValues);
+    check(CheckImages);
+    check(CheckRotations);
+    check(CheckOnTopInstances);
+    check(CheckAbilityRemovalDuringRebuild);
+    check(CheckOnTopCommandRestoration);
+    if(failures) { std::cerr << failures << " render data check groups failed\n"; return 1; }
     std::cout << "Render data checks passed\n";
     return 0;
 }

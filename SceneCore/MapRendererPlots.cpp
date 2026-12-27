@@ -76,12 +76,16 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
         m_plotNodes.clear();
         m_polled.clear();
         m_localVisibility.clear();
+        m_modelFlags.clear();
+        m_modelFlagCounts.fill(0);
         for(const auto& [node, entry] : topology.Entries())
         {
             // The initial full match discovers resource consumers from the
             // authoritative path resolution in ModelChanged.
             if(auto* plot = dynamic_cast<CPlotNodeBase*>(node)) m_plotNodes.emplace(plot, node);
-            else m_polled.insert(node); // Groups have no property revision.
+            m_plotNodes.emplace(node, node);
+            if(dynamic_cast<CFlashGroupImpl*>(node) || dynamic_cast<CScaleGroupImpl*>(node) ||
+               dynamic_cast<CLodGroupImpl*>(node) || dynamic_cast<CScreenGroupImpl*>(node)) m_polled.insert(node);
             if(dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
             const bool visible = localVisible(node);
             m_localVisibility.emplace(node, visible);
@@ -89,6 +93,8 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
         }
     }
     changes.merge(m_invalidated);
+    auto resources = m_models.TakeChanges();
+    changes.merge(resources);
     m_invalidated.clear();
     m_matchPlan.Begin(m_structureChanged);
     auto select = [&](ISceneNode* node)
@@ -97,9 +103,19 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
         auto& previous = m_localVisibility.at(node);
         if(previous != visible)
         {
-            // Reconcile every DAG path together when an inherited gate changes;
-            // an unchanged visible path must dominate a newly hidden path.
-            m_matchPlan.Full();
+            // Select affected descendants and every shared ancestor path. An
+            // unchanged visible path still dominates, without matching unrelated
+            // sibling branches merely because one local gate changed.
+            std::vector<ISceneNode*> pending{node};
+            std::unordered_set<ISceneNode*> visited;
+            while(!pending.empty())
+            {
+                auto* affected = pending.back(); pending.pop_back();
+                if(!visited.insert(affected).second) continue;
+                m_matchPlan.Select(affected);
+                const auto children = SceneTree::ChildrenView(affected);
+                pending.insert(pending.end(), children.begin(), children.end());
+            }
             previous = visible;
             m_nodes.SetVisible(dynamic_cast<IOsgSceneNode*>(node), visible);
         }
@@ -110,6 +126,10 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
         if(const auto found = m_plotNodes.find(key); found != m_plotNodes.end()) select(found->second);
     m_prunedNodes += topology.Entries().size() - m_matchPlan.Count();
     MatchPlotNode(root);
+    uint32_t flags = 0;
+    for(unsigned bit = 0; bit < m_modelFlagCounts.size(); ++bit)
+        if(m_modelFlagCounts[bit]) flags |= uint32_t{1} << bit;
+    m_models.IncludeFlags(flags);
 }
 
 void PlotRenderer::Report() const
@@ -126,20 +146,33 @@ void PlotRenderer::MatchChildren(ISceneNode* node, bool visible)
     for(auto* child : m_matchPlan.Children(node)) MatchPlotNode(child, visible);
 }
 
-void PlotRenderer::RestorePlot(CPlotNodeBase* node)
+void PlotRenderer::RestorePlot(IOsgSceneNode* node)
 {
-    m_appliedPlotRevision.erase(node);
-    const auto revision = node->Revision();
-    RebuildPlot(node);
-    m_appliedPlotRevision[node] = revision;
-    m_compileNeeded = true;
+    m_compileNeeded |= RestorePlotTint(m_nodes.Group(node));
 }
 
 void PlotRenderer::Retire(const std::unordered_set<const void*>& retired)
 {
+    m_models.Retire(retired);
+    for(const auto* node : retired) SetModelFlags(node, 0);
     std::erase_if(m_appliedPlotRevision, [&](const auto& item) { return retired.contains(item.first); });
     std::erase_if(m_screenSized, [&](const auto& item) { return retired.contains(item.first); });
     std::erase_if(m_appliedGroupState, [&](const auto& item) { return retired.contains(item.first); });
+}
+
+void PlotRenderer::SetModelFlags(const void* node, uint32_t flags)
+{
+    const auto found = m_modelFlags.find(node);
+    const auto previous = found == m_modelFlags.end() ? 0 : found->second;
+    if(previous == flags) return;
+    for(unsigned bit = 0; bit < m_modelFlagCounts.size(); ++bit)
+    {
+        const auto mask = uint32_t{1} << bit;
+        if(previous & mask) --m_modelFlagCounts[bit];
+        if(flags & mask) ++m_modelFlagCounts[bit];
+    }
+    if(flags) m_modelFlags[node] = flags;
+    else m_modelFlags.erase(node);
 }
 
 void PlotRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
@@ -451,10 +484,9 @@ void PlotRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
         bool resourcePolling;
         const bool modelChanged = m_models.ModelChanged(plot, resourcePolling);
         if(resourcePolling) ++m_modelPolls;
-        // Property notifications guarantee this frame's match even when no
-        // resource was previously bound. The resolved source determines whether
-        // publications, budget retry and version checks need another frame.
-        if(resourcePolling || dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
+        // Static resources are selected by publications, due checks and budget
+        // continuation. Satellites retain their dynamic frame matching.
+        if(dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
         else m_polled.erase(node);
         if(applied == m_appliedPlotRevision.end() || applied->second != revision || modelChanged)
         {
@@ -499,19 +531,38 @@ void PlotRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     }
     if(auto* actual = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(node)))
     {
-        actual->setValue(MapModelState::kProbeVisible, visible);
-        if(visible && (dynamic_cast<CSceneModelImpl*>(node) || dynamic_cast<CSatelliteImpl*>(node)))
-            m_models.IncludeFlags(SceneModelFlags(*actual));
+        m_nodes.SetProbeVisible(dynamic_cast<IOsgSceneNode*>(node), visible);
+        if(dynamic_cast<CSceneModelImpl*>(node) || dynamic_cast<CSatelliteImpl*>(node))
+            SetModelFlags(node, visible ? SceneModelFlags(*actual) : 0);
     }
 }
 
 void PlotRenderer::UpdateViewDependent(double distance)
 {
     if(!m_view.camera) return;
-    const auto billboardLookAt = m_view.camera ? m_view.camera->viewMatrix.cast<vsg::LookAt>() : vsg::ref_ptr<vsg::LookAt>{};
-    for(auto& [node, sized] : m_screenSized)
+    const auto billboardLookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>();
+    const auto view = m_view.camera->viewMatrix ? m_view.camera->viewMatrix->transform() : vsg::dmat4{};
+    const auto projection = m_view.camera->projectionMatrix ? m_view.camera->projectionMatrix->transform() : vsg::dmat4{};
+    const bool lookAt = bool(billboardLookAt);
+    const auto eye = lookAt ? billboardLookAt->eye : vsg::dvec3{};
+    const auto up = lookAt ? billboardLookAt->up : vsg::dvec3{};
+    const bool orthographic = bool(m_view.camera->projectionMatrix.cast<vsg::Orthographic>());
+    if(!m_screenViewValid || m_screenView != view || m_screenProjection != projection ||
+       m_screenEye != eye || m_screenUp != up ||
+       m_screenLookAt != lookAt || m_screenOrthographic != orthographic ||
+       m_screenWidth != m_view.width || m_screenHeight != m_view.height)
     {
-        m_view.UpdateBillboard(sized, billboardLookAt.get());
+        m_screenView = view;
+        m_screenEye = eye;
+        m_screenUp = up;
+        m_screenProjection = projection;
+        m_screenLookAt = lookAt;
+        m_screenOrthographic = orthographic;
+        m_screenWidth = m_view.width;
+        m_screenHeight = m_view.height;
+        m_screenViewValid = true;
+        for(auto& [node, sized] : m_screenSized)
+            m_view.UpdateBillboard(sized, billboardLookAt.get());
     }
 
     constexpr double kTanHalfFov = VMapConstants::TanHalfFov;

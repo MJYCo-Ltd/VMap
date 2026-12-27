@@ -3,20 +3,11 @@
 
 #include "MapRenderModules.h"
 #include "RenderTopology.h"
+#include "RenderMatchIndex.h"
 #include "PlotChanges.h"
 
 class QtSceneGraph;
 class ModelLoader;
-
-// Private renderer facts shared with probe extraction; the loaded instance is
-// the source, not a second registry of business models.
-namespace MapModelState
-{
-inline constexpr uint32_t kModelLoaded = 1;
-inline constexpr uint32_t kModelReflections = 2;
-inline constexpr const char* kModelFlags = "vmapSceneModelFlags";
-inline constexpr const char* kProbeVisible = "vmapProbeVisible";
-}
 
 struct RenderFrameState
 {
@@ -81,6 +72,8 @@ private:
 
     RenderNodeRegistry m_nodes;
     SceneTree::RenderTopology m_topology;
+    SceneTree::RenderMatchIndex m_matchIndex;
+    std::vector<ISceneNode*> m_dynamicMatchNodes;
     std::shared_ptr<SceneTree::PlotChanges::Inbox> m_plotChanges;
     bool m_renderNodesChanged{};
     vsg::ref_ptr<vsg::Node> m_attachedWorld;

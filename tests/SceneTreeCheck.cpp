@@ -13,6 +13,7 @@
 #include <Plot/Map/SpaceEnv/ISpaceEnv.h>
 #include <Plot/SatelliteShow/ISatellite.h>
 #include <Plot/SceneShape/ISensor.h>
+#include <Plot/SceneShape/ILabel.h>
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -96,6 +97,37 @@ int main(int argc, char** argv)
         check(!localChanges->Take().empty() && foreignChanges->Take().empty(),
               "real local plot mutation reaches its renderer inbox only");
         check(structure() == revision, "property notifications do not invalidate structural topology");
+        auto* boundLabel = dynamic_cast<ILabel*>(plot->CreateSceneNode("ILabel"));
+        check(boundLabel && boundLabel->SetAttachNode(localPoint) && boundLabel->AttachNode() == localPoint,
+              "public label attachment reports its valid local host");
+        localChanges->Take();
+        check(boundLabel && !boundLabel->SetAttachNode(foreignPoint) && boundLabel->AttachNode() == localPoint &&
+              localChanges->Take().empty() && foreignChanges->Take().empty(),
+              "cross-scene label attachment is rejected without replacing or notifying its valid binding");
+    }
+    {
+        auto changes = static_cast<QtSceneGraph*>(scene)->PlotChanges().Subscribe();
+        const auto revision = structure();
+        for(auto* container : containers)
+        {
+            changes->Take();
+            container->SetVisible(false);
+            check(!changes->Take().empty(), "ordinary and functional group visibility publishes frame invalidation");
+            container->SetVisible(true);
+            check(!changes->Take().empty(), "group visibility recovery publishes frame invalidation");
+            if(auto* common = container->AsCommonSceneNode())
+            {
+                common->AlwasOnTop(true);
+                check(!changes->Take().empty(), "group on-top transition publishes without a structural edit");
+                common->AlwasOnTop(false);
+                check(!changes->Take().empty(), "group on-top restoration publishes without a structural edit");
+                auto* ability = common->GetOrCreateAbility(FLASH_ABILITY);
+                check(ability && !changes->Take().empty(), "capability insertion publishes after its owner can observe it");
+                check(common->RemoveAbility(FLASH_ABILITY), "remove test flash capability");
+                check(!changes->Take().empty(), "capability removal publishes the restoration transition");
+            }
+        }
+        check(structure() == revision, "group and capability notifications retain the structural topology");
     }
     for(auto* container : containers)
     {

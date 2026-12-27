@@ -1,7 +1,10 @@
 #include "ModelLoader.h"
 #include "ModelSupport.h"
+#include "MatchMetrics.h"
 #include <algorithm>
 #include <exception>
+#include <utility>
+#include <limits>
 #include <QPainter>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -104,6 +107,7 @@ ModelLoader::~ModelLoader() { Stop(); }
 
 void ModelLoader::Stop()
 {
+    *m_lifetime = nullptr;
     {
         std::lock_guard lock(m_mutex);
         m_stopping = true;
@@ -114,9 +118,168 @@ void ModelLoader::Stop()
     }
     m_wake.notify_one();
     if(m_worker.joinable()) m_worker.join();
+    m_bindings.clear();
+    m_watchers.clear();
+    m_due.clear();
+    m_pending.clear();
+    m_publications.clear();
 }
 
-void ModelLoader::BeginFrame() { ++m_frame; }
+void ModelLoader::BeginFrame() { ++m_frame; Poll(); }
+
+ModelLoader::Binding::~Binding()
+{
+    if(auto live = owner.lock(); live && *live) (*live)->Unbind(*this);
+}
+
+ModelLoader::Bound ModelLoader::Bind(const QString& path, Source source, bool image, std::function<void()> changed)
+{
+    if(path.isEmpty() || m_stopping) return {};
+    auto binding = std::make_shared<Binding>();
+    binding->owner = m_lifetime;
+    binding->id = ++m_bindingRevision;
+    binding->path = path;
+    binding->source = source;
+    binding->image = image;
+    m_bindings.emplace(binding->id, binding.get());
+    Update(*binding);
+    // The caller consumes this initial state immediately. Only subsequent
+    // publications need to schedule another consumer rebuild.
+    binding->changed = std::move(changed);
+    return binding;
+}
+
+void ModelLoader::Schedule(const Ticket& ticket)
+{
+    if(!ticket->bindings) return;
+    const auto time = std::max(ticket->nextCheck, std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+    if(ticket->scheduled) m_due.erase({ticket->due, ticket.get()});
+    ticket->due = time;
+    ticket->scheduled = true;
+    m_due[{time, ticket.get()}] = ticket;
+}
+
+void ModelLoader::Release(const Ticket& ticket)
+{
+    if(--ticket->bindings) return;
+    if(ticket->scheduled) m_due.erase({ticket->due, ticket.get()});
+    ticket->scheduled = false;
+    const auto found = m_entries.find(ticket->cacheKey);
+    if(found != m_entries.end() && found->second == ticket) m_unbound.insert(ticket);
+    // File-image consumers may Clear/Read while rebuilding in the same frame.
+    // EndFrame cancels images that remain unbound after that rebuild.
+    if((!ticket->imageRequest || ticket->source == Source::Mosaic) && ticket->used != m_frame &&
+        (ticket->status.load(std::memory_order_acquire) == Status::Queued ||
+        ticket->status.load(std::memory_order_acquire) == Status::Loading))
+        ticket->cancel.store(true, std::memory_order_relaxed);
+    // A released binding joins the recent idle cache, without claiming a
+    // legacy Request/Use heartbeat in the current frame.
+    if(ticket->used != m_frame) ticket->used = m_frame ? m_frame - 1 : 0;
+}
+
+void ModelLoader::Unbind(Binding& binding)
+{
+    m_bindings.erase(binding.id);
+    m_pending.erase(binding.id);
+    if(auto& ticket = binding.ticket)
+    {
+        auto watchers = m_watchers.find(ticket.get());
+        if(watchers != m_watchers.end())
+        {
+            watchers->second.erase(binding.id);
+            if(watchers->second.empty()) m_watchers.erase(watchers);
+        }
+        Release(ticket);
+    }
+}
+
+void ModelLoader::Update(Binding& binding)
+{
+    Adopt(binding, RequestResource(binding.path, binding.source, binding.image, false, true, &binding.key));
+}
+
+void ModelLoader::Adopt(Binding& binding, const Ticket& ticket)
+{
+    const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : Status::Queued;
+    const bool changed = ticket != binding.ticket || status != binding.status;
+    if(ticket != binding.ticket)
+    {
+        if(binding.ticket)
+        {
+            auto old = std::move(binding.ticket);
+            auto watchers = m_watchers.find(old.get());
+            if(watchers != m_watchers.end())
+            {
+                watchers->second.erase(binding.id);
+                if(watchers->second.empty()) m_watchers.erase(watchers);
+            }
+            Release(old);
+        }
+        binding.ticket = ticket;
+        if(ticket)
+        {
+            ++ticket->bindings;
+            m_watchers[ticket.get()].insert(binding.id);
+            m_unbound.erase(ticket);
+        }
+    }
+    binding.status = status;
+    if(!ticket) m_pending.insert(binding.id);
+    else
+    {
+        m_pending.erase(binding.id);
+        if((status == Status::Ready || status == Status::Failed) && !ticket->scheduled)
+            Schedule(ticket);
+    }
+    if(changed && binding.changed) binding.changed();
+}
+
+void ModelLoader::Refresh(const Ticket& old)
+{
+    if(!old->bindings) return;
+    auto ticket = RequestResource(old->requested, old->source, old->imageRequest, false, true, &old->cacheKey);
+    const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : Status::Queued;
+    if(ticket == old && old->publication == status)
+    {
+        Schedule(old);
+        return;
+    }
+    old->publication = status;
+    const auto found = m_watchers.find(old.get());
+    if(found == m_watchers.end()) return;
+    const auto ids = found->second;
+    for(const auto id : ids)
+        if(auto binding = m_bindings.find(id); binding != m_bindings.end()) Adopt(*binding->second, ticket);
+}
+
+void ModelLoader::Poll()
+{
+    std::vector<Ticket> publications;
+    {
+        std::lock_guard lock(m_mutex);
+        publications.swap(m_publications);
+    }
+    auto pending = std::move(m_pending);
+    m_pending.clear();
+    std::unordered_map<std::string, Ticket> attempted;
+    for(const auto id : pending)
+        if(auto found = m_bindings.find(id); found != m_bindings.end())
+        {
+            auto& binding = *found->second;
+            auto [attempt, inserted] = attempted.try_emplace(binding.key);
+            if(inserted) attempt->second = RequestResource(binding.path, binding.source, binding.image, false, true, &binding.key);
+            Adopt(binding, attempt->second);
+        }
+    for(const auto& ticket : publications) Refresh(ticket);
+    const auto now = std::chrono::steady_clock::now();
+    while(!m_due.empty() && m_due.begin()->first.first <= now)
+    {
+        auto ticket = m_due.begin()->second;
+        m_due.erase(m_due.begin());
+        ticket->scheduled = false;
+        Refresh(ticket);
+    }
+}
 
 QString ModelLoader::Identity(const Job& job, const QString& path)
 {
@@ -159,24 +322,32 @@ ModelLoader::Ticket ModelLoader::RequestImage(const QString& path, Source source
     return RequestResource(path, source, true, false);
 }
 
-ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source source, bool image, bool refresh)
+ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source source, bool image, bool refresh, bool bound, std::string* cachedKey)
 {
     if(path.isEmpty() || m_stopping) return {};
+    // Count every real nonempty path-processing entry, including periodic
+    // resource checks, independently of the caller's binding/cache strategy.
+    if(MatchMetrics::Enabled()) ++MatchMetrics::counters.requests;
     // Lexical keys never stat, canonicalize, search directories or decode.
-    auto keySource = source;
-    const bool absolute = QFileInfo(path).isAbsolute();
-    QString key = path;
-    if(absolute && source != Source::Mosaic && source != Source::Tileset) source = keySource = Source::Direct;
-    else if(source == Source::Data)
+    std::string identity = cachedKey ? *cachedKey : std::string{};
+    if(identity.empty())
     {
-        key = m_dataRoot + path;
-        keySource = Source::Direct;
-    }
-    key = QDir::cleanPath(QDir::fromNativeSeparators(QDir(m_workingDirectory).absoluteFilePath(key)));
+        auto keySource = source;
+        const bool absolute = QFileInfo(path).isAbsolute();
+        QString key = path;
+        if(absolute && source != Source::Mosaic && source != Source::Tileset) source = keySource = Source::Direct;
+        else if(source == Source::Data)
+        {
+            key = m_dataRoot + path;
+            keySource = Source::Direct;
+        }
+        key = QDir::cleanPath(QDir::fromNativeSeparators(QDir(m_workingDirectory).absoluteFilePath(key)));
 #ifdef Q_OS_WIN
-    key = key.toCaseFolded();
+        key = key.toCaseFolded();
 #endif
-    auto identity = (QString::number(static_cast<int>(keySource)) + (image ? ":image:" : ":model:") + key).toStdString();
+        identity = (QString::number(static_cast<int>(keySource)) + (image ? ":image:" : ":model:") + key).toStdString();
+        if(cachedKey) *cachedKey = identity;
+    }
     // A forced read is its own publication. Normal bindings retain their ready
     // cache entry while this caller loads a fresh immutable prototype.
     if(refresh) identity += ":refresh:" + std::to_string(++m_refreshRevision);
@@ -190,7 +361,7 @@ ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source sou
         if(status != Status::Cancelled && !job->cancel.load(std::memory_order_relaxed) &&
             !(status == Status::Failed && now - job->completed >= std::chrono::seconds(2)))
         {
-            job->used = m_frame;
+            if(!bound) job->used = m_frame;
             if((status == Status::Ready || status == Status::Failed) && !job->checking && now >= job->nextCheck)
             {
                 std::lock_guard lock(m_mutex);
@@ -202,15 +373,18 @@ ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source sou
                     m_wake.notify_one();
                 }
             }
+            if(!bound && job->bindings == 0) m_unbound.insert(job);
             return job;
         }
+        m_unbound.erase(job);
         m_entries.erase(found);
     }
     auto job = std::make_shared<Job>();
     job->requested = path;
     job->source = source;
     job->imageRequest = image;
-    job->used = m_frame;
+    job->used = bound ? std::numeric_limits<std::uint64_t>::max() : m_frame;
+    job->cacheKey = identity;
     job->nextCheck = now + m_checkInterval;
     {
         std::lock_guard lock(m_mutex);
@@ -220,39 +394,38 @@ ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source sou
         if(!m_worker.joinable()) m_worker = std::thread([this] { Run(); });
     }
     m_entries.emplace(identity, job);
+    if(!bound) m_unbound.insert(job);
     m_wake.notify_one();
     return job;
 }
 
 bool ModelLoader::Images::Poll(ModelLoader& loader)
 {
+    if(m_loader != &loader || (!m_entries.empty() && m_entries.begin()->second.binding &&
+        !m_entries.begin()->second.binding->Connected(loader)))
+        Clear();
     m_loader = &loader;
-    bool changed = false;
-    for(auto& [path, entry] : m_entries)
-    {
-        auto ticket = loader.RequestImage(QString::fromStdString(path));
-        const auto status = ticket ? ticket->status.load(std::memory_order_acquire) : Status::Queued;
-        changed |= ticket != entry.ticket || status != entry.status;
-        entry = {std::move(ticket), status};
-    }
-    return changed;
+    loader.Poll();
+    return std::exchange(m_dirty, false);
 }
 
 QImage ModelLoader::Images::Read(const std::string& path)
 {
     if(path.empty() || !m_loader) return {};
     auto& entry = m_entries[path];
-    entry.ticket = m_loader->RequestImage(QString::fromStdString(path));
-    entry.status = entry.ticket ? entry.ticket->status.load(std::memory_order_acquire) : Status::Queued;
-    return entry.status == Status::Ready ? entry.ticket->image : QImage{};
+    if(!entry.binding)
+        entry.binding = m_loader->Bind(QString::fromStdString(path), Source::Data, true, [this] { m_dirty = true; });
+    const auto ticket = entry.binding ? entry.binding->Get() : Ticket{};
+    return ticket && entry.binding->State() == Status::Ready ? ticket->image : QImage{};
 }
 
 void ModelLoader::EndFrame()
 {
     std::vector<std::pair<std::string, Ticket>> idle;
-    for(auto it = m_entries.begin(); it != m_entries.end();)
+    for(auto it = m_unbound.begin(); it != m_unbound.end();)
     {
-        auto& job = it->second;
+        const auto& job = *it;
+        if(job->bindings) { it = m_unbound.erase(it); continue; }
         if(job->used == m_frame) { ++it; continue; }
         const auto status = job->status.load(std::memory_order_acquire);
         if(status == Status::Queued || status == Status::Loading || status == Status::Cancelled)
@@ -260,16 +433,23 @@ void ModelLoader::EndFrame()
             job->cancel.store(true, std::memory_order_relaxed);
             auto queued = Status::Queued;
             job->status.compare_exchange_strong(queued, Status::Cancelled, std::memory_order_release);
-            it = m_entries.erase(it);
+            const auto found = m_entries.find(job->cacheKey);
+            if(found != m_entries.end() && found->second == job) m_entries.erase(found);
+            it = m_unbound.erase(it);
         }
         else
         {
-            idle.emplace_back(it->first, job);
+            idle.emplace_back(job->cacheKey, job);
             ++it;
         }
     }
     std::sort(idle.begin(), idle.end(), [](const auto& a, const auto& b) { return a.second->used > b.second->used; });
-    for(std::size_t i = 32; i < idle.size(); ++i) m_entries.erase(idle[i].first);
+    for(std::size_t i = 32; i < idle.size(); ++i)
+    {
+        const auto found = m_entries.find(idle[i].first);
+        if(found != m_entries.end() && found->second == idle[i].second) m_entries.erase(found);
+        m_unbound.erase(idle[i].second);
+    }
 }
 
 void ModelLoader::Run()
@@ -288,9 +468,10 @@ void ModelLoader::Run()
         if(task.check)
         {
             const auto path = Resolve(*job);
-            if(path != job->path || Identity(*job, path).toStdString() != job->identity)
-                job->status.store(Status::Cancelled, std::memory_order_release);
+            const bool changed = path != job->path || Identity(*job, path).toStdString() != job->identity;
+            if(changed) job->status.store(Status::Cancelled, std::memory_order_release);
             job->checkDone.store(true, std::memory_order_release);
+            if(changed) { std::lock_guard lock(m_mutex); m_publications.push_back(job); }
             continue;
         }
         if(!job->cancel.load(std::memory_order_relaxed))
@@ -327,6 +508,7 @@ void ModelLoader::Run()
         job->completed = std::chrono::steady_clock::now();
         job->status.store(cancelled ? Status::Cancelled : (job->model || !job->image.isNull() || job->manifestValidated) ? Status::Ready : Status::Failed,
             std::memory_order_release);
+        { std::lock_guard lock(m_mutex); m_publications.push_back(job); }
     }
 }
 

@@ -89,6 +89,7 @@ CMapImpl::~CMapImpl() = default;
 
 void CMapImpl::RequestRender()
 {
+    if(m_owner) m_owner->PlotChanges().Publish(static_cast<ISceneNode*>(this));
     if(m_owner && m_owner->render())
     {
         m_owner->render()->RequestRender();

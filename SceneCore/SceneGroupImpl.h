@@ -22,7 +22,7 @@ public:
     void AbilityChanged() override { ShowTopChanged(); }
 
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { ShowTopChanged(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override;
 
@@ -39,7 +39,7 @@ public:
     void AbilityChanged() override { ShowTopChanged(); }
 
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { ShowTopChanged(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override;
 };

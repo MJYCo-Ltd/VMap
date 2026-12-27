@@ -136,8 +136,7 @@ public:
     explicit CLabelImpl(ISceneGraph* scene);
     bool SetAttachNode(ISceneNode* node) override;
     bool DisAttachNode(ISceneNode* node) override;
-    ISceneNode* AttachNode() const;
-    ScenePos DrawPos() const;
+    ScenePos DrawPos(ISceneNode* host) const;
     VMAP_ALWAYS_ON_TOP
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
@@ -156,7 +155,6 @@ protected:
     void BoundingBoxColorChanged() override { Touch(); }
     void PixelOffChanged() override { Touch(); }
 
-    ISceneNode* m_attachNode{};
 };
 
 class CMapPointImpl : public IMapPoint, public CPlotNodeBase

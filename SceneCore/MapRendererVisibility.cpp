@@ -3,17 +3,12 @@
 #include "RenderView.h"
 #include "FlashTiming.h"
 #include "RenderMetadata.h"
+#include "AlwaysOnTopCommands.h"
 #include "SceneTraversal.h"
 #include <unordered_map>
 
 namespace MapRendererDetail
 {
-class DepthOriginalCommands : public vsg::Inherit<vsg::Object, DepthOriginalCommands>
-{
-public:
-    vsg::StateCommands commands;
-};
-
 vsg::ref_ptr<vsg::GraphicsPipeline> CloneDepthReadOnlyPipeline(const vsg::GraphicsPipeline* source, bool alwaysOnTop)
 {
     if(!source)
@@ -66,40 +61,14 @@ public:
 
     void apply(vsg::StateGroup& group) override
     {
-        auto* original = group.getObject<DepthOriginalCommands>(RenderMetadata::DepthOriginal);
-        if(m_onTop)
-        {
-            if(!original)
-            {
-                auto stored = DepthOriginalCommands::create();
-                stored->commands = group.stateCommands;
-                group.setObject(RenderMetadata::DepthOriginal, stored);
-                for(auto& command : group.stateCommands)
-                {
-                    if(auto* bind = command ? command->cast<vsg::BindGraphicsPipeline>() : nullptr)
-                    {
-                        // Tiles share source pipelines. Keep commands local to each
-                        // group, but compile one depth variant per source in this visit.
-                        auto [entry, inserted] = m_variants.try_emplace(bind->pipeline.get());
-                        if(inserted) entry->second = CloneDepthReadOnlyPipeline(bind->pipeline, true);
-                        command = vsg::BindGraphicsPipeline::create(entry->second);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        else if(original)
-        {
-            group.stateCommands = original->commands;
-            group.setObject(RenderMetadata::DepthOriginal, {});
-            changed = true;
-        }
+        changed |= ApplyAlwaysOnTopCommands(group, m_onTop, m_variants,
+            [](const vsg::GraphicsPipeline* source) { return CloneDepthReadOnlyPipeline(source, true); });
         group.traverse(*this);
     }
 
     void apply(vsg::Node& node) override
     {
-        if(!targets.contains(&node)) node.traverse(*this);
+        if(!RenderNodeRegistry::IsBusinessGroup(&node)) node.traverse(*this);
     }
 
     bool changed{false};
@@ -148,26 +117,13 @@ using namespace MapRendererDetail;
 void VisibilityRenderer::MatchNodeAbilities(ISceneNode* node)
 {
     struct MatchNodeAbilitiesVisit;
+    if(!SceneTree::RenderMatchIndex::Contains(node, SceneTree::MatchKind::Ability)) return;
     SceneTree::Visit<MatchNodeAbilitiesVisit> visit(node);
     if(!visit) return;
     if(!node)
     {
         return;
     }
-    auto restorePlot = [this](ISceneNode* target)
-    {
-        if(auto* osg = dynamic_cast<IOsgSceneNode*>(target))
-            m_compileNeeded |= ModelSupport::Restore(m_nodes.Group(osg));
-        if(auto* plot = dynamic_cast<CPlotNodeBase*>(target))
-        {
-            m_plots.RestorePlot(plot);
-        }
-        else if(auto* osg = dynamic_cast<IOsgSceneNode*>(target))
-        {
-            ApplyPbrMaterial(m_nodes.Group(osg), SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.08f, 0.55f, false);
-            m_compileNeeded = true;
-        }
-    };
     if(auto* common = node->AsCommonSceneNode())
     {
         if(auto* store = NodeAbilityStore::Of(common))
@@ -208,7 +164,7 @@ void VisibilityRenderer::MatchNodeAbilities(ISceneNode* node)
                     }
                     else if(applied != m_appliedFlashPhase.end())
                     {
-                        restorePlot(node);
+                        m_plots.RestorePlot(dynamic_cast<IOsgSceneNode*>(node));
                     }
                     m_appliedFlashPhase[node] = phase;
                 }
@@ -222,12 +178,12 @@ void VisibilityRenderer::MatchNodeAbilities(ISceneNode* node)
             }
             else if(m_appliedFlashPhase.erase(node) > 0)
             {
-                restorePlot(node);
+                m_plots.RestorePlot(dynamic_cast<IOsgSceneNode*>(node));
                 m_flashStartTime.erase(node);
             }
         }
     }
-    for(auto* child : SceneTree::ChildrenView(node)) MatchNodeAbilities(child);
+    for(auto* child : SceneTree::RenderMatchIndex::Children(node, SceneTree::MatchKind::Ability)) MatchNodeAbilities(child);
 }
 
 void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
@@ -240,7 +196,7 @@ void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
     std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
     {
-        if(!current || !visited.insert(current).second)
+        if(!current || !SceneTree::RenderMatchIndex::Contains(current, SceneTree::MatchKind::Visual) || !visited.insert(current).second)
         {
             return;
         }
@@ -327,24 +283,16 @@ void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
                 m_appliedVisualTint[child] = visible ? 1 : 0;
             }
         }
-        for(auto* child : SceneTree::ChildrenView(current)) collect(child);
+        for(auto* child : SceneTree::RenderMatchIndex::Children(current, SceneTree::MatchKind::Visual)) collect(child);
     };
     collect(node);
     for(auto it = m_appliedVisualTint.begin(); it != m_appliedVisualTint.end();)
     {
         if(tinted.find(it->first) == tinted.end())
         {
-            if(auto* osg = dynamic_cast<IOsgSceneNode*>(it->first))
-                m_compileNeeded |= ModelSupport::Restore(m_nodes.Group(osg));
-            if(auto* point = dynamic_cast<CMapPointImpl*>(it->first); point && point->DrawPoint())
-            {
-                auto* plot = point->DrawPoint();
-                m_plots.RestorePlot(plot);
-            }
-            else if(auto* plot = dynamic_cast<CPlotNodeBase*>(it->first))
-            {
-                m_plots.RestorePlot(plot);
-            }
+            // The registry group includes proxy DrawPoint nodes and nested
+            // business groups; one restoration call covers the actual subtree.
+            m_plots.RestorePlot(dynamic_cast<IOsgSceneNode*>(it->first));
             it = m_appliedVisualTint.erase(it);
         }
         else
@@ -357,79 +305,49 @@ void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
 
 void VisibilityRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
 {
+    const auto revision = SceneTree::RenderMatchIndex::Revision(SceneTree::MatchKind::OnTop);
+    if(m_onTopReady && revision == m_onTopRevision && !m_compileNeeded) return;
+    m_onTopReady = true;
+    m_onTopRevision = revision;
     ApplyAlwaysOnTopVisitor visitor;
-    // Reset the projection for all retained groups, including currently hidden
-    // paths. Only a visible on-top path may promote a shared descendant.
-    for(const auto& [current, visible] : m_plots.LocalVisibility())
-        if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(current))) visitor.targets[group] = false;
+    for(auto* previous : m_onTopNodes)
+        if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(previous))) visitor.targets[group] = false;
+    std::unordered_set<ISceneNode*> promoted;
     const auto collect = [&](const auto& self, ISceneNode* current, bool onTop) -> void
     {
-        if(!current || !m_plots.LocalVisible(current)) return;
+        if(!current || !SceneTree::RenderMatchIndex::Contains(current, SceneTree::MatchKind::OnTop) ||
+           !m_plots.LocalVisible(current)) return;
         if(auto* common = current->AsCommonSceneNode()) onTop = onTop || common->IsAlwasOnTop();
         struct MatchAlwaysOnTopVisit;
         SceneTree::Visit<MatchAlwaysOnTopVisit> visit(current, onTop);
         if(!visit) return;
-        // A shared child may still be promoted by another path. Recompute
-        // every frame so detaching the last on-top parent restores its commands.
-        if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(current)))
-            visitor.targets[group] = onTop;
-        for(auto* child : SceneTree::ChildrenView(current)) self(self, child, onTop);
+        if(onTop)
+        {
+            promoted.insert(current);
+            if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(current))) visitor.targets[group] = true;
+        }
+        for(auto* child : SceneTree::RenderMatchIndex::Children(current, SceneTree::MatchKind::OnTop)) self(self, child, onTop);
     };
     collect(collect, node, inherited);
+    for(auto* previous : m_onTopNodes)
+        if(!promoted.contains(previous)) m_nodes.SetOnTop(dynamic_cast<IOsgSceneNode*>(previous), false);
+    for(auto* current : promoted) m_nodes.SetOnTop(dynamic_cast<IOsgSceneNode*>(current), true);
+    m_onTopNodes = std::move(promoted);
     visitor.Apply();
     m_compileNeeded |= visitor.changed;
 }
 
-void VisibilityRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
+void VisibilityRenderer::SyncAlwaysOnTopOverlay(ISceneNode*, vsg::Group& sceneRoot)
 {
-    if(!node || !m_onTopRoot || !m_plots.LocalVisible(node))
-    {
-        return;
-    }
-    bool onTop = inherited;
-    if(auto* common = node->AsCommonSceneNode())
-    {
-        onTop = onTop || common->IsAlwasOnTop();
-    }
-    struct CollectAlwaysOnTopVisit;
-    SceneTree::Visit<CollectAlwaysOnTopVisit> visit(node, onTop);
-    if(!visit) return;
-    if(onTop && !inherited)
-    {
-        if(auto* osg = dynamic_cast<IOsgSceneNode*>(node))
-        {
-            if(auto* real = m_nodes.Group(osg))
-            {
-                m_onTopRoot->addChild(vsg::ref_ptr<vsg::Node>(real));
-            }
-        }
-        return;
-    }
-    for(auto* child : SceneTree::ChildrenView(node)) CollectAlwaysOnTop(child, onTop);
-}
-
-void VisibilityRenderer::SyncAlwaysOnTopOverlay(ISceneNode* root, vsg::Group& sceneRoot)
-{
-    if(!m_onTopRoot)
-    {
-        return;
-    }
-    vsg::Group::Children previous = m_onTopRoot->children;
-    m_onTopRoot->children.clear();
-    CollectAlwaysOnTop(root, false);
+    if(!m_onTopRoot) return;
     auto& roots = sceneRoot.children;
     if(roots.empty() || roots.back() != m_onTopRoot)
     {
-        roots.erase(std::remove(roots.begin(), roots.end(), m_onTopRoot), roots.end());
+        std::erase(roots, m_onTopRoot);
         roots.push_back(m_onTopRoot);
         m_compileNeeded = true;
     }
-    if(previous != m_onTopRoot->children)
-    {
-        m_compileNeeded = true;
-    }
 }
-
 bool VisibilityRenderer::EnsureVisualDepth(vsg::Window* window, vsg::Viewer* viewer, vsg::Node* scene)
 {
     if(m_visualDepthInitialization != VisualDepthInitialization::Pending)
@@ -470,7 +388,7 @@ void VisibilityRenderer::CaptureVisualDepths(ISceneNode* root, vsg::Window* wind
     std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* current)
     {
-        if(!current || !visited.insert(current).second)
+        if(!current || !SceneTree::RenderMatchIndex::Contains(current, SceneTree::MatchKind::Visual) || !visited.insert(current).second)
         {
             return;
         }
@@ -507,17 +425,16 @@ void VisibilityRenderer::CaptureVisualDepths(ISceneNode* root, vsg::Window* wind
                 m_visualDepthMaps.erase(visual);
             }
         }
-        for(auto* child : SceneTree::ChildrenView(current)) collect(child);
+        for(auto* child : SceneTree::RenderMatchIndex::Children(current, SceneTree::MatchKind::Visual)) collect(child);
     };
     collect(root);
 }
 
-void VisibilityRenderer::Setup(vsg::Group& sceneRoot, vsg::Switch& colorOnly)
+void VisibilityRenderer::Setup(vsg::Group& sceneRoot, vsg::Switch&)
 {
     m_flatRoot = vsg::Group::create();
     sceneRoot.addChild(m_flatRoot);
-    m_onTopRoot = vsg::Group::create();
-    colorOnly.addChild(kColorOnlyMask, m_onTopRoot);
+    m_onTopRoot = m_nodes.CreateOverlay();
 }
 
 void VisibilityRenderer::MatchAbilities(ISceneNode* root, double frameSeconds)
@@ -529,6 +446,7 @@ void VisibilityRenderer::MatchAbilities(ISceneNode* root, double frameSeconds)
 
 void VisibilityRenderer::Retire(const std::unordered_set<const void*>& retired)
 {
+    std::erase_if(m_onTopNodes, [&](auto* node) { return retired.contains(node); });
     std::erase_if(m_appliedFlashPhase, [&](const auto& item) { return retired.contains(item.first); });
     std::erase_if(m_flashStartTime, [&](const auto& item) { return retired.contains(item.first); });
     std::erase_if(m_appliedVisualTint, [&](const auto& item) { return retired.contains(item.first); });

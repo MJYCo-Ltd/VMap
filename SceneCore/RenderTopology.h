@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Inner/IOsgSceneNode.h>
+#include "MatchMetrics.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
@@ -16,6 +17,7 @@ namespace SceneTree
 class RenderTopology
 {
 public:
+    struct Parent { ISceneNode* node; std::size_t index; };
     struct Entry
     {
         IOsgSceneNode* internal{};
@@ -26,9 +28,15 @@ public:
     // Read only renderer-owned data and weak lifetimes; no business edge lock.
     bool CanReuse(std::uint64_t revision, ISceneNode* root) const
     {
-        return m_ready && m_revision == revision && m_root == root && m_reusable &&
-            std::none_of(m_entries.begin(), m_entries.end(), [](const auto& item)
-                { return item.second.lifetime.expired(); });
+        if(!m_ready || m_revision != revision || m_root != root || !m_reusable) return false;
+        const auto lifetimeRevision = IOsgSceneNode::LifetimeRevision();
+        if(m_lifetimeRevision == lifetimeRevision) return true;
+        // Other windows can retire nodes independently. Check weak tokens only
+        // after a retirement, without rebuilding an unaffected scene's topology.
+        if(std::any_of(m_entries.begin(), m_entries.end(), [](const auto& item)
+            { return item.second.lifetime.expired(); })) return false;
+        m_lifetimeRevision = lifetimeRevision;
+        return true;
     }
 
     template<class ReadChildren>
@@ -37,6 +45,7 @@ public:
         const bool same = m_ready && m_revision == revision && m_root == root && m_reusable;
         if(CanReuse(revision, root)) return false;
 
+        const auto lifetimeRevision = IOsgSceneNode::LifetimeRevision();
         decltype(m_entries) next;
         std::vector<ISceneNode*> pending{root};
         m_reusable = true;
@@ -77,9 +86,17 @@ public:
                 m_changedParents.insert(node);
         }
         m_entries = std::move(next);
+        m_parents.clear();
+        for(const auto& [node, entry] : m_entries)
+        {
+            m_parents.try_emplace(node);
+            for(std::size_t index = 0; index < entry.children.size(); ++index)
+                m_parents[entry.children[index]].push_back({node, index});
+        }
         m_root = root;
         m_revision = revision;
         m_ready = true;
+        m_lifetimeRevision = lifetimeRevision;
         ++m_rebuilds;
         return true;
     }
@@ -90,14 +107,17 @@ public:
         return found == m_entries.end() ? std::span<ISceneNode* const>{} : found->second.children;
     }
     const auto& Entries() const { return m_entries; }
+    const auto& Parents() const { return m_parents; }
     const auto& ChangedParents() const { return m_changedParents; }
     std::uint64_t Rebuilds() const { return m_rebuilds; }
 
 private:
     std::unordered_map<ISceneNode*, Entry> m_entries;
+    std::unordered_map<ISceneNode*, std::vector<Parent>> m_parents;
     std::unordered_set<ISceneNode*> m_changedParents;
     ISceneNode* m_root{};
     std::uint64_t m_revision{}, m_rebuilds{};
+    mutable std::uint64_t m_lifetimeRevision{};
     bool m_ready{}, m_reusable{true};
 };
 
@@ -120,6 +140,7 @@ public:
 };
 inline std::span<ISceneNode* const> ChildrenView(ISceneNode* node)
 {
+    if(MatchMetrics::Enabled()) ++MatchMetrics::counters.children;
     return RenderReadScope::Children(node);
 }
 
@@ -132,15 +153,10 @@ public:
     void Reset(const RenderTopology& topology)
     {
         m_topology = &topology;
-        m_parents.clear();
         m_children.clear();
         m_usedParents.clear();
-        for(const auto& [node, entry] : topology.Entries())
-        {
-            m_parents.try_emplace(node);
-            for(std::size_t index = 0; index < entry.children.size(); ++index)
-                m_parents[entry.children[index]].push_back({node, index});
-        }
+        m_selected.clear();
+        m_full = false;
     }
     void Begin(bool full = false)
     {
@@ -156,14 +172,14 @@ public:
     void Full() { m_full = true; }
     void Select(ISceneNode* node)
     {
-        if(m_full || !m_parents.contains(node) || m_selected.contains(node)) return;
+        if(m_full || !m_topology->Parents().contains(node) || m_selected.contains(node)) return;
         m_pending.assign(1, node);
         while(!m_pending.empty())
         {
             auto* current = m_pending.back();
             m_pending.pop_back();
             if(!m_selected.insert(current).second) continue;
-            for(const auto& [parent, index] : m_parents.at(current))
+            for(const auto& [parent, index] : m_topology->Parents().at(current))
             {
                 auto& children = m_children[parent];
                 if(children.nodes.empty()) m_usedParents.push_back(parent);
@@ -177,9 +193,9 @@ public:
     }
     bool Contains(ISceneNode* node) const
     {
-        return m_full ? m_parents.contains(node) : m_selected.contains(node);
+        return m_full ? m_topology->Parents().contains(node) : m_selected.contains(node);
     }
-    std::size_t Count() const { return m_full ? m_parents.size() : m_selected.size(); }
+    std::size_t Count() const { return m_full ? m_topology->Parents().size() : m_selected.size(); }
     std::span<ISceneNode* const> Children(ISceneNode* node) const
     {
         if(m_full) return m_topology->Children(node);
@@ -188,9 +204,7 @@ public:
     }
 private:
     const RenderTopology* m_topology{};
-    struct Parent { ISceneNode* node; std::size_t index; };
     struct SelectedChildren { std::vector<ISceneNode*> nodes; std::vector<std::size_t> indices; };
-    std::unordered_map<ISceneNode*, std::vector<Parent>> m_parents;
     std::unordered_map<ISceneNode*, SelectedChildren> m_children;
     std::vector<ISceneNode*> m_usedParents, m_pending;
     std::unordered_set<ISceneNode*> m_selected;

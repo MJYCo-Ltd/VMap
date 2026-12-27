@@ -87,7 +87,7 @@ public:
     void HandleMouseDblClick(MouseButtonMask mask, int x, int y);
 
 protected:
-    void VisibleChanged() override {}
+    void VisibleChanged() override { RequestRender(); }
     void PickStateChanged() override {}
     void ShowTopChanged() override { RequestRender(); }
     void DateChanged() override;
