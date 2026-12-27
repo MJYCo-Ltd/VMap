@@ -188,7 +188,8 @@ void InitializeWorld(vsgCs::WorldNode& world, vsg::ref_ptr<vsg::Viewer> viewer)
 }
 
 QtRender::QtRender(QtSceneGraph* scene):
-    m_scene(scene)
+    m_scene(scene),
+    m_frame(std::make_unique<RenderFrameState>())
 {
 }
 
@@ -265,6 +266,7 @@ CameraSnapshot QtRender::cameraSnapshot() const
 
 bool QtRender::SetupViewer()
 {
+    SceneNodeLifetime::Frame businessFrame(m_scene->NodeLifetime());
     if(!m_testFailInitializationConsumed && qEnvironmentVariableIntValue("VMAP_TEST_RENDER_INIT_FAIL_ONCE") == 1)
     {
         m_testFailInitializationConsumed = true;
@@ -349,7 +351,7 @@ bool QtRender::SetupViewer()
     // the first compile below includes any HDR targets rebuilt by this call.
     SyncSurfaceSize();
     std::shared_lock gate(SceneRuntime::DeviceGate());
-    m_mapRenderer->Match();
+    MatchFrame();
 
     if(m_mapRenderer->TakeWorldInitRequest())
     {
@@ -364,7 +366,7 @@ bool QtRender::SetupViewer()
     {
         viewPort->RequestHome();
     }
-    m_mapRenderer->Match();
+    MatchFrame();
     SyncManipulatorToView();
     if(m_manipulator)
     {
@@ -451,7 +453,7 @@ void QtRender::ResetResources()
     m_renderGraph = {};
     m_hudGraph = {};
     m_manipulator = {};
-    m_fallbackControl = {};
+    m_controlWorld = nullptr;
     m_mapRenderer.reset();
     m_appliedHomeRevision = 0;
     m_rotateMjd = 0.0;
@@ -642,7 +644,10 @@ void QtRender::SyncSurfaceSize(bool resizeWindow)
     const auto current = window->extent2D();
     if(resizeWindow && (static_cast<int>(current.width) != pixelWidth || static_cast<int>(current.height) != pixelHeight))
     {
-        m_gpuFrames.Drain();
+        {
+            std::shared_lock gate(SceneRuntime::DeviceGate());
+            m_gpuFrames.Drain();
+        }
         std::unique_lock gate(SceneRuntime::DeviceGate());
         window->resize();
     }
@@ -656,10 +661,11 @@ void QtRender::SyncSurfaceSize(bool resizeWindow)
         m_mapRenderer->PrepareLightingCompile();
         m_viewer->compile();
     }
-    const auto snapshot = view->Snapshot();
-    if(snapshot.width != width || snapshot.height != height)
+    if(m_surfaceWidth != width || m_surfaceHeight != height)
     {
         view->SetSurfaceSize(width, height);
+        m_surfaceWidth = width;
+        m_surfaceHeight = height;
     }
 }
 
@@ -669,19 +675,26 @@ void QtRender::SyncManipulatorToView()
     {
         return;
     }
-    const auto view = m_scene->mainQtWindow()->mainView()->Snapshot();
-    if(view.homeRevision == m_appliedHomeRevision && m_appliedHomeRevision != 0)
+    const auto& view = m_frame->view;
+    if(view.homeRevision == m_appliedHomeRevision && m_frame->map.worldRevision == m_appliedMapRevision && m_homeApplied)
     {
         return;
     }
-    const bool map2d = m_scene->mapImpl() && m_scene->mapImpl()->GetMapType() == MAP_2D;
+    const bool map2d = m_frame->map.dimension == MAP_2D;
     const auto& point = view.viewPoint;
     const auto center = GeoMath::GeodeticToEcef(point.stPos.dX, point.stPos.dY, point.stPos.dZ);
     m_manipulator->ApplyViewPoint(center, std::max(1.0, static_cast<double>(point.fDistance)),
                                   point.fAzimuth, point.fElev, map2d);
     m_appliedHomeRevision = view.homeRevision;
+    m_appliedMapRevision = m_frame->map.worldRevision;
+    m_homeApplied = true;
 }
 
+void QtRender::MatchFrame()
+{
+    *m_frame = m_mapRenderer->SnapshotFrame();
+    m_mapRenderer->Match(*m_frame);
+}
 void QtRender::EnsureManipulator()
 {
     if(!m_viewer || !m_mapRenderer)
@@ -689,54 +702,42 @@ void QtRender::EnsureManipulator()
         return;
     }
     auto world = m_mapRenderer->worldNode();
-    if(m_manipulator ? m_manipulator->World() == world.get() : (!world && m_fallbackControl))
+    if(m_manipulator && m_controlWorld == world.get())
     {
         return;
     }
     auto& handlers = m_viewer->getEventHandlers();
     handlers.erase(std::remove_if(handlers.begin(), handlers.end(), [this](const vsg::ref_ptr<vsg::Visitor>& handler)
     {
-        return handler.get() == m_manipulator.get() || handler.get() == m_fallbackControl.get();
+        return handler.get() == m_manipulator.get();
     }), handlers.end());
     m_manipulator = {};
-    m_fallbackControl = {};
-    if(world)
-    {
-        m_manipulator = MapControl::create(world, m_mapRenderer->camera());
-        m_viewer->addEventHandler(m_manipulator);
-    }
-    else
-    {
-        m_fallbackControl = vsg::Trackball::create(
-            m_mapRenderer->camera(),
-            vsg::EllipsoidModel::create(GeoMath::SemiMajorAxis(), GeoMath::SemiMinorAxis()));
-        m_viewer->addEventHandler(m_fallbackControl);
-    }
+    // An empty geospatial world supplies the same input/lock/tracking contract
+    // for models, fallback Earth and custom scenes without a tileset world.
+    m_controlWorld = world.get();
+    m_manipulator = MapControl::create(world ? world : vsgCs::WorldNode::create(), m_mapRenderer->camera());
+    m_viewer->addEventHandler(m_manipulator);
     m_appliedHomeRevision = 0;
+    m_homeApplied = false;
     m_rotateMjd = 0.0;
 }
 
 void QtRender::MatchViewControl()
 {
-    auto* map = m_scene ? m_scene->mapImpl() : nullptr;
-    if(!m_manipulator || !map)
+    if(!m_manipulator)
     {
         return;
     }
-    const auto state = map->Snapshot();
-    const bool map2d = state.type == MAP_2D;
+    const auto& state = m_frame->map;
+    const bool map2d = state.dimension == MAP_2D;
     m_manipulator->SetMode(map2d, state.lockView);
-    const auto* mainWindow = m_scene->mainQtWindow();
-    m_manipulator->SetTracking(mainWindow && mainWindow->mainView() && mainWindow->mainView()->GetTrackNode());
+    m_manipulator->SetTracking(m_frame->view.trackNode != nullptr);
     if(!state.selfRotate || map2d)
     {
         m_rotateMjd = 0.0;
         return;
     }
-    const double simulation = state.simulationTime;
-    const double mjd = simulation > 1.0
-        ? simulation
-        : VMap::Detail::ToMjd(QDateTime::currentMSecsSinceEpoch());
+    const double mjd = m_frame->sky.simulationMjd;
     if(m_rotateMjd > 0.0)
     {
         constexpr double kEarthTurnsPerDay = 1.00273781191135448;
@@ -752,7 +753,7 @@ void QtRender::ApplyTrackNode()
     {
         return;
     }
-    auto* track = m_scene->mainQtWindow()->mainView()->GetTrackNode();
+    auto* track = m_frame->view.trackNode;
     if(!track)
     {
         return;
@@ -772,6 +773,8 @@ void QtRender::CaptureFrame()
     }
     auto* viewPort = m_scene->mainQtWindow()->mainView();
     auto* qtWindow = m_scene->mainQtWindow();
+    // Capture may be cancelled/restarted while this frame is submitted. Use a
+    // fresh session revision here; image delivery validates it once more.
     const auto state = viewPort->Snapshot();
     if(!state.capturing)
     {
@@ -819,6 +822,7 @@ void QtRender::PublishCameraSnapshot()
 
 void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
 {
+    SceneNodeLifetime::Frame businessFrame(m_scene->NodeLifetime());
     if(!m_ready.load() || !m_viewer) return;
     auto window = m_mapRenderer->window();
     if(!window->visible())
@@ -827,7 +831,12 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
         UpdateRender();
         return;
     }
-    m_gpuFrames.Begin();
+    {
+        // Fence completion/reset must not overlap another window's device-idle
+        // operation. Release before resize/acquisition can need exclusive access.
+        std::shared_lock gate(SceneRuntime::DeviceGate());
+        m_gpuFrames.Begin();
+    }
     SyncSurfaceSize();
     if(!m_viewer->advanceToNextFrame())
     {
@@ -838,7 +847,7 @@ void QtRender::Frame(std::pair<std::uint64_t, std::int64_t>* presentation)
     std::shared_lock gate(SceneRuntime::DeviceGate());
     if(m_mapRenderer)
     {
-        m_mapRenderer->Match();
+        MatchFrame();
     }
     if(m_mapRenderer && m_mapRenderer->TakeWorldInitRequest())
     {

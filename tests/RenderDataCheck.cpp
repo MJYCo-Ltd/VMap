@@ -36,6 +36,57 @@ void CheckRenderNodes()
     // subtree keeps the same instance while its business links remain attached.
     Require(scene.Synchronize({source}).empty() && scene.Find(&first) == original.get(),
             "retained business links preserve render resources");
+    struct CountRecords : vsg::Inherit<vsg::Node, CountRecords>
+    {
+        mutable int records{};
+        using Inherit::accept;
+        void accept(vsg::RecordTraversal&) const override { ++records; }
+    };
+    auto leaf = CountRecords::create();
+    original->addChild(leaf);
+    auto record = vsg::RecordTraversal::create();
+    original->accept(*record);
+    Require(leaf->records == 1, "registry groups participate in real VSG RecordTraversal dispatch");
+    scene.SetVisible(&first, false);
+    original->accept(*record);
+    Require(leaf->records == 1 && original->children.size() == 1,
+            "hidden local gate suppresses recording while retaining cached children");
+    struct Inspect : vsg::ConstVisitor
+    {
+        int leaves{};
+        void apply(const vsg::Node& node) override
+        {
+            leaves += dynamic_cast<const CountRecords*>(&node) != nullptr;
+            node.traverse(*this);
+        }
+    } inspect;
+    original->accept(inspect);
+    Require(inspect.leaves == 1, "hidden groups remain visible to compile and inspection traversals");
+    scene.SetVisible(&first, true);
+    original->accept(*record);
+    Require(leaf->records == 2 && scene.Group(&first) == original.get(),
+            "show restores recording without replacing its render identity");
+    auto sharedParent = vsg::ref_ptr<vsg::Group>(scene.Group(&second));
+    sharedParent->addChild(original);
+    auto root = vsg::Group::create();
+    root->addChild(original);
+    root->addChild(sharedParent);
+    scene.SetVisible(&second, false);
+    root->accept(*record);
+    Require(leaf->records == 3, "a hidden parent leaves the other shared path recordable");
+    scene.SetVisible(&first, false);
+    root->accept(*record);
+    Require(leaf->records == 3, "hiding the shared node gates every path");
+    scene.SetVisible(&first, true);
+    scene.SetVisible(&second, true);
+    root->children.erase(root->children.begin());
+    root->accept(*record);
+    Require(leaf->records == 4, "the remaining shared parent records after another path is detached");
+    scene.SetVisible(&second, false);
+    root->accept(*record);
+    Require(leaf->records == 4, "hiding the last visible path suppresses all recording");
+    root = {};
+    sharedParent = {};
     Require(scene.Synchronize({}).contains(&first) && !scene.Find(&first),
             "removed nodes release their scene registry and invalidate cache keys");
     Require(original->referenceCount() == 1, "removed group is no longer retained by registry");

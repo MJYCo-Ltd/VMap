@@ -14,6 +14,7 @@
 #include <Plot/SatelliteShow/ISatellite.h>
 
 #include <QFileInfo>
+#include <QDebug>
 
 #include <algorithm>
 #include <unordered_set>
@@ -55,6 +56,8 @@ CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
     m_spaceEnv(scene)
 {
     m_state.type = type;
+    m_state.dimension = type == MAP_2D ? MAP_2D : MAP_3D;
+    m_state.source = type == MAP_USER ? MapSource::None : MapSource::Default;
     m_state.imageryDir = ResourcePaths::ImageryTemplate();
     m_state.layers.push_back({"earth-image", true});
     m_state.worldRevision = 1;
@@ -105,14 +108,6 @@ void CMapImpl::DateChanged()
         }
     }
     RequestRender();
-}
-
-MapBusinessState CMapImpl::Snapshot() const
-{
-    std::scoped_lock lock(m_propertyMutex, m_stateMutex);
-    auto state = m_state;
-    state.simulationTime = m_dMJD;
-    return state;
 }
 
 double CMapImpl::getSimulationTime()
@@ -231,26 +226,78 @@ void CMapImpl::SetLayerVisible(CMapLayerImpl* layer, bool visible)
 }
 
 
-bool CMapImpl::LoadUserMap(const std::string& sFileName, bool bRef, bool)
+bool CMapImpl::LoadUserMap(const std::string& sFileName, bool bRef, bool refresh)
 {
     if(sFileName.empty()) return false;
-    const std::string path = ResourcePaths::Resolve(sFileName, bRef ? ResourcePaths::Search::Data : ResourcePaths::Search::Direct).toStdString();
-    if(QFileInfo(QString::fromStdString(path)).suffix().compare("earth", Qt::CaseInsensitive) == 0)
+    auto path = ResourcePaths::Resolve(sFileName, bRef ? ResourcePaths::Search::Data : ResourcePaths::Search::Direct);
+    QFileInfo info(path);
+    if(info.isDir())
     {
-        return false;
+        path = info.absoluteFilePath() + "/tileset.json";
+        info.setFile(path);
     }
-    if(!QFileInfo::exists(QString::fromStdString(path)))
-    {
-        return false;
-    }
+    const auto lower = info.fileName().toLower();
+    if(!info.isFile() || lower.endsWith(".earth") || lower.endsWith(".earth.template")) return false;
+    const auto resolved = info.absoluteFilePath().toStdString();
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        m_state.userMapPath = path;
-        m_state.type = MAP_USER;
-        ++m_state.worldRevision;
+        if(!refresh)
+        {
+            if(m_state.pendingWorld && m_state.pendingWorld->source == MapSource::User &&
+                m_state.pendingWorld->path == resolved) return true;
+            if(!m_state.pendingWorld && m_state.source == MapSource::User && m_state.userMapPath == resolved) return true;
+        }
+        m_state.pendingWorld = MapWorldRequest{MapSource::User, MAP_3D, resolved, ++m_nextWorldRevision, refresh};
     }
     RequestRender();
-    m_observers.Notify([&](IMapMessageObserver* observer) { observer->MapTypeChanged(MAP_USER); });
+    return true;
+}
+
+void CMapImpl::SnapshotFrame(MapBusinessState& map, CSpaceEnvImpl::SkySnapshot& sky)
+{
+    // Same order as UpdateDate -> DateChanged -> UpdateSky, so this frame's
+    // business time and ephemeris cannot straddle a concurrent date update.
+    std::scoped_lock lock(m_propertyMutex, m_stateMutex);
+    map = m_state;
+    map.simulationTime = m_dMJD;
+    sky = m_spaceEnv.SnapshotSky();
+}
+
+bool CMapImpl::ApplyWorldResult(const MapWorldResult& result)
+{
+    MapType applied = MAP_USER;
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(!m_state.pendingWorld || m_state.pendingWorld->revision != result.revision)
+        {
+            qInfo() << "Ignored stale map completion:" << result.revision;
+            return false;
+        }
+        m_state.lastWorldResult = result;
+        if(result.success)
+        {
+            const auto& request = *m_state.pendingWorld;
+            m_state.source = request.source;
+            m_state.dimension = request.dimension;
+            m_state.userMapPath = request.path;
+            m_state.worldRevision = request.revision;
+            m_state.type = request.source == MapSource::User ? MAP_USER : request.dimension;
+            applied = m_state.type;
+        }
+        m_state.pendingWorld.reset();
+    }
+    RequestRender();
+    if(result.success)
+    {
+        const auto notify = [this, applied]
+        {
+            m_observers.Notify([&](IMapMessageObserver* observer) { observer->MapTypeChanged(applied); });
+        };
+        // QtRender lives on the owning UI thread and is destroyed before this
+        // map. Queued deliveries disappear with that context on scene teardown.
+        if(m_owner && m_owner->render()) QMetaObject::invokeMethod(m_owner->render(), notify, Qt::AutoConnection);
+        else notify();
+    }
     return true;
 }
 
@@ -453,17 +500,15 @@ void CMapImpl::ClearLayers()
 
 void CMapImpl::ChangeMapType(MapType type)
 {
+    if(type != MAP_2D && type != MAP_3D) return;
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
-        if(type == m_state.type) return;
-        m_state.type = type;
-    }
-    if(m_owner && m_owner->mainQtWindow() && m_owner->mainQtWindow()->mainView())
-    {
-        m_owner->mainQtWindow()->mainView()->RequestHome();
+        if(m_state.pendingWorld && m_state.pendingWorld->source == MapSource::Default &&
+            m_state.pendingWorld->dimension == type) return;
+        if(!m_state.pendingWorld && m_state.source == MapSource::Default && m_state.dimension == type) return;
+        m_state.pendingWorld = MapWorldRequest{MapSource::Default, type, {}, ++m_nextWorldRevision, false};
     }
     RequestRender();
-    m_observers.Notify([&](IMapMessageObserver* observer) { observer->MapTypeChanged(type); });
 }
 
 void CMapImpl::SetEarthSelfRotate(bool on)

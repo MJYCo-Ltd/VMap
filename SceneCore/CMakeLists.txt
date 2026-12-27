@@ -28,6 +28,7 @@ add_library(SceneCore SHARED
     MapRendererLighting.cpp
     MapRendererMaterials.cpp
     MapRendererWorld.cpp
+    MapRendererTerrain.cpp
     MapRendererGeometry.cpp
     MapRendererVisibility.cpp
     MapRendererPlots.cpp

@@ -1,6 +1,7 @@
 #include "VisualDepth.h"
 #include "GeoMath.h"
 #include "SceneRuntime.h"
+#include "SceneGpu.h"
 
 #include <vsg/all.h>
 
@@ -162,15 +163,12 @@ bool VisualDepthPass::Setup(vsg::ref_ptr<vsg::Window> window, vsg::ref_ptr<vsg::
     m_depthImage->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     m_depthImage->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    auto context = vsg::Context::create(m_device);
     auto colorView = vsg::createImageView(m_device, colorImage, VK_IMAGE_ASPECT_COLOR_BIT);
     auto depthView = vsg::createImageView(m_device, m_depthImage, VK_IMAGE_ASPECT_DEPTH_BIT);
     if(!colorView || !depthView)
     {
         return false;
     }
-    (void)context;
-
     m_framebuffer = vsg::Framebuffer::create(renderPass, vsg::ImageViews{colorView, depthView}, kSize, kSize, 1);
     m_depthBuffer = vsg::createBufferAndMemory(
         m_device,
@@ -301,6 +299,7 @@ bool VisualDepthPass::Compile(vsg::Viewer* viewer)
         compileTraversal->add(*m_framebuffer, m_task->transferTask, m_view);
         for(auto& context : compileTraversal->contexts)
         {
+            SceneGpu::IsolateStaging(*context);
             context->renderPass = m_framebuffer->getRenderPass();
             context->reserve(collect.requirements);
         }

@@ -20,7 +20,7 @@ QtSceneGraph::QtSceneGraph(SceneGraphType type):
 
     if(type == SCENEGRAPH_3D || type == SCENEGRAPH_2D || type == SCENEGRAPH_USER_EARTH)
     {
-        const MapType mapType = (type == SCENEGRAPH_2D) ? MAP_2D : MAP_3D;
+        const MapType mapType = type == SCENEGRAPH_USER_EARTH ? MAP_USER : (type == SCENEGRAPH_2D ? MAP_2D : MAP_3D);
         m_map = new CMapImpl(this, this, mapType);
         m_userRoot->AddSceneNode(m_map);
     }

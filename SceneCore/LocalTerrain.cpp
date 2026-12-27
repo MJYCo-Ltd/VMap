@@ -576,6 +576,10 @@ struct LocalTerrainWorker::State
             return result;
         }
         const std::string key=Key(r)+"|"+std::to_string(r.native->TerrainRevision())+"|"+std::to_string(TerrainDensity(*r.native));
+        // Progressive snapshots remain fully renderable, but must not evict
+        // completed views from the four-entry geometry history. Compatibility
+        // still requires the exact terrain revision and sampling density.
+        std::vector<std::shared_ptr<const LocalTerrainGeometry>> transientGeometry;
         auto found=focus.Find(key);
         result->geometryCacheHit=found!=nullptr;
         if(!found)
@@ -637,7 +641,12 @@ struct LocalTerrainWorker::State
                 }
                 else geometries.push_back(base.chunks[i]->geometry);
             }
-            found=&focus.Insert(key,std::move(geometries));
+            if(r.native->Ready()) found=&focus.Insert(key,std::move(geometries));
+            else
+            {
+                transientGeometry=std::move(geometries);
+                found=&transientGeometry;
+            }
         }
         for(size_t i=0;i<base.chunks.size();++i)
         {

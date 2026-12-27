@@ -4,6 +4,8 @@
 #include <Inner/PointSequence.h>
 using namespace PointSequence;
 #include "QtSceneGraph.h"
+#include "QtWindow.h"
+#include "QtViewPort.h"
 #include <Inner/IOsgSceneNode.h>
 #include "HudNodes.h"
 #include "SpaceEnv.h"
@@ -288,48 +290,74 @@ CPlot::CPlot(ISceneGraph* scene):
 {
 }
 
-CPlot::~CPlot()
-{
-    for(auto* node : m_nodes)
-    {
-        if(auto* group = dynamic_cast<CSceneGroupImpl*>(node)) delete group;
-        else if(auto* point = dynamic_cast<CPointImpl*>(node)) delete point;
-        else if(auto* line = dynamic_cast<CLineImpl*>(node)) delete line;
-        else if(auto* polygon = dynamic_cast<CPolygonImpl*>(node)) delete polygon;
-        else if(auto* label = dynamic_cast<CLabelImpl*>(node)) delete label;
-        else if(auto* mapPoint = dynamic_cast<CMapPointImpl*>(node)) delete mapPoint;
-        else if(auto* mapLine = dynamic_cast<CMapLineImpl*>(node)) delete mapLine;
-        else if(auto* mapPolygon = dynamic_cast<CMapPolygonImpl*>(node)) delete mapPolygon;
-        else if(auto* location = dynamic_cast<CMapLocationImpl*>(node)) delete location;
-        else if(auto* hudText = dynamic_cast<CHudTextImpl*>(node)) delete hudText;
-        else if(auto* hudImage = dynamic_cast<CHudImageImpl*>(node)) delete hudImage;
-        else if(auto* hudButton = dynamic_cast<CHudButtonImpl*>(node)) delete hudButton;
-        else if(auto* hudLayout = dynamic_cast<CHudLayoutImpl*>(node)) delete hudLayout;
-        else if(auto* background = dynamic_cast<CSpaceBackGroundImpl*>(node)) delete background;
-        else if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node)) delete satellite;
-        else if(auto* orbit = dynamic_cast<COribitImpl*>(node)) delete orbit;
-        else if(auto* image = dynamic_cast<CImageImpl*>(node)) delete image;
-        else if(auto* cover = dynamic_cast<CMapCoverImageImpl*>(node)) delete cover;
-        else if(auto* polygon3d = dynamic_cast<CPolygon3DImpl*>(node)) delete polygon3d;
-        else if(auto* mapPolygon3d = dynamic_cast<CMapPolygon3DImpl*>(node)) delete mapPolygon3d;
-        else if(auto* model = dynamic_cast<CSceneModelImpl*>(node)) delete model;
-        else if(auto* cone = dynamic_cast<CConeSensorImpl*>(node)) delete cone;
-        else if(auto* box = dynamic_cast<CBoxSensorImpl*>(node)) delete box;
-        else if(auto* scone = dynamic_cast<CSConeSensorImpl*>(node)) delete scone;
-        else if(auto* ellipsoid = dynamic_cast<CEllipsoidSensorImpl*>(node)) delete ellipsoid;
-        else if(auto* radar = dynamic_cast<CRadarSensorImpl*>(node)) delete radar;
-        else if(auto* beam = dynamic_cast<CBeamSensorImpl*>(node)) delete beam;
-        else if(auto* donut = dynamic_cast<CDonutImpl*>(node)) delete donut;
-        else if(auto* flash = dynamic_cast<CFlashGroupImpl*>(node)) delete flash;
-        else if(auto* scale = dynamic_cast<CScaleGroupImpl*>(node)) delete scale;
-        else if(auto* lod = dynamic_cast<CLodGroupImpl*>(node)) delete lod;
-        else if(auto* camera = dynamic_cast<CCameraGroupImpl*>(node)) delete camera;
-        else if(auto* attitude = dynamic_cast<CAttitudeGroupImpl*>(node)) delete attitude;
-        else if(auto* screen = dynamic_cast<CScreenGroupImpl*>(node)) delete screen;
-        else if(auto* visual = dynamic_cast<CVisualGroupImpl*>(node)) delete visual;
-    }
-}
+CPlot::~CPlot() = default;
 
+void CPlot::FreeNoUseSceneNode()
+{
+    auto* scene = dynamic_cast<QtSceneGraph*>(m_pSceneGraph);
+    if(!scene) return;
+    SceneNodeLifetime::Owners retired;
+    {
+        std::lock_guard edges(SceneTree::edgeMutex);
+        std::lock_guard nodes(m_nodesMutex);
+        std::unordered_set<ISceneNode*> retained;
+        std::vector<ISceneNode*> pending{scene->userRoot()};
+        if(auto* map = scene->mapImpl())
+        {
+            pending.push_back(map);
+            pending.push_back(map->GetSpaceEnv());
+            // Hidden layers still own business membership, although absent
+            // from the visible render projection.
+            std::lock_guard state(map->m_stateMutex);
+            for(const auto& layer : map->m_layers)
+                pending.insert(pending.end(), layer->m_nodes.begin(), layer->m_nodes.end());
+        }
+        if(auto* window = scene->mainQtWindow())
+            if(auto* view = window->mainView())
+            {
+                pending.push_back(view->GetTrackNode());
+                if(auto* hud = view->hudImpl())
+                    for(auto* child : hud->Children()) pending.push_back(child);
+            }
+        for(;;)
+        {
+            while(!pending.empty())
+            {
+                auto* node = pending.back();
+                pending.pop_back();
+                if(!node || !retained.insert(node).second) continue;
+                const auto children = SceneTree::Children(node);
+                pending.insert(pending.end(), children.begin(), children.end());
+                if(auto* layout = dynamic_cast<CHudLayoutImpl*>(node))
+                    for(auto* child : layout->Children()) pending.push_back(child);
+                if(auto* label = dynamic_cast<CLabelImpl*>(node)) pending.push_back(label->AttachNode());
+                if(auto* env = dynamic_cast<CSpaceEnvImpl*>(node)) pending.push_back(env->BackgroundImpl());
+            }
+            // A directly attached private draw proxy must retain its owner.
+            for(const auto& owner : m_nodes)
+            {
+                auto* node = dynamic_cast<ISceneNode*>(owner.get());
+                if(retained.contains(node)) continue;
+                if(dynamic_cast<CMapPointImpl*>(node) || dynamic_cast<CMapLineImpl*>(node) ||
+                   dynamic_cast<CMapPolygonImpl*>(node) || dynamic_cast<CMapPolygon3DImpl*>(node))
+                    for(auto* child : SceneTree::Children(node))
+                        if(retained.contains(child)) { pending.push_back(node); break; }
+            }
+            if(pending.empty()) break;
+        }
+        const auto firstRetired = std::partition(m_nodes.begin(), m_nodes.end(), [&](const auto& owner)
+        {
+            return retained.contains(dynamic_cast<ISceneNode*>(owner.get()));
+        });
+        for(auto it = firstRetired; it != m_nodes.end(); ++it) retired.push_back(std::move(*it));
+        m_nodes.erase(firstRetired, m_nodes.end());
+        if(retired.empty()) return;
+        // Invalidate cached pointer topology before the next frame starts.
+        QtSceneGraph::StructureChanged(scene);
+    }
+    scene->NodeLifetime().Retire(std::move(retired));
+    QtSceneGraph::RequestRender(scene);
+}
 ISceneGroup* CPlot::CreateSceneGroup(SCENE_GROUP_TYPE type)
 {
     ISceneGroup* group = nullptr;
@@ -344,7 +372,10 @@ ISceneGroup* CPlot::CreateSceneGroup(SCENE_GROUP_TYPE type)
     case VISUAL_GROUP: group = new CVisualGroupImpl(m_pSceneGraph); break;
     default: group = new CSceneGroupImpl(m_pSceneGraph); break;
     }
-    m_nodes.push_back(group);
+    {
+        std::lock_guard lock(m_nodesMutex);
+        m_nodes.emplace_back(dynamic_cast<IOsgSceneNode*>(group));
+    }
     return group;
 }
 
@@ -379,7 +410,8 @@ ISceneNode* CPlot::CreateSceneNode(const std::string& name)
     else if(name == "ISceneDonut") node = new CDonutImpl(m_pSceneGraph);
     if(node)
     {
-        m_nodes.push_back(node);
+        std::lock_guard lock(m_nodesMutex);
+        m_nodes.emplace_back(dynamic_cast<IOsgSceneNode*>(node));
     }
     return node;
 }
@@ -393,7 +425,10 @@ ISceneNode* CPlot::LoadSceneNode(const std::string& path, bool relative)
     auto* model = new CSceneModelImpl(m_pSceneGraph);
     const std::string resolved = ResourcePaths::Resolve(path, relative ? ResourcePaths::Search::Data : ResourcePaths::Search::Direct).toStdString();
     model->SetPath(resolved);
-    m_nodes.push_back(model);
+    {
+        std::lock_guard lock(m_nodesMutex);
+        m_nodes.emplace_back(model);
+    }
     return model;
 }
 
@@ -403,8 +438,10 @@ ISceneNode* CPlot::FindNodeByID(unsigned int id)
     {
         return nullptr;
     }
-    for(auto* node : m_nodes)
+    std::lock_guard lock(m_nodesMutex);
+    for(const auto& owner : m_nodes)
     {
+        auto* node = dynamic_cast<ISceneNode*>(owner.get());
         if(auto* common = node ? node->AsCommonSceneNode() : nullptr)
         {
             if(common->PickID() == id)

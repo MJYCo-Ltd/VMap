@@ -32,6 +32,7 @@ public:
 
 private:
     friend class CMapImpl;
+    friend class CPlot;
     std::string m_name;
     CMapImpl* m_map{};
     bool m_visible{true};
@@ -69,7 +70,9 @@ public:
     void SetViewPos(const ScenePos& pos) override;
     double getSimulationTime() override;
     double getEvelation(double lon, double lat) override;
-    MapBusinessState Snapshot() const;
+    void SnapshotFrame(MapBusinessState& map, CSpaceEnvImpl::SkySnapshot& sky);
+    // Explicit renderer completion handoff; never called from matching code.
+    bool ApplyWorldResult(const MapWorldResult& result);
     std::vector<ISceneNode*> Children() const;
 
     bool AddSceneNode(ISceneNode* node) override;
@@ -82,7 +85,6 @@ public:
     void HandleMouseMove(int x, int y);
     void HandleMouseDown(MouseButtonMask mask, int x, int y);
     void HandleMouseDblClick(MouseButtonMask mask, int x, int y);
-    bool Is2D() const { return GetMapType() == MAP_2D; }
 
 protected:
     void VisibleChanged() override {}
@@ -92,6 +94,7 @@ protected:
 
 private:
     friend class CMapLayerImpl;
+    friend class CPlot;
     unsigned int AddLayerNode(CMapLayerImpl* layer, IMapSceneNode* node);
     void RemoveLayerNode(CMapLayerImpl* layer, IMapSceneNode* node);
     void ClearLayer(CMapLayerImpl* layer);
@@ -107,6 +110,7 @@ private:
     QtSceneGraph* m_owner{};
     mutable std::mutex m_stateMutex;
     MapBusinessState m_state;
+    std::uint64_t m_nextWorldRevision{1};
     CSpaceEnvImpl m_spaceEnv;
     ObserverList<IMapMessageObserver> m_observers;
     std::vector<std::unique_ptr<CMapLayerImpl>> m_layers;

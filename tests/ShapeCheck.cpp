@@ -6,6 +6,18 @@
 #include <Plot/SceneShape/ILine.h>
 #include <Plot/SceneShape/IPolygon.h>
 #include <Plot/SceneShape/IPolygon3D.h>
+#include <Plot/SceneShape/ILabel.h>
+#include <Plot/Hud/IHudLayout.h>
+#include <Plot/Hud/IHudText.h>
+#include <Plot/Map/IMap.h>
+#include <Plot/Map/IMapLayer.h>
+#include <Plot/Map/SpaceEnv/ISpaceEnv.h>
+#include <Plot/SatelliteShow/ISatellite.h>
+#include <Plot/SceneShape/ISensor.h>
+#include <SceneGraph/IWindow.h>
+#include <SceneGraph/IViewPort.h>
+#include <Hud/IViewHud.h>
+#include <Inner/IOsgSceneNode.h>
 #include <ExternShape/MapExternLine.h>
 #include <ExternShape/MapArc.h>
 #include <ExternShape/MapCircle.h>
@@ -26,6 +38,70 @@ static void Check(bool ok, const char* message)
     if(!ok) { ++failures; std::cerr << message << '\n'; }
 }
 static ScenePos Pos(double x) { ScenePos p; p.dX = x; return p; }
+
+static void CheckReclamation(ISceneGraphManager* manager)
+{
+    auto* scene = manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+    auto* plot = scene->GetPlot();
+    auto life = [](ISceneNode* node) { return dynamic_cast<IOsgSceneNode*>(node)->GetLifetime(); };
+    auto point = [&] { return PlotCreate::Node<IPoint>(plot, "IPoint"); };
+    auto* orphan = point();
+    const auto orphanLife = life(orphan);
+    auto* first = plot->CreateSceneGroup(STANDARD_GROUP);
+    auto* second = plot->CreateSceneGroup(STANDARD_GROUP);
+    auto* shared = point();
+    const auto sharedLife = life(shared);
+    first->AddSceneNode(shared); second->AddSceneNode(shared);
+    scene->GetRoot()->AddSceneNode(first); scene->GetRoot()->AddSceneNode(second);
+    auto* hidden = PlotCreate::Node<IMapLine>(plot, "IMapLine");
+    const auto hiddenLife = life(hidden);
+    auto* layer = scene->GetMap()->CreateLayer("reclamation-hidden");
+    layer->AddSceneNode(hidden); layer->SetVisible(false);
+    auto* spaceChild = point();
+    const auto spaceLife = life(spaceChild);
+    scene->GetMap()->GetSpaceEnv()->AddSceneNode(spaceChild);
+    auto* satellite = PlotCreate::Node<ISatellite>(plot, "ISatellite");
+    auto* sensor = PlotCreate::Node<ISensor>(plot, "IConeSensor");
+    const auto sensorLife = life(sensor);
+    satellite->AddSensor(1, sensor); scene->GetRoot()->AddSceneNode(satellite);
+    auto* tracked = point();
+    const auto trackedLife = life(tracked);
+    auto* view = scene->GetMainWindow()->GetMainViewPoint();
+    view->SetTrackNode(tracked);
+    auto* label = PlotCreate::Node<ILabel>(plot, "ILabel");
+    auto* target = point();
+    const auto targetLife = life(target);
+    label->SetAttachNode(target); scene->GetRoot()->AddSceneNode(label);
+    auto* layout = PlotCreate::Node<IHudLayout>(plot, "IHudLayout");
+    auto* nested = PlotCreate::Node<IHudText>(plot, "IHudText");
+    const auto nestedLife = life(nested);
+    layout->AddHudNode(nested); view->GetHud()->AddHudNode(layout);
+    auto* proxyOwner = PlotCreate::Node<IMapLine>(plot, "IMapLine");
+    auto* proxy = proxyOwner->GetDrawLine();
+    const auto ownerLife = life(proxyOwner), proxyLife = life(proxy);
+    scene->GetRoot()->AddSceneNode(proxy);
+    plot->FreeNoUseSceneNode();
+    Check(orphanLife.expired(), "unattached factory object actually destroyed");
+    Check(!sharedLife.expired() && !hiddenLife.expired() && !trackedLife.expired() &&
+          !targetLife.expired() && !nestedLife.expired() && !ownerLife.expired() && !proxyLife.expired() &&
+          !spaceLife.expired() && !sensorLife.expired(),
+          "shared subtree, hidden layer, space, satellite sensor, tracking, label, HUD and draw owner retained");
+    scene->GetRoot()->RemoveSceneNode(first);
+    plot->FreeNoUseSceneNode();
+    Check(!sharedLife.expired(), "another DAG parent retains shared child");
+    scene->GetRoot()->RemoveSceneNode(second);
+    scene->GetRoot()->RemoveSceneNode(label);
+    scene->GetRoot()->RemoveSceneNode(proxy);
+    scene->GetRoot()->RemoveSceneNode(satellite);
+    scene->GetMap()->GetSpaceEnv()->RemoveSceneNode(spaceChild);
+    view->SetTrackNode(nullptr); view->GetHud()->Clear(); layer->Clear();
+    plot->FreeNoUseSceneNode();
+    Check(sharedLife.expired() && hiddenLife.expired() && trackedLife.expired() &&
+          targetLife.expired() && nestedLife.expired() && ownerLife.expired() && proxyLife.expired() &&
+          spaceLife.expired() && sensorLife.expired(),
+          "last business references removed: owners and private proxies actually destroyed");
+    Check(manager->DeleteSceneGraph(scene) && !scene, "reclaimed scene closes");
+}
 
 template<class T> static void CheckPoints(IPlot* plot, const char* name)
 {
@@ -57,6 +133,7 @@ int main(int argc, char** argv)
     if(!core) { std::cerr << "GetSceneCore failed\n"; return 1; }
     auto* manager = core->GetSceneGraphManager();
     if(!manager) { CloseSceneCore(); return 1; }
+    CheckReclamation(manager);
     // Separate scenes avoid sharing mutable plot objects between worker threads.
     std::vector<ISceneGraph*> scenes;
     for(int i = 0; i < 8; ++i) scenes.push_back(manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_USER));

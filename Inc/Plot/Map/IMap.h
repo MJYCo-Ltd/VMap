@@ -31,7 +31,8 @@ public:
      * @param sFileName 文件路径
      * @param bRef      是否是相对路径
      * @param bRefresh  仅本次请求强制重读资源
-     * @return 同步加载及校验成功并已受理；下一帧生效，失败保留原地图和合法候选
+     * @return 路径校验通过并已受理；后台加载成功后生效，失败保留原地图。
+     *         true 不表示资源已经显示。后续有效请求替换尚未生效的请求。
      */
     virtual bool LoadUserMap(const std::string& sFileName,bool bRef=true,bool bRefresh=false)=0;
 

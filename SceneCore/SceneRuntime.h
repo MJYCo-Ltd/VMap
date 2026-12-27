@@ -38,7 +38,8 @@ public:
     vsg::ref_ptr<vsg::CommandGraph> Initialize(const vsg::ref_ptr<vsg::Window>& window,
                                                vsg::Viewer& viewer, GpuFrames& frames);
     void Track(const vsg::ref_ptr<SceneTileset>& tileset);
-    void RetireWorld();
+    void RetireWorld(SceneTileset* keep = nullptr);
+    void RetireTileset(SceneTileset* tileset);
     void Update();
     void ShutdownWorlds();
 

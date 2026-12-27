@@ -95,8 +95,29 @@ float MapRenderer::waterWavePhase() const
     return phase < twoPi ? phase : 0.0f;
 }
 
-void MapRenderer::Match()
+RenderFrameState MapRenderer::SnapshotFrame()
 {
+    RenderFrameState frame;
+    frame.map.type = MAP_USER;
+    frame.map.source = MapSource::None;
+    if(m_scene && m_scene->mapImpl())
+    {
+        auto* map = m_scene->mapImpl();
+        if(auto result = m_world.TakeWorldResult()) map->ApplyWorldResult(*result);
+        map->SnapshotFrame(frame.map, frame.sky);
+        frame.hasMap = true;
+    }
+    if(m_scene && m_scene->mainQtWindow() && m_scene->mainQtWindow()->mainView())
+    {
+        frame.view = m_scene->mainQtWindow()->mainView()->Snapshot();
+        frame.hasView = true;
+    }
+    return frame;
+}
+
+void MapRenderer::Match(const RenderFrameState& frame)
+{
+    m_view.satellites.clear();
     RefreshRenderNodes();
     SceneTree::RenderReadScope readScope(m_topology);
     m_models.BeginFrame();
@@ -105,62 +126,51 @@ void MapRenderer::Match()
     m_sunVisible = false;
     m_defaultEarthVisible = false;
     MatchScene();
-    if(m_scene && m_scene->mapImpl())
+    const auto& map = frame.map;
+    m_skySnapshot = frame.sky;
+    const CSpaceBackGroundImpl* background = nullptr;
+    if(frame.hasMap)
     {
-        const auto map = m_scene->mapImpl()->Snapshot();
         MatchMap(map);
-        if(m_scene->mainQtWindow() && m_scene->mainQtWindow()->mainView())
-        {
-            MatchView(map, m_scene->mainQtWindow()->mainView()->Snapshot());
-        }
-        // One ephemeris sample drives the light, background, planets, labels and HDR.
         auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
-        const CSpaceBackGroundImpl* background = nullptr;
         if(env)
         {
-            m_skySnapshot = env->SnapshotSky();
             m_lighting.MatchLighting(map.nightColor, m_skySnapshot);
-            const bool mapVisible = map.type != MAP_2D && m_scene->mapImpl()->IsVisible();
-            m_atmosphereEnabled = mapVisible && map.atmosphere;
-            auto* candidate = env->BackgroundImpl();
-            if(map.type != MAP_2D && env->IsVisible() && candidate && candidate->IsVisible())
-            {
-                background = candidate;
-            }
-            m_sunVisible = mapVisible && background;
-        }
-        if(m_sky.Match(background, m_sunVisible, m_skySnapshot, m_models.Resources())) UpdateViewDependent(0.0);
-        ISceneNode* root = m_scene->userRoot() ? static_cast<ISceneNode*>(m_scene->userRoot()) : m_scene->mapImpl();
-        m_visibility.MatchFlatRegions(root);
-        const bool visible = m_scene->mapImpl()->IsVisible() && (!m_scene->userRoot() || m_scene->userRoot()->IsVisible());
-        auto* world = m_world.root();
-        if(visible && world && !world->children.empty())
-        {
-            uint32_t flags = 0;
-            world->children.front()->getValue(kModelFlags, flags);
-            m_models.IncludeFlags(flags);
-        }
-        m_plots.Match(root, m_frameMonotonicSeconds, m_topology,
-            m_plotChanges ? m_plotChanges->Take() : std::unordered_set<const void*>{});
-        if(m_scene->userRoot())
-        {
-            m_visibility.MatchAlwaysOnTop(m_scene->userRoot(), false);
-        }
-        m_visibility.SyncAlwaysOnTopOverlay(root, *m_sceneRoot);
-        if(m_scene->userRoot())
-        {
-            m_visibility.MatchAbilities(m_scene->userRoot(), m_frameMonotonicSeconds);
         }
     }
-    else if(m_scene && m_scene->mainQtWindow() && m_scene->mainQtWindow()->mainView())
+    if(frame.hasView) MatchView(map, frame.view);
+    ISceneNode* root = m_scene ? static_cast<ISceneNode*>(m_scene->userRoot()) : nullptr;
+    if(!root && m_scene) root = m_scene->mapImpl();
+    m_plots.Match(root, m_frameMonotonicSeconds, m_topology,
+        m_plotChanges ? m_plotChanges->Take() : std::unordered_set<const void*>{});
+    m_visibility.MatchFlatRegions(root);
+    const bool visible = root && m_plots.LocalVisible(root) &&
+        (!frame.hasMap || m_plots.LocalVisible(m_scene->mapImpl()));
+    auto* world = m_world.root();
+    if(visible && world && !world->children.empty())
     {
-        MatchView(MapBusinessState{}, m_scene->mainQtWindow()->mainView()->Snapshot());
+        uint32_t flags = 0;
+        world->children.front()->getValue(kModelFlags, flags);
+        m_models.IncludeFlags(flags);
     }
+    m_defaultEarthVisible = visible && frame.hasMap && m_world.defaultEarthContent() && map.dimension == MAP_3D;
+    if(frame.hasMap)
+    {
+        auto* env = dynamic_cast<CSpaceEnvImpl*>(m_scene->mapImpl()->GetSpaceEnv());
+        if(visible && map.dimension != MAP_2D && env && m_plots.LocalVisible(env))
+            if(auto* candidate = env->BackgroundImpl(); candidate && m_plots.LocalVisible(candidate)) background = candidate;
+        const bool mapVisible = visible && map.source != MapSource::None && map.dimension != MAP_2D;
+        m_sunVisible = mapVisible && background;
+        m_atmosphereEnabled = mapVisible && map.atmosphere;
+    }
+    if(m_sky.Match(background, m_sunVisible, m_skySnapshot, m_models.Resources())) UpdateViewDependent(0.0);
+    if(root) m_visibility.MatchAlwaysOnTop(root, false);
+    m_visibility.SyncAlwaysOnTopOverlay(root, *m_sceneRoot);
+    if(root) m_visibility.MatchAbilities(root, m_frameMonotonicSeconds);
     auto* view = m_scene && m_scene->mainQtWindow() ? m_scene->mainQtWindow()->mainView() : nullptr;
     m_hud.Match(view ? view->hudImpl() : nullptr, m_models.Resources());
     m_models.EndFrame();
 }
-
 void MapRenderer::RefreshRenderNodes()
 {
     m_renderNodesChanged = false;
@@ -238,7 +248,6 @@ void MapRenderer::MatchMap(const MapBusinessState& state)
         SyncGroup(m_nodes, m_compileNeeded, mapGroup, SceneTree::ChildrenView(map), m_world.draw());
         m_attachedWorld = m_world.draw();
     }
-    m_defaultEarthVisible = m_world.defaultEarthContent() && state.type == MAP_3D && map->IsVisible();
 }
 
 void MapRenderer::MatchView(const MapBusinessState& map, const ViewBusinessState& view)
@@ -269,10 +278,8 @@ bool MapRenderer::ConstrainCamera()
     SyncSkyCamera();
     m_sky.UpdateDeepSkyVisibility(m_defaultEarthVisible && m_atmosphereEnabled, sunDirection());
     ISceneNode* root = m_scene ? m_scene->userRoot() : nullptr;
-    if(m_scene && m_scene->mapImpl())
-    {
-        m_hud.MatchScreenLabels(root ? root : m_scene->mapImpl(), m_sky, m_skySnapshot.mjd);
-    }
+    if(!root && m_scene) root = m_scene->mapImpl();
+    m_hud.MatchScreenLabels(root, m_sky, m_skySnapshot.mjd);
     return constrained;
 }
 
@@ -290,6 +297,7 @@ void MapRenderer::CaptureVisualDepths()
     SceneTree::RenderReadScope readScope(m_topology);
     if(!m_scene) return;
     ISceneNode* root = m_scene->userRoot() ? static_cast<ISceneNode*>(m_scene->userRoot()) : m_scene->mapImpl();
-    auto* depthScene = m_world.root() ? m_world.root() : m_sceneRoot.get();
+    auto* world = m_world.root();
+    auto* depthScene = world && !world->children.empty() ? world : m_sceneRoot.get();
     m_visibility.CaptureVisualDepths(root, m_window.get(), m_viewer.get(), depthScene);
 }

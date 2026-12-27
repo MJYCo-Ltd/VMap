@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <exception>
 #include <QPainter>
+#include <QJsonDocument>
+#include <QJsonObject>
 
 namespace
 {
@@ -147,24 +149,24 @@ QString ModelLoader::Resolve(const Job& job) const
     return path;
 }
 
-ModelLoader::Ticket ModelLoader::Request(const QString& path, Source source)
+ModelLoader::Ticket ModelLoader::Request(const QString& path, Source source, bool refresh)
 {
-    return Request(path, source, false);
+    return RequestResource(path, source, false, refresh);
 }
 
 ModelLoader::Ticket ModelLoader::RequestImage(const QString& path, Source source)
 {
-    return Request(path, source, true);
+    return RequestResource(path, source, true, false);
 }
 
-ModelLoader::Ticket ModelLoader::Request(const QString& path, Source source, bool image)
+ModelLoader::Ticket ModelLoader::RequestResource(const QString& path, Source source, bool image, bool refresh)
 {
     if(path.isEmpty() || m_stopping) return {};
     // Lexical keys never stat, canonicalize, search directories or decode.
     auto keySource = source;
     const bool absolute = QFileInfo(path).isAbsolute();
     QString key = path;
-    if(absolute && source != Source::Mosaic) source = keySource = Source::Direct;
+    if(absolute && source != Source::Mosaic && source != Source::Tileset) source = keySource = Source::Direct;
     else if(source == Source::Data)
     {
         key = m_dataRoot + path;
@@ -174,7 +176,10 @@ ModelLoader::Ticket ModelLoader::Request(const QString& path, Source source, boo
 #ifdef Q_OS_WIN
     key = key.toCaseFolded();
 #endif
-    const auto identity = (QString::number(static_cast<int>(keySource)) + (image ? ":image:" : ":model:") + key).toStdString();
+    auto identity = (QString::number(static_cast<int>(keySource)) + (image ? ":image:" : ":model:") + key).toStdString();
+    // A forced read is its own publication. Normal bindings retain their ready
+    // cache entry while this caller loads a fresh immutable prototype.
+    if(refresh) identity += ":refresh:" + std::to_string(++m_refreshRevision);
     const auto now = std::chrono::steady_clock::now();
     auto found = m_entries.find(identity);
     if(found != m_entries.end())
@@ -296,6 +301,18 @@ void ModelLoader::Run()
                 job->path = Resolve(*job);
                 job->identity = Identity(*job, job->path).toStdString();
                 if(job->source == Source::Mosaic) job->image = MosaicImagery(job->path, job->cancel);
+                else if(job->source == Source::Tileset)
+                {
+                    QFile manifest(job->path);
+                    if(manifest.open(QIODevice::ReadOnly))
+                    {
+                        const auto document = QJsonDocument::fromJson(manifest.readAll());
+                        const auto root = document.object();
+                        if(root.value("asset").isObject() && root.value("root").isObject() &&
+                            root.value("root").toObject().value("boundingVolume").isObject())
+                            job->manifestValidated = true;
+                    }
+                }
                 else if(job->imageRequest) job->image.load(job->path);
                 else job->model = m_reader(job->path, job->cancel);
             }
@@ -308,7 +325,7 @@ void ModelLoader::Run()
             Identity(*job, job->path).toStdString() != job->identity;
         if(cancelled) { job->model = {}; job->image = {}; }
         job->completed = std::chrono::steady_clock::now();
-        job->status.store(cancelled ? Status::Cancelled : (job->model || !job->image.isNull()) ? Status::Ready : Status::Failed,
+        job->status.store(cancelled ? Status::Cancelled : (job->model || !job->image.isNull() || job->manifestValidated) ? Status::Ready : Status::Failed,
             std::memory_order_release);
     }
 }

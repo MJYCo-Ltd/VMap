@@ -142,13 +142,18 @@ vmap_add_check(VMapTerrainMathCheck
     LIBRARIES vsg::vsg)
 vmap_add_check(VMapHostInputCheck
     SOURCES tests/HostInputCheck.cpp
-    INCLUDES SceneCore
-    LIBRARIES SceneCore vsg::vsg $<$<PLATFORM_ID:Windows>:user32>)
+    INCLUDES SceneCore Private
+    LIBRARIES SceneCore vsg::vsg ${VMAP_VERSIONMATH_ROOT}/Lib/Math.lib $<$<PLATFORM_ID:Windows>:user32>)
 vmap_add_check(VMapSceneTreeCheck
     SOURCES tests/SceneTreeCheck.cpp
+    INCLUDES Private
+    LIBRARIES SceneCore)
+vmap_add_check(VMapWorldCheck
+    SOURCES tests/MapWorldCheck.cpp
     LIBRARIES SceneCore)
 vmap_add_check(VMapMultiSceneCheck
     SOURCES tests/MultiSceneCheck.cpp
+    INCLUDES Private
     LIBRARIES SceneCore)
 vmap_add_check(VMapShapeCheck
     SOURCES tests/ShapeCheck.cpp

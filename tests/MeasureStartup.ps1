@@ -10,6 +10,7 @@ param(
     [switch]$ColdTileCache,
     [switch]$RequireHdr,
     [switch]$ValidateVulkan,
+    [switch]$CheckMultiScene,
     [switch]$CheckLighting,
     [switch]$CheckModels,
     [string]$LayerDir = "$env:VULKAN_SDK\Bin",
@@ -43,14 +44,47 @@ function Get-Rec709([double]$Red, [double]$Green, [double]$Blue) {
     return 0.2126 * $Red + 0.7152 * $Green + 0.0722 * $Blue
 }
 
+function Assert-VMapVulkanLog([string[]]$paths) {
+    if (Select-String -LiteralPath $paths -Quiet -Pattern 'Validation Error|ERROR /') {
+        throw "Vulkan validation errors. See $($paths -join ', ')"
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath "$PSScriptRoot\..\Bin").Path
 $build = (Resolve-Path -LiteralPath $BuildDir).Path
-if (!(Test-Path -LiteralPath "$LayerDir\VkLayer_screenshot.json")) {
-    throw "VK_LAYER_LUNARG_screenshot unavailable in $LayerDir"
-}
 if ($ValidateVulkan -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_khronos_validation.json")) {
     throw "VK_LAYER_KHRONOS_validation unavailable in $LayerDir"
+}
+if ($CheckMultiScene) {
+    if (!$ValidateVulkan) { throw '-CheckMultiScene requires -ValidateVulkan' }
+    foreach ($case in 'default', 'pressure') {
+        $dir = Join-Path $build "multi-$case"
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $environment = @{
+            VK_LAYER_PATH = $LayerDir
+            VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
+            VMAP_TEST_GPU_BUDGET_MB = $case -eq 'pressure' ? '1' : '0'
+            VMAP_TEST_GPU_BUDGET_FIRST_FRAME = '180'
+            VMAP_TEST_GPU_BUDGET_LAST_FRAME = '240'
+        }
+        $process = Start-Process -FilePath "$bin\VMapMultiSceneCheck.exe" -WorkingDirectory $bin -WindowStyle Hidden -PassThru `
+            -Environment $environment -RedirectStandardError "$dir\stderr.txt" -RedirectStandardOutput "$dir\stdout.txt"
+        if (!$process.WaitForExit(180000)) {
+            Stop-Process -Id $process.Id -Force
+            throw "Multi-scene $case timed out. See $dir"
+        }
+        Assert-VMapVulkanLog @("$dir\stdout.txt", "$dir\stderr.txt")
+        if ($process.ExitCode -ne 0 -or !(Select-String -LiteralPath "$dir\stderr.txt" -Quiet `
+                -Pattern '^Multi-scene rendering, replacement and shutdown: PASS ')) {
+            throw "Multi-scene $case failed ($($process.ExitCode)). See $dir"
+        }
+        Write-Output "Multi-scene ${case}: PASS, Vulkan validation clean ($dir)"
+    }
+    return
+}
+if (!(Test-Path -LiteralPath "$LayerDir\VkLayer_screenshot.json")) {
+    throw "VK_LAYER_LUNARG_screenshot unavailable in $LayerDir"
 }
 if ($FpsSamples -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_monitor.json")) {
     throw "VK_LAYER_LUNARG_monitor unavailable in $LayerDir"
@@ -141,9 +175,7 @@ function Get-VMapStorageUsage([string[]]$log, [string]$dir, [long]$expectedLimit
 }
 
 function Test-VMapRenderLog([string]$dir, [bool]$checkHdr) {
-    if ($ValidateVulkan -and (Select-String -LiteralPath "$dir\stdout.txt","$dir\stderr.txt" -Quiet -Pattern 'Validation Error|ERROR / SPEC')) {
-        throw "Vulkan validation errors. See $dir"
-    }
+    if ($ValidateVulkan) { Assert-VMapVulkanLog @("$dir\stdout.txt", "$dir\stderr.txt") }
     if ($checkHdr) {
         $messages = Get-Content -LiteralPath "$dir\stderr.txt" -Raw
         if (!$messages -or $messages -notmatch 'HDR scene target: R16G16B16A16_SFLOAT .* D32_SFLOAT' -or
@@ -165,7 +197,12 @@ function Test-VMapCamera([string]$dir) {
     $number = '([-+0-9.eE]+)'
     $pattern = '^Camera ground: lon ' + $number + ' lat ' + $number + ' raw ' + $number +
         ' ground ' + $number + ' eye ' + $number + ' near ' + $number + '(?:\s|$)'
+    $wheelPattern = '^Camera wheel start: lon ' + $number + ' lat ' + $number + ' eye ' + $number +
+        ' distance ' + $number + ' dx ' + $number + ' dy ' + $number + '(?:\s|$)'
     $latest = $null
+    $lastGround = $null
+    $wheelGesture = $null
+    $wheelGestureCount = 0
     $corrected = $false
     $caseCorrected = $false
     $index = 0
@@ -177,7 +214,18 @@ function Test-VMapCamera([string]$dir) {
                 Longitude = $values[0]; Latitude = $values[1]; RawEye = $values[2]
                 Ground = $values[3]; Eye = $values[4]; Near = $values[5]
             }
+            $lastGround = $latest
             if ($latest.RawEye -lt $latest.Ground + 1.9) { $caseCorrected = $true; $corrected = $true }
+        } elseif ($line -match $wheelPattern) {
+            $values = @(1..6 | ForEach-Object { [double]::Parse($Matches[$_], [Globalization.CultureInfo]::InvariantCulture) })
+            if ($values | Where-Object { ![double]::IsFinite($_) }) { throw "Nonfinite wheel start facts. See $dir" }
+            ++$wheelGestureCount
+            if ($index -ne 19 -or !$lastGround) { throw "Wheel handler started outside the captured gesture interval. See $dir" }
+            $wheelGesture = [pscustomobject]@{
+                Longitude = $values[0]; Latitude = $values[1]; Eye = $values[2]
+                Distance = $values[3]; DeltaX = $values[4]; DeltaY = $values[5]
+                Before = $lastGround
+            }
         } elseif ($line -match '^Camera capture: index (\d+) frame (\d+) label (\S+)') {
             $caseIndex, $frame, $label = [int]$Matches[1], [int]$Matches[2], $Matches[3]
             if ($caseIndex -ne $index) { throw "Missing or unordered camera capture $index. See $dir" }
@@ -217,11 +265,28 @@ function Test-VMapCamera([string]$dir) {
     }
     $wheelStart = $rows | Where-Object Case -eq 18
     $wheelEnd = $rows | Where-Object Case -eq 19
-    $rawClearanceStart = $wheelStart.RawEye - $wheelStart.Ground
+    if ($wheelGestureCount -ne 1 -or !$wheelGesture -or $wheelGesture.Distance -le 0 -or
+        $wheelGesture.DeltaX -ne 0 -or $wheelGesture.DeltaY -ne 1 -or
+        [math]::Abs($wheelGesture.Longitude - $wheelGesture.Before.Longitude) -gt 0.0001 -or
+        [math]::Abs($wheelGesture.Latitude - $wheelGesture.Before.Latitude) -gt 0.0001 -or
+        [math]::Abs($wheelGesture.Eye - $wheelGesture.Before.Eye) -gt 0.01) {
+        throw "Wheel handler did not start once from the last visible camera pose. See $dir"
+    }
+    $rawStartEye, $rawStartGround = $wheelStart.RawEye, $wheelStart.Ground
+    $wheelOrigin = 'capture raw'
+    if ($wheelStart.RawEye -lt $wheelStart.Eye - 0.01) {
+        # A stationary underground requested orbit is intentional. Only actual
+        # input rebases it. Use that observed orbit with the last event-time
+        # terrain datum, which may differ from the earlier capture's mesh.
+        $rawStartEye, $rawStartGround = $wheelGesture.Eye, $wheelGesture.Before.Ground
+        $wheelOrigin = 'rebased gesture raw'
+    }
+    $rawClearanceStart = $rawStartEye - $rawStartGround
     $rawClearanceEnd = $wheelEnd.RawEye - $wheelEnd.Ground
     $rawClearanceDelta = $rawClearanceEnd - $rawClearanceStart
-    $rawMovement = $wheelEnd.RawEye - $wheelStart.RawEye
-    if ([math]::Abs($wheelEnd.Ground - $wheelStart.Ground) -gt 0.001) {
+    $rawMovement = $wheelEnd.RawEye - $rawStartEye
+    if ([math]::Abs($wheelEnd.Ground - $wheelStart.Ground) -gt 0.001 -or
+        [math]::Abs($wheelEnd.Ground - $rawStartGround) -gt 0.001) {
         $terrainChanges = @(Get-VMapTerrainApplications (Get-Content -LiteralPath "$dir\stderr.txt" -Raw) | Where-Object {
             $_.Frame -gt $wheelStart.Frame -and $_.Frame -le $wheelEnd.Frame -and
             $_.ChangedChunks -gt 0 -and $_.Vertices -gt 0 -and
@@ -247,7 +312,7 @@ function Test-VMapCamera([string]$dir) {
         throw "Delayed global terrain capture changed the camera or waited too few frames. See $dir"
     }
     $rows | Export-Csv -NoTypeInformation -LiteralPath "$dir\camera.csv"
-    Write-Output "Camera rendered checks: 22 captures, 21 three-dimensional ground samples, minimum clearance $([math]::Round(($rows | Measure-Object Clearance -Minimum).Minimum, 4)) m; wheel clearance $([math]::Round($wheelStart.Clearance, 4)) -> $([math]::Round($wheelEnd.Clearance, 4)) m; ground $([math]::Round($wheelStart.Ground, 4)) -> $([math]::Round($wheelEnd.Ground, 4)) m; raw clearance $([math]::Round($rawClearanceStart, 4)) -> $([math]::Round($rawClearanceEnd, 4)) m"
+    Write-Output "Camera rendered checks: 22 captures, 21 three-dimensional ground samples, minimum clearance $([math]::Round(($rows | Measure-Object Clearance -Minimum).Minimum, 4)) m; wheel clearance $([math]::Round($wheelStart.Clearance, 4)) -> $([math]::Round($wheelEnd.Clearance, 4)) m; ground $([math]::Round($wheelStart.Ground, 4)) -> $([math]::Round($wheelEnd.Ground, 4)) m; raw clearance $([math]::Round($rawClearanceStart, 4)) -> $([math]::Round($rawClearanceEnd, 4)) m; origin $wheelOrigin eye $([math]::Round($rawStartEye, 4)) ground $([math]::Round($rawStartGround, 4)) m"
 }
 
 function Test-VMapTianditu([string]$dir) {

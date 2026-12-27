@@ -21,7 +21,7 @@ class ModelLoader final
 {
 public:
     enum class Status { Queued, Loading, Ready, Failed, Cancelled };
-    enum class Source { Direct, Data, ExistingThenData, SearchPaths, Mosaic };
+    enum class Source { Direct, Data, ExistingThenData, SearchPaths, Mosaic, Tileset };
     struct Job
     {
         QString requested;
@@ -33,6 +33,7 @@ public:
         std::atomic_bool cancel{false};
         vsg::ref_ptr<vsg::Node> model;
         QImage image;
+        bool manifestValidated{false}; // immutable after terminal status publication
         bool checking{false}; // render thread only
         std::atomic_bool checkDone{false};
         std::chrono::steady_clock::time_point nextCheck;
@@ -46,8 +47,9 @@ public:
         std::chrono::milliseconds checkInterval = std::chrono::seconds(2));
     ~ModelLoader();
     void BeginFrame();
-    Ticket Request(const QString& path, Source source = Source::Direct);
+    Ticket Request(const QString& path, Source source = Source::Direct, bool refresh = false);
     Ticket RequestImage(const QString& path, Source source = Source::Data);
+    void Use(const Ticket& ticket) { if(ticket) ticket->used = m_frame; }
     // Consumer bindings observe publications; decoding and retry state stays here.
     class Images
     {
@@ -68,7 +70,7 @@ public:
         const QString& executableDirectory, const std::atomic_bool& cancel);
 
 private:
-    Ticket Request(const QString& path, Source source, bool image);
+    Ticket RequestResource(const QString& path, Source source, bool image, bool refresh);
     QString Resolve(const Job& job) const;
     static QString Identity(const Job& job, const QString& path);
     void Run();
@@ -79,6 +81,7 @@ private:
     std::chrono::milliseconds m_checkInterval;
     std::unordered_map<std::string, Ticket> m_entries;
     std::uint64_t m_frame{};
+    std::uint64_t m_refreshRevision{};
     std::mutex m_mutex;
     std::condition_variable m_wake;
     struct Task { Ticket job; bool check; };

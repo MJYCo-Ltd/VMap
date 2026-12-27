@@ -358,9 +358,13 @@ void VisibilityRenderer::MatchVisualGroups(ISceneNode* node)
 void VisibilityRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
 {
     ApplyAlwaysOnTopVisitor visitor;
+    // Reset the projection for all retained groups, including currently hidden
+    // paths. Only a visible on-top path may promote a shared descendant.
+    for(const auto& [current, visible] : m_plots.LocalVisibility())
+        if(auto* group = m_nodes.Group(dynamic_cast<IOsgSceneNode*>(current))) visitor.targets[group] = false;
     const auto collect = [&](const auto& self, ISceneNode* current, bool onTop) -> void
     {
-        if(!current) return;
+        if(!current || !m_plots.LocalVisible(current)) return;
         if(auto* common = current->AsCommonSceneNode()) onTop = onTop || common->IsAlwasOnTop();
         struct MatchAlwaysOnTopVisit;
         SceneTree::Visit<MatchAlwaysOnTopVisit> visit(current, onTop);
@@ -378,7 +382,7 @@ void VisibilityRenderer::MatchAlwaysOnTop(ISceneNode* node, bool inherited)
 
 void VisibilityRenderer::CollectAlwaysOnTop(ISceneNode* node, bool inherited)
 {
-    if(!node || !m_onTopRoot)
+    if(!node || !m_onTopRoot || !m_plots.LocalVisible(node))
     {
         return;
     }

@@ -59,7 +59,10 @@ public:
     virtual ISceneNode* FindNodeByID(unsigned int unPickID)=0;
 
     /**
-     * @brief 强制删除不再使用的地图节点
+     * @brief 回收不再被场景、图层、HUD、跟踪或保留节点引用的工厂节点。
+     * 工厂返回的是借用指针；未挂接的节点也会失效，不得在清理后继续使用。
+     * 已开始的渲染帧结束后才实际析构；本接口不等待渲染回调退出。
+     * 调用方需串行组织业务引用修改和清理，不得与其他业务线程并发使用借用节点。
      */
     virtual void FreeNoUseSceneNode()=0;
 protected:

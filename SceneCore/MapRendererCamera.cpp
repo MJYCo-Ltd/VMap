@@ -15,8 +15,8 @@ void CameraController::Setup(VkExtent2D extent)
 
 bool CameraController::MatchView(const MapBusinessState& map, const ViewBusinessState& view, vsg::Window* window)
 {
-    const bool map2d = map.type == MAP_2D;
-    const bool typeChanged = m_view.type != map.type;
+    const bool map2d = map.dimension == MAP_2D;
+    const bool typeChanged = m_view.type != map.dimension;
     int width = view.width;
     int height = view.height;
     if(window)
@@ -36,12 +36,15 @@ bool CameraController::MatchView(const MapBusinessState& map, const ViewBusiness
         m_view.width = width;
         m_view.height = height;
     }
-    if(typeChanged || view.homeRevision != m_appliedHomeRevision || m_appliedHomeRevision == 0)
+    if(typeChanged || view.homeRevision != m_appliedHomeRevision ||
+        map.worldRevision != m_appliedMapRevision || !m_homeApplied)
     {
         LookAt(view.viewPoint, map2d);
         m_appliedHomeRevision = view.homeRevision;
+        m_appliedMapRevision = map.worldRevision;
+        m_homeApplied = true;
     }
-    m_view.type = map.type;
+    m_view.type = map.dimension;
     return projectionChanged;
 }
 
@@ -76,7 +79,7 @@ void CameraController::LookAt(const SceneViewPoint& point, bool map2d)
     {
         return;
     }
-    const auto target = GeoMath::GeodeticToEcef(point.stPos.dX, point.stPos.dY, 0.0);
+    const auto target = GeoMath::GeodeticToEcef(point.stPos.dX, point.stPos.dY, point.stPos.dZ);
     const auto local = GeoMath::LocalToWorldMatrix(point.stPos.dX, point.stPos.dY, target);
     const vsg::dvec3 east(local[0][0], local[0][1], local[0][2]);
     const vsg::dvec3 north(local[1][0], local[1][1], local[1][2]);
@@ -132,7 +135,7 @@ bool CameraController::ConstrainCamera(ISceneNode* root, vsg::Viewer* viewer, bo
             constrained = true;
         }
         // Select the same patch that will be drawn before querying its triangles.
-        // This path also runs for Trackball when Cesium world creation failed.
+        // MapControl uses this same constraint with native and fallback worlds.
         const auto eyeBeforeTerrain=lookAt->eye;
         m_world.UpdateLocalTerrain(viewer, defaultEarthVisible, frameSeconds);
         // A completed terrain patch can remove an earlier conservative lift.
@@ -265,6 +268,14 @@ bool CameraController::TrackCenter(ISceneNode* node, vsg::dvec3& center) const
     {
         return false;
     }
+    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
+    {
+        const auto& state = m_view.SatelliteState(satellite);
+        if(!state.hasPosition) return false;
+        const auto& pos = state.position;
+        center = vsg::dvec3(pos.x, pos.y, pos.z);
+        return true;
+    }
     auto boundsOf = [this](ISceneNode* target, vsg::dvec3& out) -> bool
     {
         auto* osg = dynamic_cast<IOsgSceneNode*>(target);
@@ -307,15 +318,7 @@ bool CameraController::TrackCenter(ISceneNode* node, vsg::dvec3& center) const
     {
         return TrackCenter(location->SceneNode(), center);
     }
-    if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
-    {
-        if(satellite->HasPosition())
-        {
-            const auto pos = satellite->CurrentPosition();
-            center = vsg::dvec3(pos.x, pos.y, pos.z);
-            return true;
-        }
-    }
+
     return false;
 }
 

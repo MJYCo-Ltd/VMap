@@ -2,6 +2,7 @@
 #include "SharedGpuBudget.h"
 #include "SceneTileset.h"
 #include "GpuFrames.h"
+#include "SceneGpu.h"
 #include "OpThreadTaskProcessor.h"
 #include <vsgCs/CsOverlay.h>
 #include <vsgCs/Version.h>
@@ -63,7 +64,11 @@ public:
     {
         // Access the protected contexts on the actual derived instance. Never
         // publish this scene's upload task through the shared logical device.
-        for(auto& context : miniCompileTraversal->contexts) context->transferTask = transfer;
+        for(auto& context : miniCompileTraversal->contexts)
+        {
+            context->transferTask = transfer;
+            SceneGpu::IsolateStaging(*context);
+        }
     }
 };
 
@@ -116,7 +121,7 @@ struct SceneRuntime::State
 {
     vsgCs::AsyncSystemWrapper async;
     vsg::ref_ptr<vsgCs::RuntimeEnvironment> env = vsgCs::RuntimeEnvironment::create();
-    vsg::ref_ptr<SceneTileset> active;
+    std::vector<vsg::ref_ptr<SceneTileset>> tracked;
     GpuFrames* frames = nullptr;
     vsg::Viewer* viewer = nullptr;
     std::shared_ptr<SharedGpuBudget> gpuBudget;
@@ -254,22 +259,32 @@ vsg::ref_ptr<vsg::CommandGraph> SceneRuntime::Initialize(const vsg::ref_ptr<vsg:
 
 void SceneRuntime::Track(const vsg::ref_ptr<SceneTileset>& tileset)
 {
-    state->active = tileset;
+    if(std::find(state->tracked.begin(), state->tracked.end(), tileset) == state->tracked.end())
+        state->tracked.push_back(tileset);
 }
 
-void SceneRuntime::RetireWorld()
+void SceneRuntime::RetireWorld(SceneTileset* keep)
 {
-    auto& node = state->active;
-    if(!node) return;
+    auto tracked = state->tracked;
+    for(const auto& node : tracked)
+        if(node.get() != keep) RetireTileset(node.get());
+}
+
+void SceneRuntime::RetireTileset(SceneTileset* tileset)
+{
+    const auto found = std::find_if(state->tracked.begin(), state->tracked.end(),
+        [tileset](const auto& node) { return node.get() == tileset; });
+    if(found == state->tracked.end()) return;
+    auto node = *found;
     state->frames->Drain();
     node->lifetime.reset();
     node->_viewUpdateResult = nullptr;
     for(const auto& overlay : node->_overlays)
         state->retiring.push_back(overlay->getOverlay()->getAsyncDestructionCompleteEvent(state->async.asyncSystem));
-    state->retiring.push_back(node->_tileset->getAsyncDestructionCompleteEvent());
+    if(node->_tileset) state->retiring.push_back(node->_tileset->getAsyncDestructionCompleteEvent());
     node->_overlays.clear();
     node->_tileset.reset();
-    node.reset();
+    state->tracked.erase(found);
 }
 
 void SceneRuntime::Update()

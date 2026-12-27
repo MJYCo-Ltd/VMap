@@ -7,6 +7,8 @@
 #include <Plot/SatelliteShow/ISatellite.h>
 #include <Plot/SceneShape/ISensor.h>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 struct SatelliteEcefPoint
@@ -16,6 +18,18 @@ struct SatelliteEcefPoint
     double z{0.0};
 };
 
+struct SatelliteSnapshot
+{
+    std::uint64_t revision{};
+    std::string name, modelPath, picPath;
+    SceneColor orbitColor, fontFill, fontOut;
+    std::shared_ptr<const std::vector<SatelliteEcefPoint>> orbitPoints;
+    SatelliteEcefPoint position;
+    bool hasPosition{};
+    double scale{};
+    int orbitWidth{}, fontSize{};
+};
+
 class CSatelliteImpl : public ISatellite, public CPlotNodeBase
 {
 public:
@@ -23,13 +37,13 @@ public:
     ISceneGroup* AsSceneGroup() override { return this; }
     void SetJ2000Oribit(const std::vector<double>& times, const std::vector<Math::CVector>& samples) override;
     void SetECFOribit(const std::vector<Math::CVector>& samples) override;
-    const Math::CVector& GetSatelliteWgs84PV() const override;
+    Math::CVector GetSatelliteWgs84PV() const override;
     void SetScale(double dScale) override;
     void SetCorrectAttitude(const SceneAttitude& rAttitude) override;
     void SetAttitude(const SceneAttitude& rAttitude) override;
-    const SceneAttitude& GetAttitude() const override;
+    SceneAttitude GetAttitude() const override;
     void SetSensorAttitude(int id, const SceneAttitude& rAttitude) override;
-    const SceneAttitude& GetSensorAttitude(int id) const override;
+    SceneAttitude GetSensorAttitude(int id) const override;
     void UpdateJ2000OribitShow(double beginTime, double duration) override;
     void AddSensor(int id, ISensor* sensor) override;
     void SetFont(int fontSize, SceneColor fontFillColor, SceneColor fontOutColor) override;
@@ -45,18 +59,16 @@ public:
     VMAP_NODE_ABILITY
     void AbilityChanged() override { Touch(); }
 
-    std::string Name() const;
-    std::string ModelPath() const;
-    std::string PicPath() const;
-    SceneColor OrbitColor() const;
-    std::vector<SatelliteEcefPoint> OrbitPoints() const;
-    SatelliteEcefPoint CurrentPosition() const;
-    bool HasPosition() const;
-    double Scale() const;
-    int OrbitWidth() const;
-    int FontSize() const;
-    SceneColor FontFillColor() const;
-    SceneColor FontOutColor() const;
+    SatelliteSnapshot Snapshot() const
+    {
+        std::lock_guard<std::mutex> property(m_propertyMutex);
+        std::lock_guard<std::mutex> version(m_plotMutex);
+        SatelliteEcefPoint position;
+        if(m_ecfPv.Size() >= 3) position = {m_ecfPv(0), m_ecfPv(1), m_ecfPv(2)};
+        return {m_revision, m_sName, m_sModelPath, m_picPath, m_sColor,
+                m_fontFill, m_fontOut, m_orbitSnapshot, position,
+                m_hasPosition, m_scale, m_orbitWidth, m_fontSize};
+    }
 
 protected:
     void VisibleChanged() override { Touch(); }
@@ -74,7 +86,7 @@ private:
     std::vector<double> m_times;
     std::vector<Math::CVector> m_j2000;
     std::vector<Math::CVector> m_ecfSamples;
-    std::vector<SatelliteEcefPoint> m_orbitPoints;
+    std::shared_ptr<const std::vector<SatelliteEcefPoint>> m_orbitSnapshot{std::make_shared<const std::vector<SatelliteEcefPoint>>()};
     Math::CVector m_ecfPv;
     SceneAttitude m_correctAttitude;
     SceneAttitude m_attitude;
@@ -92,6 +104,22 @@ private:
     bool m_hasPosition{false};
     mutable std::mutex m_stateMutex;
     std::vector<ISceneNode*> m_children;
+};
+
+// Owned by one renderer and cleared at its frame boundary. Large orbit buffers
+// stay immutable and shared; scalar and string attributes are copied once.
+class SatelliteFrameSnapshots
+{
+public:
+    const SatelliteSnapshot& State(const CSatelliteImpl* node)
+    {
+        auto it = m_states.find(node);
+        if(it == m_states.end()) it = m_states.emplace(node, node->Snapshot()).first;
+        return it->second;
+    }
+    void clear() { m_states.clear(); }
+private:
+    std::unordered_map<const CSatelliteImpl*, SatelliteSnapshot> m_states;
 };
 
 class COribitImpl : public IOribit, public CPlotNodeBase

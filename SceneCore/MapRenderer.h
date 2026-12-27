@@ -18,6 +18,15 @@ inline constexpr const char* kModelFlags = "vmapSceneModelFlags";
 inline constexpr const char* kProbeVisible = "vmapProbeVisible";
 }
 
+struct RenderFrameState
+{
+    MapBusinessState map;
+    ViewBusinessState view;
+    CSpaceEnvImpl::SkySnapshot sky;
+    bool hasMap{false};
+    bool hasView{false};
+};
+
 class MapRenderer
 {
 public:
@@ -25,7 +34,8 @@ public:
     ~MapRenderer();
 
     bool Setup(vsg::ref_ptr<vsg::Window> window);
-    void Match();
+    RenderFrameState SnapshotFrame();
+    void Match(const RenderFrameState& frame);
     void BindViewer(vsg::ref_ptr<vsg::Viewer> viewer);
     void ConfigureLightingView(vsg::ref_ptr<vsg::View> view);
     void PrepareLightingCompile();
@@ -89,7 +99,7 @@ private:
     MapRendererDetail::HudRenderer m_hud{m_view, m_compileNeeded};
 
     MapRendererDetail::CameraController m_camera{m_view, m_nodes, m_world};
-    MapRendererDetail::ModelRenderer m_models{m_nodes, m_lighting};
+    MapRendererDetail::ModelRenderer m_models{m_view, m_nodes, m_lighting};
     MapRendererDetail::PlotRenderer m_plots{m_view, m_nodes, m_models, m_camera, m_compileNeeded};
     MapRendererDetail::VisibilityRenderer m_visibility{m_nodes, m_plots, m_camera, m_compileNeeded};
     double m_frameMonotonicSeconds{0.0};

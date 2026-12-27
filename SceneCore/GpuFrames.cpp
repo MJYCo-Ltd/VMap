@@ -228,6 +228,11 @@ void GpuFrames::Submit(vsg::Viewer& viewer)
     const auto result = task.submit(vsg::ref_ptr<vsg::FrameStamp>(viewer.getFrameStamp()));
     if(result != VK_SUCCESS) throw vsg::Exception{"Frame submission failed", result};
     auto fence = task.fence();
+    if(viewer.getFrameStamp()->frameCount == task.index(0) &&
+       qEnvironmentVariableIntValue("VMAP_TEST_SCENE_DIAGNOSTICS") == 1)
+        std::fprintf(stderr, "VMap frame fence: task %p frame %llu fence 0x%llx\n",
+                     static_cast<void*>(&task), static_cast<unsigned long long>(viewer.getFrameStamp()->frameCount),
+                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fence->vk())));
     if(!fence->hasDependencies()) throw std::runtime_error("Frame submitted without a command buffer");
     m_slots[m_next].fence = std::move(fence);
     if(m_timing && m_timing->pool)

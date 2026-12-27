@@ -167,49 +167,32 @@ void HudRenderer::RebuildHud(CViewHud* hud, int width, int height)
         }
     };
 
-    std::function<void(IHudNode*, const HudScreenBox&)> addNode;
-    addNode = [&](IHudNode* node, const HudScreenBox& box)
+    const auto tree = SnapshotHud(hud, width, height);
+    const auto addNode = [&](const auto& self, const HudNodeSnapshot& state) -> void
     {
-        if(!node) return;
-        // Hidden nodes still participate in revision matching so showing them
-        // invalidates the layout, without rebuilding while they stay hidden.
-        if(auto* plot = dynamic_cast<CPlotNodeBase*>(node))
+        if(auto* plot = dynamic_cast<CPlotNodeBase*>(state.node))
+            m_appliedHudChildren[plot] = state.revision;
+        if(!state.visible) return;
+        switch(state.kind)
         {
-            m_appliedHudChildren[plot] = plot->Revision();
-        }
-        if(!node->IsVisible()) return;
-        if(auto* text = dynamic_cast<CHudTextImpl*>(node))
-        {
-            addText(m_hudRoot, box, text->Text(), text->FontSize(), text->Color());
-            return;
-        }
-        if(auto* button = dynamic_cast<CHudButtonImpl*>(node))
-        {
-            addQuad(m_hudRoot, box, SceneColor(0.12f, 0.16f, 0.22f, 0.82f));
-            addText(m_hudRoot, box, button->Text(), button->FontSize(), button->Color());
-            return;
-        }
-        if(auto* image = dynamic_cast<CHudImageImpl*>(node))
-        {
-            addImage(m_hudRoot, box, image->Image());
-            return;
-        }
-        if(auto* layout = dynamic_cast<CHudLayoutImpl*>(node))
-        {
-            addQuad(m_hudRoot, box, layout->FillColor());
-            std::vector<std::pair<IHudNode*, HudScreenBox>> children;
-            LayoutHudChildren(layout, box, children);
-            for(const auto& child : children)
-            {
-                addNode(child.first, child.second);
-            }
+        case HudNodeSnapshot::Text:
+            addText(m_hudRoot, state.box, state.text, state.fontSize, state.color);
+            break;
+        case HudNodeSnapshot::Button:
+            addQuad(m_hudRoot, state.box, SceneColor(0.12f, 0.16f, 0.22f, 0.82f));
+            addText(m_hudRoot, state.box, state.text, state.fontSize, state.color);
+            break;
+        case HudNodeSnapshot::Image:
+            addImage(m_hudRoot, state.box, state.image);
+            break;
+        case HudNodeSnapshot::Layout:
+            addQuad(m_hudRoot, state.box, state.color);
+            for(const auto& child : state.children) self(self, child);
+            break;
+        default: break;
         }
     };
-
-    for(auto* child : hud->Children())
-    {
-        addNode(child, PlaceHudNode(child, width, height));
-    }
+    for(const auto& state : tree) addNode(addNode, state);
     m_compileNeeded = true;
 }
 
@@ -268,11 +251,12 @@ void HudRenderer::CollectScreenLabels(ISceneNode* node, std::vector<ScreenLabel>
     }
     if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
     {
-        if(satellite->HasPosition() && !satellite->Name().empty())
+        const auto& state = m_view.SatelliteState(satellite);
+        if(state.hasPosition && !state.name.empty())
         {
-            const auto pos = satellite->CurrentPosition();
-            labels.push_back({vsg::dvec3(pos.x, pos.y, pos.z), satellite->Name(), satellite->FontFillColor(),
-                              std::max(12, satellite->FontSize())});
+            const auto& pos = state.position;
+            labels.push_back({vsg::dvec3(pos.x, pos.y, pos.z), state.name, state.fontFill,
+                              std::max(12, state.fontSize)});
         }
     }
     for(auto* child : SceneTree::ChildrenView(node)) CollectScreenLabels(child, labels);

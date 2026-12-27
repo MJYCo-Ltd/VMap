@@ -17,6 +17,7 @@ public:
  */
 class IHudLayout:public IHudNode
 {
+    friend class CHudNodeBase;
 public:
     CONSTRUCTOR(IHudLayout,IHudNode)
     enum LAYOUT_TYPE
@@ -28,20 +29,20 @@ public:
     /**
      * @brief 设置布局类型
      */
-    void SetLayoutType(LAYOUT_TYPE type)JUDGE_EQUAL_CALL_FUNCTION(type,m_emType,LayoutTypeChanged)
-    LAYOUT_TYPE LayoutType()const{return(m_emType);}
+    void SetLayoutType(LAYOUT_TYPE type){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(type,m_emType,LayoutTypeChanged)}
+    LAYOUT_TYPE LayoutType()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_emType);}
 
     /**
      * @brief 设置字体填充颜色
      */
-    void SetFillColor(const SceneColor& rColor)JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stColor,ColorChanged)
-    const SceneColor& FillColor()const{return(m_stColor);}
+    void SetFillColor(const SceneColor& rColor){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stColor,ColorChanged)}
+    SceneColor FillColor()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_stColor);}
 
     /**
      * @brief 设置字体填充颜色
      */
-    void SetOutLineColor(const SceneColor& rColor)JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stOutLineColor,OutLineColorChanged)
-    const SceneColor& OutLineColor()const{return(m_stOutLineColor);}
+    void SetOutLineColor(const SceneColor& rColor){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stOutLineColor,OutLineColorChanged)}
+    SceneColor OutLineColor()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_stOutLineColor);}
 
     /**
      * @brief 增加或者移除节点

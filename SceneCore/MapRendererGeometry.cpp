@@ -449,7 +449,7 @@ void VisibilityRenderer::MatchFlatRegions(ISceneNode* root)
     std::unordered_set<ISceneNode*> visited;
     std::function<void(ISceneNode*)> collect = [&](ISceneNode* node)
     {
-        if(!node || !visited.insert(node).second)
+        if(!node || !m_plots.LocalVisible(node) || !visited.insert(node).second)
         {
             return;
         }

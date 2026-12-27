@@ -23,7 +23,9 @@
 class MapControl;
 class QtSceneGraph;
 class MapRenderer;
+struct RenderFrameState;
 class HdrPass;
+namespace vsgCs { class WorldNode; }
 
 struct CameraSnapshot
 {
@@ -63,6 +65,7 @@ private:
     void SyncSurfaceSize(bool resizeWindow = true);
     void SyncRenderArea(uint32_t width, uint32_t height);
     void SyncManipulatorToView();
+    void MatchFrame();
     void EnsureManipulator();
     void MatchViewControl();
     void ApplyTrackNode();
@@ -77,8 +80,12 @@ private:
     vsg::ref_ptr<vsg::RenderGraph> m_renderGraph;
     vsg::ref_ptr<vsg::RenderGraph> m_hudGraph;
     vsg::ref_ptr<MapControl> m_manipulator;
-    vsg::ref_ptr<vsg::Visitor> m_fallbackControl;
+    vsgCs::WorldNode* m_controlWorld{};
     std::uint64_t m_appliedHomeRevision{0};
+    std::uint64_t m_appliedMapRevision{0};
+    bool m_homeApplied{false};
+    std::unique_ptr<RenderFrameState> m_frame;
+    int m_surfaceWidth{}, m_surfaceHeight{};
     double m_rotateMjd{0.0};
     RenderQueue m_queue;
     std::mutex m_opMutex;

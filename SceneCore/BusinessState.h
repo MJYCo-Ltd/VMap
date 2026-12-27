@@ -5,6 +5,7 @@
 #include <SceneGraph/SceneType.h>
 #include <SceneGraph/ViewType.h>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,9 +18,29 @@ struct MapLayerState
     bool visible{true};
 };
 
+enum class MapSource { None, Default, User };
+
+struct MapWorldRequest
+{
+    MapSource source{MapSource::Default};
+    MapType dimension{MAP_3D};
+    std::string path;
+    std::uint64_t revision{};
+    bool refresh{};
+};
+
+struct MapWorldResult
+{
+    std::uint64_t revision{};
+    bool success{};
+    std::string error;
+};
+
 struct MapBusinessState
 {
     MapType type{MAP_3D};
+    MapSource source{MapSource::Default};
+    MapType dimension{MAP_3D};
     bool selfRotate{false};
     bool lockView{false};
     bool atmosphere{true};
@@ -28,6 +49,8 @@ struct MapBusinessState
     std::string imageryDir;
     std::string userMapPath;
     std::uint64_t worldRevision{0};
+    std::optional<MapWorldRequest> pendingWorld;
+    std::optional<MapWorldResult> lastWorldResult;
     std::vector<MapLayerState> layers;
 };
 

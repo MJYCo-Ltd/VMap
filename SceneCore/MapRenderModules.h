@@ -2,9 +2,11 @@
 #define VMAP_MAP_RENDER_MODULES_H
 
 #include "BusinessState.h"
+#include "SatelliteNodes.h"
 #include "StarCatalog.h"
 #include "SpaceEnv.h"
 #include "ModelLoader.h"
+#include "SceneTileset.h"
 #include "VisualDepth.h"
 #include "RenderNodeRegistry.h"
 #include "RenderTopology.h"
@@ -38,6 +40,7 @@ struct TerrainSurfaceGrid;
 class TiandituTiles;
 class TiandituGround;
 class LocalTerrainWorker;
+class SceneTileset;
 struct LocalTerrainResult;
 struct LocalTerrainRenderState;
 struct TerrainViewState;
@@ -68,6 +71,12 @@ struct RenderViewport
     int width{0};
     int height{0};
     bool diagnostics{false};
+    // Cleared once per frame; every satellite consumer borrows the same state.
+    mutable SatelliteFrameSnapshots satellites;
+    const SatelliteSnapshot& SatelliteState(const CSatelliteImpl* node) const
+    {
+        return satellites.State(node);
+    }
     double MetersPerPixel(const vsg::dvec3& ecef) const;
     void UpdateBillboard(ScreenSizedNode& sized, const vsg::LookAt* lookAt) const;
 };
@@ -116,6 +125,7 @@ public:
         : m_view(viewport), m_lighting(lighting) {}
     void Setup();
     bool Match(const MapBusinessState& state, ModelLoader* models, unsigned& modelBudget);
+    std::optional<MapWorldResult> TakeWorldResult() { return std::exchange(m_worldResult, {}); }
     void UpdateLocalTerrain(vsg::Viewer* viewer, bool defaultEarthVisible, double frameSeconds);
     double GroundHeightAt(double longitude, double latitude) const;
     bool TakeWorldInitRequest();
@@ -126,6 +136,12 @@ public:
 
 private:
     void RebuildWorld(const MapBusinessState& state, bool imagery, unsigned& modelBudget);
+    void PrepareWorld(const MapWorldRequest& request, ModelLoader& models, unsigned& modelBudget);
+    void DiscardCandidate();
+    struct TerrainFrame;
+    void ReceiveTerrainResult(bool presented, uint64_t frameCount, double longitude, double latitude, double height);
+    bool SubmitTerrainFrame(vsg::Viewer* viewer, uint64_t frameCount);
+    void ApplyTerrainResult(TerrainFrame& context);
     void SetLocalTerrainActive(bool active);
     vsg::ref_ptr<vsg::Node> BuildDefaultWorld(const std::string& imageryDir, bool imagery);
     vsg::ref_ptr<vsg::Node> BuildUserWorld(const std::string& path, unsigned& modelBudget);
@@ -171,6 +187,13 @@ private:
     ModelLoader::Status m_fallbackImageStatus{ModelLoader::Status::Queued};
     ModelLoader::Ticket m_userModelTicket;
     vsg::ref_ptr<vsg::Node> m_userModelInstance;
+    std::uint64_t m_candidateRevision{};
+    std::uint64_t m_completedRequestRevision{};
+    vsg::ref_ptr<vsg::Node> m_candidate;
+    vsg::ref_ptr<SceneTileset> m_candidateTileset;
+    std::shared_ptr<std::atomic_bool> m_candidateTileFailed;
+    std::chrono::steady_clock::time_point m_candidateStarted;
+    std::optional<MapWorldResult> m_worldResult;
 };
 
 class SkyRenderer
@@ -271,8 +294,8 @@ private:
 class ModelRenderer
 {
 public:
-    ModelRenderer(RenderNodeRegistry& nodes, LightingRenderer& lighting)
-        : m_nodes(nodes), m_lighting(lighting) {}
+    ModelRenderer(const RenderViewport& viewport, RenderNodeRegistry& nodes, LightingRenderer& lighting)
+        : m_view(viewport), m_nodes(nodes), m_lighting(lighting) {}
     ~ModelRenderer();
     ModelLoader& Resources();
     void BeginFrame();
@@ -286,6 +309,7 @@ public:
     uint32_t Flags() const { return m_sceneModelFlags; }
 
 private:
+    const RenderViewport& m_view;
     RenderNodeRegistry& m_nodes;
     LightingRenderer& m_lighting;
     std::unique_ptr<ModelLoader> m_modelLoader;
@@ -318,6 +342,8 @@ private:
     vsg::dvec3 m_lastCameraCenter{0.0, 0.0, 0.0};
     vsg::dvec3 m_lastCameraUp{0.0, 0.0, 1.0};
     std::uint64_t m_appliedHomeRevision{0};
+    std::uint64_t m_appliedMapRevision{0};
+    bool m_homeApplied{false};
 };
 
 class PlotRenderer
@@ -329,6 +355,12 @@ public:
     void Match(ISceneNode* root, double frameSeconds, const SceneTree::RenderTopology& topology,
                std::unordered_set<const void*> changes);
     void Report() const;
+    const auto& LocalVisibility() const { return m_localVisibility; }
+    bool LocalVisible(ISceneNode* node) const
+    {
+        const auto found = m_localVisibility.find(node);
+        return found != m_localVisibility.end() && found->second;
+    }
     void RestorePlot(CPlotNodeBase* node);
     void UpdateViewDependent(double distance);
     void Retire(const std::unordered_set<const void*>& retired);

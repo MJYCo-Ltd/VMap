@@ -13,6 +13,18 @@
 // thread. Business identities never own or expose an engine node.
 class RenderNodeRegistry
 {
+    // RecordTraversal::apply(Group) dispatches to this virtual traversal in the
+    // installed VSG. Compile/inspection visitors still see every cached child.
+    class RenderGroup : public vsg::Inherit<vsg::Group, RenderGroup>
+    {
+    public:
+        bool visible{true};
+        using vsg::Group::traverse;
+        void traverse(vsg::RecordTraversal& visitor) const override
+        {
+            if(visible) vsg::Group::traverse(visitor);
+        }
+    };
 public:
     struct Source
     {
@@ -59,8 +71,13 @@ public:
         auto& entry = m_nodes[node->Id()];
         entry.lifetime = node->GetLifetime();
         entry.generation = m_generation;
-        if(!entry.group) entry.group = vsg::Group::create();
+        if(!entry.group) entry.group = RenderGroup::create();
         return entry.group.get();
+    }
+
+    void SetVisible(const IOsgSceneNode* node, bool visible)
+    {
+        if(auto* group = Group(node)) static_cast<RenderGroup*>(group)->visible = visible;
     }
 
     vsg::Group* Find(const IOsgSceneNode* node) const

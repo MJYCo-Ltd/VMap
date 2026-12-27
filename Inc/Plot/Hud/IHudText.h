@@ -9,6 +9,7 @@
  */
 class IHudText:public IHudNode
 {
+    friend class CHudNodeBase;
 public:
     CONSTRUCTOR(IHudText,IHudNode)
 
@@ -16,32 +17,32 @@ public:
      * @brief 设置显示内容
      * @attention utf-8编码方式
      */
-    void SetText(const std::string& sText)JUDGE_EQUAL_CALL_FUNCTION(sText,m_sText,TextChanged)
-    const std::string& Text()const{return(m_sText);}
+    void SetText(const std::string& sText){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(sText,m_sText,TextChanged)}
+    std::string Text()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_sText);}
 
     /**
      * @brief 设置字体
      */
-    void SetFont(const std::string& sFont)JUDGE_EQUAL_CALL_FUNCTION(sFont,m_sFont,FontChanged)
-    const std::string& Font()const{return(m_sFont);}
+    void SetFont(const std::string& sFont){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(sFont,m_sFont,FontChanged)}
+    std::string Font()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_sFont);}
 
     /**
      * @brief 设置字体填充颜色
      */
-    void SetColor(const SceneColor& rColor)JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stColor,ColorChanged)
-    const SceneColor& Color()const{return(m_stColor);}
+    void SetColor(const SceneColor& rColor){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stColor,ColorChanged)}
+    SceneColor Color()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_stColor);}
 
     /**
      * @brief 设置字体边框颜色
      */
-    void SetOutColor(const SceneColor& rColor)JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stOutLineColor,OutColorChanged)
-    const SceneColor& OutLineColor()const{return(m_stOutLineColor);}
+    void SetOutColor(const SceneColor& rColor){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(rColor,m_stOutLineColor,OutColorChanged)}
+    SceneColor OutLineColor()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_stOutLineColor);}
 
     /**
      * @brief 设置字体大小
      */
-    void SetFontSize(int nFontSize)JUDGE_EQUAL_CALL_FUNCTION(nFontSize,m_nFontSize,FontSizeChanged)
-    int  FontSize() const{return(m_nFontSize);}
+    void SetFontSize(int nFontSize){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(nFontSize,m_nFontSize,FontSizeChanged)}
+    int  FontSize() const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_nFontSize);}
 protected:
     virtual ~IHudText(){}
 

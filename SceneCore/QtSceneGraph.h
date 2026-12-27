@@ -3,6 +3,7 @@
 
 #include <SceneGraph/ISceneGraph.h>
 #include "PlotChanges.h"
+#include "SceneNodeLifetime.h"
 #include <atomic>
 #include <cstdint>
 
@@ -40,6 +41,7 @@ public:
     }
     std::uint64_t StructureRevision() const { return m_structureRevision.load(std::memory_order_acquire); }
     SceneTree::PlotChanges& PlotChanges() { return m_plotChanges; }
+    SceneNodeLifetime& NodeLifetime() { return m_nodeLifetime; }
 
     QtWindow* mainQtWindow() const { return m_mainWindow; }
     QtRender* render() const { return m_render; }
@@ -48,6 +50,7 @@ public:
     bool InitializeGraphics();
 
 private:
+    SceneNodeLifetime m_nodeLifetime;
     SceneTree::PlotChanges m_plotChanges;
     mutable std::atomic<std::uint64_t> m_structureRevision{1};
     QtWindow* m_mainWindow{};

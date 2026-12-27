@@ -86,7 +86,8 @@ bool ModelRenderer::ModelChanged(CPlotNodeBase* node, bool& resourcePolling)
     }
     else if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
     {
-        if(satellite->HasPosition()) path = QString::fromStdString(satellite->ModelPath());
+        const auto& state = m_view.SatelliteState(satellite);
+        if(state.hasPosition) path = QString::fromStdString(state.modelPath);
     }
     else
     {
@@ -467,9 +468,10 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
     };
     if(auto* satellite = dynamic_cast<CSatelliteImpl*>(node))
     {
-        addOrbitAndMarker(satellite->OrbitPoints(), satellite->OrbitColor(), satellite->OrbitWidth(),
-                          satellite->HasPosition(), satellite->CurrentPosition(), satellite->Name(),
-                          satellite->ModelPath(), satellite->Scale());
+        const auto& state = m_view.SatelliteState(satellite);
+        addOrbitAndMarker(*state.orbitPoints, state.orbitColor, state.orbitWidth,
+                          state.hasPosition, state.position, state.name,
+                          state.modelPath, state.scale);
         return;
     }
     if(auto* orbit = dynamic_cast<COribitImpl*>(node))

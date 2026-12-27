@@ -1,10 +1,14 @@
 #include <ISceneCore.h>
 #include <Plot/Map/IMap.h>
+#include <Plot/NodeCreate.h>
+#include <Plot/SceneShape/IPoint.h>
+#include <Inner/IOsgSceneNode.h>
 #include <SceneGraph/IViewPort.h>
 #include <SceneGraph/IWindow.h>
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QThread>
 #include <QWidget>
@@ -19,6 +23,50 @@
 
 namespace
 {
+int RunCheckedProcess(const QString& program)
+{
+    // Vulkan's native callback writes directly to stdout/stderr, bypassing the
+    // Qt message handler. Keep both channels until the child fully exits so
+    // shutdown errors also fail a direct invocation of this check.
+    QProcess process;
+    process.start(program, {"--scene-child"});
+    if(!process.waitForStarted(10000))
+    {
+        std::fprintf(stderr, "Cannot start multi-scene check: %s\n", qPrintable(process.errorString()));
+        return 1;
+    }
+    bool validationError = false;
+    QElapsedTimer deadline;
+    deadline.start();
+    QByteArray stdoutTail, stderrTail;
+    auto consume = [&](const QByteArray& bytes, FILE* output, QByteArray& tail) {
+        std::fwrite(bytes.constData(), 1, bytes.size(), output);
+        std::fflush(output);
+        const auto text = tail + bytes.toLower();
+        validationError |= text.contains("validation error") || text.contains("error /");
+        tail = text.right(128);
+    };
+    while(process.state() != QProcess::NotRunning)
+    {
+        process.waitForReadyRead(100);
+        consume(process.readAllStandardOutput(), stdout, stdoutTail);
+        consume(process.readAllStandardError(), stderr, stderrTail);
+        if(deadline.elapsed() > 150000)
+        {
+            std::fprintf(stderr, "Multi-scene child timed out\n");
+            process.kill();
+            process.waitForFinished(5000);
+            return 1;
+        }
+    }
+    consume(process.readAllStandardOutput(), stdout, stdoutTail);
+    consume(process.readAllStandardError(), stderr, stderrTail);
+    const bool passed = process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0 && !validationError;
+    std::fprintf(stderr, "Multi-scene rendering, replacement and shutdown: %s (child exit %d, Vulkan errors %d)\n",
+                 passed ? "PASS" : "FAIL", process.exitCode(), int(validationError));
+    return passed ? 0 : 1;
+}
+
 // The existing terrain diagnostic and CaptureImage are emitted by the same
 // render thread. Require both so a fallback globe cannot pass this check.
 thread_local bool prepared = false;
@@ -119,6 +167,10 @@ struct MapWindow : IViewPortMessageObserver
     std::thread::id worker;
     double longitude{};
     bool nearTerrain{false};
+    IPoint* reclaimNode{};
+    std::weak_ptr<void> reclaimLifetime;
+    std::atomic<bool> reclaimRequested{false};
+    bool protectedDuringCallback{false};
 
     bool Open(ISceneGraphManager& manager, int left, double center, bool closeRange = false)
     {
@@ -132,6 +184,10 @@ struct MapWindow : IViewPortMessageObserver
         widget->show();
         host->SetFrameRate(30);
         scene->GetMap()->SetEarthSelfRotate(false);
+        reclaimNode = PlotCreate::Node<IPoint>(scene->GetPlot(), "IPoint");
+        if(!reclaimNode || !scene->GetRoot()->AddSceneNode(reclaimNode)) return false;
+        reclaimNode->AddPoint(ScenePos{});
+        reclaimLifetime = dynamic_cast<IOsgSceneNode*>(reclaimNode)->GetLifetime();
         Move(center, closeRange);
         scene->Run();
         return true;
@@ -160,6 +216,13 @@ struct MapWindow : IViewPortMessageObserver
             !(std::abs(position.dX - longitude) < 1.0 && std::abs(position.dY) < 1.0)) return;
         view->EndCapture();
         worker = std::this_thread::get_id();
+        if(reclaimRequested.exchange(false))
+        {
+            scene->GetRoot()->RemoveSceneNode(reclaimNode);
+            scene->GetPlot()->FreeNoUseSceneNode();
+            protectedDuringCallback = !reclaimLifetime.expired();
+            reclaimNode = nullptr;
+        }
         if(nearTerrain)
         {
             std::lock_guard lock(budgetProbe.mutex);
@@ -267,6 +330,7 @@ int main(int argc, char** argv)
     qputenv("VMAP_TEST_SCENE_ACQUIRE_TIMEOUT_ONCE", "1");
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    if(!app.arguments().contains("--scene-child")) return RunCheckedProcess(app.applicationFilePath());
     if(!CheckPC(argv)) return 2;
     auto previous = qInstallMessageHandler(ObserveTile);
     auto& manager = *GetSceneCore()->GetSceneGraphManager();
@@ -274,6 +338,11 @@ int main(int argc, char** argv)
     const bool passed = [&] {
         if(!first.Open(manager, 20, 90, budgetProbe.enabled) ||
             !second.Open(manager, 690, -60, budgetProbe.enabled) || !Wait(first, &second)) return false;
+        // Collect inside an active render callback: no self-wait, destruction
+        // only after that frame leaves, then continue both streams and close.
+        first.reclaimRequested.store(true);
+        if(!Wait(first, &second) || !Wait(first, &second) ||
+            !first.protectedDuringCallback || !first.reclaimLifetime.expired()) return false;
         if(budgetProbe.enabled)
         {
             if(!CheckSharedBudget(first, second)) return false;
@@ -296,6 +365,6 @@ int main(int argc, char** argv)
     }();
     CloseSceneCore();
     qInstallMessageHandler(previous);
-    std::fprintf(stderr, "Multi-scene rendering, replacement and shutdown: %s\n", passed ? "PASS" : "FAIL");
+    std::fprintf(stderr, "Multi-scene behavior checks: %s\n", passed ? "PASS" : "FAIL");
     return passed ? 0 : 1;
 }

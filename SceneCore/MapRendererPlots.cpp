@@ -83,7 +83,9 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
             if(auto* plot = dynamic_cast<CPlotNodeBase*>(node)) m_plotNodes.emplace(plot, node);
             else m_polled.insert(node); // Groups have no property revision.
             if(dynamic_cast<CSatelliteImpl*>(node)) m_polled.insert(node);
-            m_localVisibility.emplace(node, localVisible(node));
+            const bool visible = localVisible(node);
+            m_localVisibility.emplace(node, visible);
+            m_nodes.SetVisible(entry.internal, visible);
         }
     }
     changes.merge(m_invalidated);
@@ -99,6 +101,7 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
             // an unchanged visible path must dominate a newly hidden path.
             m_matchPlan.Full();
             previous = visible;
+            m_nodes.SetVisible(dynamic_cast<IOsgSceneNode*>(node), visible);
         }
         m_matchPlan.Select(node);
     };
@@ -441,7 +444,8 @@ void PlotRenderer::MatchPlotNode(ISceneNode* node, bool ancestorsVisible)
     }
     if(auto* plot = dynamic_cast<CPlotNodeBase*>(node))
     {
-        const auto revision = plot->Revision();
+        const auto* satelliteState = dynamic_cast<CSatelliteImpl*>(node);
+        const auto revision = satelliteState ? m_view.SatelliteState(satelliteState).revision : plot->Revision();
         ++m_revisionReads;
         auto applied = m_appliedPlotRevision.find(plot);
         bool resourcePolling;

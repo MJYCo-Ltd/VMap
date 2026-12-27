@@ -98,20 +98,20 @@ CSatelliteImpl::CSatelliteImpl(ISceneGraph* scene):
 void CSatelliteImpl::SetJ2000Oribit(const std::vector<double>& times, const std::vector<Math::CVector>& samples)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_times = times;
         m_j2000 = samples;
         m_ecfSamples.clear();
         RebuildEcfOrbit();
         RefreshCurrent();
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::SetECFOribit(const std::vector<Math::CVector>& samples)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_ecfSamples = samples;
         m_j2000.clear();
         if(m_times.size() != samples.size())
@@ -125,58 +125,62 @@ void CSatelliteImpl::SetECFOribit(const std::vector<Math::CVector>& samples)
         }
         RebuildEcfOrbit();
         RefreshCurrent();
+        Touch();
     }
-    Touch();
 }
 
-const Math::CVector& CSatelliteImpl::GetSatelliteWgs84PV() const
+Math::CVector CSatelliteImpl::GetSatelliteWgs84PV() const
 {
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     return m_ecfPv;
 }
 
 void CSatelliteImpl::SetScale(double dScale)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         if(m_scale == dScale)
         {
             return;
         }
         m_scale = dScale;
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::SetCorrectAttitude(const SceneAttitude& rAttitude)
 {
-    std::lock_guard<std::mutex> lock(m_plotMutex);
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     m_correctAttitude = rAttitude;
+    Touch();
 }
 
 void CSatelliteImpl::SetAttitude(const SceneAttitude& rAttitude)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_attitude = rAttitude;
+        Touch();
     }
-    Touch();
 }
 
-const SceneAttitude& CSatelliteImpl::GetAttitude() const
+SceneAttitude CSatelliteImpl::GetAttitude() const
 {
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     return m_attitude;
 }
 
 void CSatelliteImpl::SetSensorAttitude(int id, const SceneAttitude& rAttitude)
 {
-    std::lock_guard<std::mutex> lock(m_plotMutex);
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     m_sensorAttitude[id] = rAttitude;
+    Touch();
 }
 
-const SceneAttitude& CSatelliteImpl::GetSensorAttitude(int id) const
+SceneAttitude CSatelliteImpl::GetSensorAttitude(int id) const
 {
     static const SceneAttitude kEmpty;
-    std::lock_guard<std::mutex> lock(m_plotMutex);
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     auto it = m_sensorAttitude.find(id);
     return it == m_sensorAttitude.end() ? kEmpty : it->second;
 }
@@ -184,12 +188,12 @@ const SceneAttitude& CSatelliteImpl::GetSensorAttitude(int id) const
 void CSatelliteImpl::UpdateJ2000OribitShow(double beginTime, double duration)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_showBegin = beginTime;
         m_showDuration = duration;
         RebuildEcfOrbit();
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::AddSensor(int id, ISensor* sensor)
@@ -201,34 +205,35 @@ void CSatelliteImpl::AddSensor(int id, ISensor* sensor)
         if(SceneTree::InsertLocked(m_children, sensor))
             QtSceneGraph::StructureChanged(GetBoundSceneGraph());
         m_sensors[id] = sensor;
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::SetFont(int fontSize, SceneColor fontFillColor, SceneColor fontOutColor)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_fontSize = fontSize;
         m_fontFill = fontFillColor;
         m_fontOut = fontOutColor;
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::SetPicPath(const std::string& sPicPath)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_picPath = sPicPath;
+        Touch();
     }
-    Touch();
 }
 
 void CSatelliteImpl::SetLodDis(double dis)
 {
-    std::lock_guard<std::mutex> lock(m_plotMutex);
+    std::lock_guard<std::mutex> lock(m_propertyMutex);
     m_lodDis = dis;
+    Touch();
 }
 
 void CSatelliteImpl::Clear2DNodes()
@@ -238,10 +243,10 @@ void CSatelliteImpl::Clear2DNodes()
 void CSatelliteImpl::SetOribitWidth(int width)
 {
     {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
+        std::lock_guard<std::mutex> lock(m_propertyMutex);
         m_orbitWidth = std::max(1, width);
+        Touch();
     }
-    Touch();
 }
 
 bool CSatelliteImpl::AddSceneNode(ISceneNode* node)
@@ -266,8 +271,8 @@ bool CSatelliteImpl::RemoveSceneNode(ISceneNode* node)
         for(auto it = m_sensors.begin(); it != m_sensors.end();)
             if(it->second == node) it = m_sensors.erase(it);
             else ++it;
+        Touch();
     }
-    Touch();
     return true;
 }
 
@@ -276,90 +281,18 @@ std::vector<ISceneNode*> CSatelliteImpl::Children() const
     return SceneTree::Copy(m_stateMutex, m_children);
 }
 
-std::string CSatelliteImpl::Name() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_sName;
-}
-
-std::string CSatelliteImpl::ModelPath() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_sModelPath;
-}
-
-std::string CSatelliteImpl::PicPath() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_picPath;
-}
-
-SceneColor CSatelliteImpl::OrbitColor() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_sColor;
-}
-
-std::vector<SatelliteEcefPoint> CSatelliteImpl::OrbitPoints() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_orbitPoints;
-}
-
-SatelliteEcefPoint CSatelliteImpl::CurrentPosition() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return ToPoint(m_ecfPv);
-}
-
-bool CSatelliteImpl::HasPosition() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_hasPosition;
-}
-
-double CSatelliteImpl::Scale() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_scale;
-}
-
-int CSatelliteImpl::OrbitWidth() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_orbitWidth;
-}
-
-int CSatelliteImpl::FontSize() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_fontSize;
-}
-
-SceneColor CSatelliteImpl::FontFillColor() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_fontFill;
-}
-
-SceneColor CSatelliteImpl::FontOutColor() const
-{
-    std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_fontOut;
-}
 
 void CSatelliteImpl::NowTimeChanged()
 {
-    {
-        std::lock_guard<std::mutex> lock(m_plotMutex);
-        RefreshCurrent();
-    }
+    // ISatellite::UpdateData owns the property lock through the revision update.
+    RefreshCurrent();
     Touch();
 }
 
 void CSatelliteImpl::RebuildEcfOrbit()
 {
-    m_orbitPoints.clear();
+    std::vector<SatelliteEcefPoint> points;
+    m_orbitSnapshot = std::make_shared<const std::vector<SatelliteEcefPoint>>();
     const bool useEcf = !m_ecfSamples.empty();
     const auto& samples = useEcf ? m_ecfSamples : m_j2000;
     if(samples.empty())
@@ -367,7 +300,7 @@ void CSatelliteImpl::RebuildEcfOrbit()
         return;
     }
     const double start = m_times.empty() ? 0.0 : m_times.front();
-    m_orbitPoints.reserve(samples.size());
+    points.reserve(samples.size());
     for(size_t i = 0; i < samples.size(); ++i)
     {
         const double time = i < m_times.size() ? m_times[i] : static_cast<double>(i);
@@ -378,9 +311,10 @@ void CSatelliteImpl::RebuildEcfOrbit()
         const Math::CVector ecef = useEcf ? samples[i] : ToEcf(time, samples[i], false);
         if(ecef.Size() >= 3)
         {
-            m_orbitPoints.push_back(ToPoint(ecef));
+            points.push_back(ToPoint(ecef));
         }
     }
+    m_orbitSnapshot = std::make_shared<const std::vector<SatelliteEcefPoint>>(std::move(points));
 }
 
 void CSatelliteImpl::RefreshCurrent()

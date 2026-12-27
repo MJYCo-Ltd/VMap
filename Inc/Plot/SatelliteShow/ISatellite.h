@@ -19,17 +19,17 @@ public:
     /**
      * @brief 设置名称
      */
-    void SetName(const std::string& sName)JUDGE_EQUAL_CALL_FUNCTION(sName,m_sName,NameChanged)
+    void SetName(const std::string& sName){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(sName,m_sName,NameChanged)}
 
     /**
      * @brief 设置卫星模型路径
      */
-    void SetModelPath(const std::string& sModelPath)JUDGE_EQUAL_CALL_FUNCTION(sModelPath,m_sModelPath,ModelChanged)
+    void SetModelPath(const std::string& sModelPath){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(sModelPath,m_sModelPath,ModelChanged)}
 
     /**
      * @brief 设置轨道颜色
      */
-    void SetOribitColor(const SceneColor& rOribitColor)JUDGE_EQUAL_CALL_FUNCTION(rOribitColor,m_sColor,OribitColorChanged)
+    void SetOribitColor(const SceneColor& rOribitColor){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(rOribitColor,m_sColor,OribitColorChanged)}
 
     /**
      * @brief 设置卫星J2000下的位置和速度
@@ -47,7 +47,7 @@ public:
     /// 获取卫星WGS84位置和速度
     /// </summary>
     /// <returns></returns>
-    virtual const Math::CVector& GetSatelliteWgs84PV()const = 0;
+    virtual Math::CVector GetSatelliteWgs84PV()const = 0;
 
     /// <summary>
     /// 设置卫星缩放
@@ -71,7 +71,7 @@ public:
     /// 获取卫星姿态
     /// </summary>
     /// <param name="rAttitude"></param>
-    virtual const SceneAttitude& GetAttitude()const = 0;
+    virtual SceneAttitude GetAttitude()const = 0;
 
     /// <summary>
     /// 设置卫星传感器姿态
@@ -83,7 +83,7 @@ public:
     /// 获取卫星传感器姿态
     /// </summary>
     /// <param name="rAttitude"></param>
-    virtual const SceneAttitude& GetSensorAttitude(int id) const = 0;
+    virtual SceneAttitude GetSensorAttitude(int id) const = 0;
 
     /// <summary>
     /// 按给定的时长更新轨道的显示
@@ -95,7 +95,7 @@ public:
     /**
      * @brief 更新时间
      */
-    void UpdateData(double dMJD)JUDGE_DOUBLE_CALL_FUNCTION(dMJD, m_dNowMJD, NowTimeChanged)
+    void UpdateData(double dMJD){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_DOUBLE_CALL_FUNCTION(dMJD, m_dNowMJD, NowTimeChanged)}
 
     /**
      * @brief添加传感器

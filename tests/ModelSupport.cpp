@@ -137,6 +137,20 @@ bool CheckLoader()
     const int completedReads = reads.load();
     if(!Check(loader.Request(secondPath) == second && reads.load() == completedReads,
         "ready resources reuse their prototype without another read")) return false;
+    release = false;
+    loader.BeginFrame();
+    const auto forced = loader.Request(secondPath, ModelLoader::Source::Direct, true);
+    loader.Use(second);
+    loader.EndFrame();
+    if(!Check(forced && forced != second, "forced reread owns an independent publication") ||
+        !WaitModel(forced, ModelLoader::Status::Loading) ||
+        !Check(loader.Request(secondPath) == second && second->status.load() == ModelLoader::Status::Ready && second->model,
+            "ordinary consumers retain their loaded prototype during another consumer's forced reread")) return false;
+    release = true;
+    if(!WaitModel(forced, ModelLoader::Status::Ready) ||
+        !Check(forced->model && forced->model != second->model && reads.load() == completedReads + 1 &&
+            loader.Request(secondPath) == second,
+            "forced decoding produces a distinct model without replacing the ordinary cache entry")) return false;
     const auto oldModel = second->model;
     const auto oldCachePath = ModelSupport::ConvertedModelPath(secondPath, directory.path());
     if(!Check(Save(secondPath, "changed source with another version"), "update source version")) return false;

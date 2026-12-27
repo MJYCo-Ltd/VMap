@@ -14,6 +14,7 @@
 #include <Plot/SceneShape/ILabel.h>
 #include <Inner/IOsgSceneNode.h>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -228,10 +229,11 @@ public:
     ISceneNode* CreateSceneNode(const std::string& name) override;
     ISceneNode* LoadSceneNode(const std::string& path, bool relative) override;
     ISceneNode* FindNodeByID(unsigned int id) override;
-    void FreeNoUseSceneNode() override {}
+    void FreeNoUseSceneNode() override;
 
 private:
-    std::vector<ISceneNode*> m_nodes;
+    std::mutex m_nodesMutex;
+    std::vector<std::unique_ptr<IOsgSceneNode>> m_nodes;
 };
 
 #endif

@@ -1,4 +1,9 @@
 #include "HostMouseInput.h"
+#include "HudNodes.h"
+#include "SatelliteNodes.h"
+#include <Plot/IPlot.h>
+#include <barrier>
+#include <type_traits>
 #include <Qml/QtOsgItem.h>
 #include <ISceneCore.h>
 #include <QApplication>
@@ -28,6 +33,181 @@ protected:
 void Require(bool value)
 {
     if(!value) throw std::runtime_error("host input regression failed");
+}
+
+void CheckHudAndSatelliteState()
+{
+    static_assert(!std::is_reference_v<decltype(std::declval<IHudText>().Text())>);
+    static_assert(!std::is_reference_v<decltype(std::declval<ISatellite>().GetSatelliteWgs84PV())>);
+    auto* manager = GetSceneCore()->GetSceneGraphManager();
+    auto* scene = manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+    auto* foreign = manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+    Require(scene && foreign);
+    {
+        auto* view = scene->GetMainWindow()->GetMainViewPoint();
+        auto make = [&]<typename T>(const char* type) -> T&
+        {
+            auto* node = dynamic_cast<T*>(scene->GetPlot()->CreateSceneNode(type));
+            Require(node);
+            return *node;
+        };
+        // Concurrent first access must publish exactly one HUD instance.
+        std::barrier ready(3);
+        IViewHud *first{}, *second{};
+        std::thread left([&] { ready.arrive_and_wait(); first = view->GetHud(); });
+        std::thread right([&] { ready.arrive_and_wait(); second = view->GetHud(); });
+        ready.arrive_and_wait(); left.join(); right.join();
+        Require(first == second && first == view->GetHud());
+        auto* hud = static_cast<CViewHud*>(first);
+        auto& outer = make.template operator()<IHudLayout>("IHudLayout");
+        auto& inner = make.template operator()<IHudLayout>("IHudLayout");
+        auto& shared = make.template operator()<IHudLayout>("IHudLayout");
+        auto* foreignLayout = dynamic_cast<IHudLayout*>(foreign->GetPlot()->CreateSceneNode("IHudLayout"));
+        Require(foreignLayout);
+        auto& button = make.template operator()<IHudButton>("IHudButton");
+        auto& hidden = make.template operator()<IHudButton>("IHudButton");
+        button.SetText("nested");
+        outer.SetLayoutType(IHudLayout::LAYOUT_VERTICAL);
+        inner.SetLayoutType(IHudLayout::LAYOUT_HORIZONTAL);
+        Require(!outer.AddHudNode(&outer));
+        Require(!outer.AddHudNode(foreignLayout) && !hud->AddHudNode(foreignLayout));
+        Require(outer.AddHudNode(&inner) && !outer.AddHudNode(&inner));
+        Require(!inner.AddHudNode(&outer));
+        Require(inner.AddHudNode(&button));
+        Require(shared.AddHudNode(&button)); // Shared subtrees are valid.
+        Require(inner.AddHudNode(&hidden));
+        hidden.SetVisible(false);
+        Require(hud->AddHudNode(&outer) && !hud->AddHudNode(&outer));
+        auto tree = SnapshotHud(hud, 320, 240);
+        Require(tree.size() == 1 && tree[0].children.size() == 1);
+        const auto nested = tree[0].children[0].children[0].box;
+        Require(tree[0].children[0].box.w == nested.w + 12.0f);
+        struct Click : IHudButtonObserver
+        {
+            int clicks{};
+            IHudLayout* owner{};
+            void ButtonOnClick(const IHudButton* node) override
+            {
+                ++clicks;
+                // User callbacks may mutate the tree after hit testing.
+                Require(owner->RemoveHudNode(const_cast<IHudButton*>(node)));
+            }
+        } observer;
+        observer.owner = &inner;
+        Require(button.SubObserver(&observer));
+        const int x = int(nested.x + nested.w * 0.5f);
+        const int y = 240 - int(nested.y + nested.h * 0.5f);
+        Require(hud->HandleClick(x, y, 320, 240) && observer.clicks == 1 && hud->CurrentHaveSelect());
+        Require(inner.AddHudNode(&button));
+        outer.SetVisible(false);
+        Require(!hud->HandleClick(x, y, 320, 240) && observer.clicks == 1 && !hud->CurrentHaveSelect());
+        outer.SetVisible(true);
+        hud->SetVisible(false);
+        Require(!hud->HandleClick(x, y, 320, 240) && observer.clicks == 1);
+        hud->SetVisible(true);
+        Require(button.UnSubObserver(&observer));
+        // Capture retains copies, not references into mutable properties.
+        const auto oldText = button.Text();
+        button.SetText("changed");
+        Require(oldText == "nested");
+        for(int repeat = 0; repeat != 16; ++repeat)
+        {
+            auto& a = make.template operator()<IHudLayout>("IHudLayout");
+            auto& b = make.template operator()<IHudLayout>("IHudLayout");
+            std::barrier start(3);
+            bool ab{}, ba{};
+            std::thread t1([&] { start.arrive_and_wait(); ab = a.AddHudNode(&b); });
+            std::thread t2([&] { start.arrive_and_wait(); ba = b.AddHudNode(&a); });
+            start.arrive_and_wait(); t1.join(); t2.join();
+            Require(ab != ba);
+        }
+        button.SetFontSize(0);
+        const auto baseline = CHudNodeBase::Snapshot(&button).revision;
+        std::atomic<bool> done{false};
+        std::thread writer([&]
+        {
+            for(int i = 1; i <= 1000; ++i) button.SetFontSize(i);
+            done = true;
+        });
+        do
+        {
+            const auto state = CHudNodeBase::Snapshot(&button);
+            Require(state.fontSize == int(state.revision - baseline));
+            Require(button.Text() == "changed");
+        } while(!done.load());
+        writer.join();
+        Require(button.FontSize() == 1000);
+        hud->Clear();
+
+        auto& satellite = make.template operator()<ISatellite>("ISatellite");
+        auto* impl = dynamic_cast<CSatelliteImpl*>(&satellite);
+        Require(impl);
+        satellite.SetECFOribit({Math::CVector(1.0, 2.0, 3.0, 0.0, 0.0, 0.0)});
+        const auto pv = satellite.GetSatelliteWgs84PV();
+        auto original = impl->Snapshot();
+        satellite.SetECFOribit({Math::CVector(4.0, 5.0, 6.0, 0.0, 0.0, 0.0)});
+        Require(pv(0) == 1.0 && original.orbitPoints->front().x == 1.0);
+        SceneAttitude attitude;
+        attitude.dYaw = 12.0;
+        satellite.SetAttitude(attitude);
+        satellite.SetSensorAttitude(7, attitude);
+        const auto retained = satellite.GetAttitude();
+        const auto sensor = satellite.GetSensorAttitude(7);
+        attitude.dYaw = 24.0;
+        satellite.SetAttitude(attitude);
+        satellite.SetSensorAttitude(7, attitude);
+        Require(retained.dYaw == 12.0 && sensor.dYaw == 12.0);
+        satellite.SetFont(0, SceneColor(0, 0, 0, 1), SceneColor(0, 0, 0, 1));
+        const auto version = impl->Snapshot().revision;
+        done = false;
+        std::thread satelliteWriter([&]
+        {
+            for(int i = 1; i <= 1000; ++i)
+                satellite.SetFont(i, SceneColor(float(i), 0, 0, 1), SceneColor(0, float(i), 0, 1));
+            done = true;
+        });
+        do
+        {
+            const auto state = impl->Snapshot();
+            Require(state.fontSize == int(state.revision - version));
+            Require(state.fontFill.fR == float(state.fontSize) && state.fontOut.fG == float(state.fontSize));
+            Require(state.orbitPoints == impl->Snapshot().orbitPoints);
+        } while(!done.load());
+        satelliteWriter.join();
+        const std::string longName(4096, 'n'), longPath(4096, 'p');
+        satellite.SetName(longName);
+        satellite.SetModelPath(longPath);
+        done = false;
+        std::thread properties([&]
+        {
+            for(int i = 0; i != 400; ++i)
+            {
+                satellite.SetName(i % 2 ? longName : "short");
+                satellite.SetModelPath(i % 2 ? longPath : "model");
+                satellite.SetOribitColor(SceneColor(float(i), 0, 0, 1));
+                satellite.UpdateData(double(i));
+            }
+            done = true;
+        });
+        do
+        {
+            const auto state = impl->Snapshot();
+            Require(state.name == longName || state.name == "short");
+            Require(state.modelPath == longPath || state.modelPath == "model");
+            Require(state.hasPosition && state.position.x == 4.0);
+        } while(!done.load());
+        properties.join();
+        SatelliteFrameSnapshots frame;
+        const auto& state = frame.State(impl);
+        const auto revision = state.revision;
+        satellite.SetName("next frame");
+        Require(frame.State(impl).revision == revision);
+        Require(impl->Snapshot().revision > revision);
+        frame.clear();
+        Require(frame.State(impl).name == "next frame");
+    }
+    Require(manager->DeleteSceneGraph(foreign) && !foreign);
+    Require(manager->DeleteSceneGraph(scene) && !scene);
 }
 
 void WaitForPresentedFrame(ISceneGraph* scene, bool retryRun = false, QSize expectedPixels = {})
@@ -74,6 +254,7 @@ int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
     Require(CheckPC(argv));
+    CheckHudAndSatelliteState();
     auto window = TestWindow::create(); // No native window or Vulkan surface.
     const Qt::MouseButton buttons[] = {Qt::LeftButton, Qt::MiddleButton, Qt::RightButton};
     const MouseButtonMask masks[] = {LEFT_MOUSE_BUTTON, MIDDLE_MOUSE_BUTTON, RIGHT_MOUSE_BUTTON};

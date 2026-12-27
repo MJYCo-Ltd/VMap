@@ -27,6 +27,7 @@ QtViewPort::~QtViewPort()
 
 IViewHud* QtViewPort::GetHud()
 {
+    std::lock_guard<std::mutex> lock(m_stateMutex);
     if(!m_hud)
     {
         m_hud = new CViewHud(m_scene);
@@ -36,12 +37,10 @@ IViewHud* QtViewPort::GetHud()
 
 bool QtViewPort::HandleHudClick(int x, int y)
 {
-    if(!m_hud)
-    {
-        return false;
-    }
+    auto* hud = hudImpl();
+    if(!hud) return false;
     const auto view = Snapshot();
-    return m_hud->HandleClick(x, y, view.width, view.height);
+    return hud->HandleClick(x, y, view.width, view.height);
 }
 
 void QtViewPort::RequestRender()

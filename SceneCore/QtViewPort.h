@@ -34,7 +34,7 @@ public:
     void SetSurfaceSize(int width, int height);
     void RequestHome();
     ViewBusinessState Snapshot() const;
-    CViewHud* hudImpl() const { return m_hud; }
+    CViewHud* hudImpl() const { std::lock_guard<std::mutex> lock(m_stateMutex); return m_hud; }
     bool HandleHudClick(int x, int y);
     void DeliverCaptureImage(std::uint64_t revision, int width, int height, const unsigned char* rgba, int size);
 

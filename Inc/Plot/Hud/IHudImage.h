@@ -9,17 +9,18 @@
  */
 class IHudImage:public IHudNode
 {
+    friend class CHudNodeBase;
 public:
     CONSTRUCTOR(IHudImage,IHudNode)
 
     /**
      * @brief设置图片
      */
-    void SetImage(const std::string& sText)JUDGE_EQUAL_CALL_FUNCTION(sText,m_sImagePath,ImageChanged)
-    const std::string& Image()const{return(m_sImagePath);}
-    void SetRotation(double Angle)JUDGE_DOUBLE_CALL_FUNCTION(Angle,m_dAngle,AngleChanged);
+    void SetImage(const std::string& sText){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(sText,m_sImagePath,ImageChanged)}
+    std::string Image()const{std::lock_guard<std::mutex> lock(m_propertyMutex);return(m_sImagePath);}
+    void SetRotation(double Angle){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_DOUBLE_CALL_FUNCTION(Angle,m_dAngle,AngleChanged)}
 
-    void SetImageSize(const SceneImageSize& stImageSize)JUDGE_EQUAL_CALL_FUNCTION(stImageSize,m_stImageSize,ImageSizeChanged);
+    void SetImageSize(const SceneImageSize& stImageSize){std::lock_guard<std::mutex> lock(m_propertyMutex);JUDGE_EQUAL_CALL_FUNCTION(stImageSize,m_stImageSize,ImageSizeChanged)}
 protected:
     virtual ~IHudImage(){}
     virtual void ImageChanged()=0;
