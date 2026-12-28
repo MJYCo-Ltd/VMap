@@ -18,6 +18,16 @@ if(NOT CMAKE_TOOLCHAIN_FILE)
 endif()
 set(VMAP_VSGCS_ROOT "E:/Code/Git/OpenSouce/vsgCs/install" CACHE PATH "vsgCs install prefix")
 set(VMAP_VERSIONMATH_ROOT "E:/Code/Git/MJY/VersionMath" CACHE PATH "VersionMath root")
+set(VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR "" CACHE PATH "Optional VersionMath Inc tree for terrain and hydrology headers")
+if(NOT VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR)
+    set(VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR "${VMAP_VERSIONMATH_ROOT}/Inc")
+endif()
+foreach(header IN ITEMS GisMath/TerrainGrid.h Math/TriangleMesh.h Math/SimplePolygon.h
+                        Math/CompensatedSum.h Hydrology/Volumes.h)
+    if(NOT EXISTS "${VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR}/${header}")
+        message(FATAL_ERROR "Missing VersionMath ${header}. Use the matching VersionMath revision or set VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR to its Inc directory.")
+    endif()
+endforeach()
 set(VMAP_QT_ROOT "D:/MyInstall/Qt/6.11.1/msvc2022_64" CACHE PATH "Qt prefix")
 
 list(APPEND CMAKE_PREFIX_PATH
@@ -134,12 +144,15 @@ vmap_add_check(VMapGfsCheck
     LIBRARIES Qt6::Core)
 vmap_add_check(VMapTiandituCheck
     SOURCES tests/TiandituCheck.cpp SceneCore/TiandituTiles.cpp SceneCore/TiandituGround.cpp
-    INCLUDES SceneCore
+    INCLUDES SceneCore ${VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR}
     LIBRARIES Qt6::Core Qt6::Gui Qt6::Network ZLIB::ZLIB)
 vmap_add_check(VMapTerrainMathCheck
     SOURCES tests/TerrainMathCheck.cpp
-    INCLUDES SceneCore
+    INCLUDES SceneCore ${VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR}
     LIBRARIES vsg::vsg)
+vmap_add_check(VMapProjectTerrainCheck
+    SOURCES tests/ProjectTerrainCheck.cpp
+    LIBRARIES SceneCore)
 vmap_add_check(VMapHostInputCheck
     SOURCES tests/HostInputCheck.cpp
     INCLUDES SceneCore Private

@@ -6,6 +6,7 @@
 #include "TerrainViewMath.h"
 #include "SceneConstants.h"
 #include "TerrainShaderPrepare.h"
+#include <Math/TriangleMesh.h>
 
 #include <QBuffer>
 #include <QCryptographicHash>
@@ -78,19 +79,15 @@ struct SurfaceHeightQuery
             ceiling = std::max(ceiling, vsg::dot(vsg::dvec3(vertex) - base, up));
         const auto triangle = [&](int first, int second, int third)
         {
-            const vsg::dvec3 a(vertices[first]), b(vertices[second]), c(vertices[third]);
-            const auto edge1 = b - a, edge2 = c - a;
-            const auto perpendicular = vsg::cross(up, edge2);
-            const double determinant = vsg::dot(edge1, perpendicular);
-            if(std::abs(determinant) < 1.0e-12) return;
-            const auto offset = base - a;
-            const double u = vsg::dot(offset, perpendicular) / determinant;
-            const auto cross = vsg::cross(offset, edge1);
-            const double v = vsg::dot(up, cross) / determinant;
-            constexpr double tolerance = 1.0e-7;
-            if(u >= -tolerance && v >= -tolerance && u + v <= 1.0 + tolerance)
+            Math::TriangleTolerance tolerance;
+            tolerance.determinant = 1.0e-12;
+            tolerance.relativeDeterminant = false;
+            tolerance.inclusiveDeterminantThreshold = false;
+            double parameter;
+            if(Math::IntersectLineTriangle(std::array<double, 3>{base.x, base.y, base.z},
+                std::array<double, 3>{up.x, up.y, up.z}, vertices[first], vertices[second], vertices[third], parameter, tolerance))
             {
-                height = std::max(height, vsg::dot(edge2, cross) / determinant);
+                height = std::max(height, parameter);
                 hit = true;
             }
         };

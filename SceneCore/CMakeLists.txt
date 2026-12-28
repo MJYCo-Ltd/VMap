@@ -46,6 +46,8 @@ add_library(SceneCore SHARED
     SpaceEnv.cpp
     StarCatalog.cpp
     TerrainHeight.cpp
+    ProjectTerrain.cpp
+    WaterVolumes.cpp
     VisualDepth.cpp
     SatelliteNodes.cpp
     SceneGroupImpl.cpp
@@ -122,6 +124,14 @@ target_include_directories(SceneCore
 )
 
 target_compile_definitions(SceneCore PRIVATE SCENECORE_LIBRARY)
+
+# WaterVolumes.h exposes the header-only Hydrology result types to clients.
+if(NOT VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR STREQUAL "${VMAP_VERSIONMATH_ROOT}/Inc")
+    target_include_directories(SceneCore BEFORE INTERFACE "${VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR}")
+    set_property(SOURCE ProjectTerrain.cpp WaterVolumes.cpp MapImpl.cpp MapRendererGeometry.cpp
+        MapRendererWorld.cpp MapRendererTerrain.cpp EarthSurface.cpp TiandituGround.cpp
+        APPEND PROPERTY INCLUDE_DIRECTORIES "${VMAP_VERSIONMATH_TERRAIN_INCLUDE_DIR}")
+endif()
 
 # The installed static library groups both process-global getters with member
 # definitions we need. Compile those objects locally instead of fetching or

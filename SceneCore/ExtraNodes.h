@@ -19,6 +19,23 @@
 #include <string>
 #include <vector>
 
+class ProjectTerrain;
+struct WaterCoverData
+{
+    std::weak_ptr<const ProjectTerrain> terrain;
+    std::vector<std::uint32_t> indices;
+};
+struct CoverRenderState
+{
+    CoverInfo info;
+    std::shared_ptr<const WaterCoverData> water;
+};
+struct WaterCoverInput
+{
+    std::uint64_t generation{};
+    bool acceptsWater{false};
+};
+
 #define VMAP_NODE_STUBS \
     VMAP_ALWAYS_ON_TOP \
     VMAP_NODE_ABILITY \
@@ -55,13 +72,16 @@ public:
     void SetMinValueColor(const SceneColor& color) override;
     void SetMaxValueColor(const SceneColor& color) override;
     void SetBound(const ScenePos& leftUp, const ScenePos& rightDown, const std::string& image) override;
-    CoverInfo Cover() const;
     std::vector<CeDian> Points() const;
     SceneColor MinColor() const;
     SceneColor MaxColor() const;
     ScenePos LeftUp() const;
     ScenePos RightDown() const;
     std::string BoundImage() const;
+    CoverRenderState CoverState() const;
+    WaterCoverInput WaterInput() const;
+    bool SetWaterCover(CoverInfo info, std::shared_ptr<const WaterCoverData> water, std::uint64_t generation);
+    void DisableWaterCover(std::uint64_t generation);
 protected:
     void VisibleChanged() override { Touch(); }
     void TerrainTypeChanged() override { Touch(); }
@@ -72,6 +92,8 @@ protected:
     ScenePos m_leftUp;
     ScenePos m_rightDown;
     std::string m_boundImage;
+    std::shared_ptr<const WaterCoverData> m_waterCover;
+    std::uint64_t m_coverGeneration{};
 };
 
 class CPolygon3DImpl : public IPolygon3D, public CPlotNodeBase

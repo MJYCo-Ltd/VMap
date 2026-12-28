@@ -3,6 +3,9 @@
 #include <Plot/Map/IMapObserver.h>
 #include <Plot/Map/IMapPoint.h>
 #include <Plot/Map/IMapLocation.h>
+#include <Plot/Map/IMapCoverImage.h>
+#include <Plot/Map/ProjectTerrain.h>
+#include <Plot/Map/WaterVolumes.h>
 #include <Plot/SceneShape/ILabel.h>
 #include <Ability/IFlashAbility.h>
 #include <SceneGraph/IViewPort.h>
@@ -394,6 +397,445 @@ int MatchBench(ISceneGraphManager* manager)
         receivedFrames.load(), parsedFrames.load(), presentedFrames.load(), textureTotal.load(), labelTotal.load(), icons.patches, icons.pixels, benchInfoProbes.load(), continuous, incremental, incremental && incrementalPassed);
     return passed ? 0 : 1;
 }
+
+// Exercise the public engineering source through a real native map window.
+// The central hole changes only the mesh topology, never the camera or layers.
+int ProjectTerrainWindowCheck(ISceneGraphManager* manager)
+{
+    int failures = 0;
+    const auto check = [&](bool ok, const char* stage)
+    {
+        std::fprintf(stderr, "Map project terrain: %s %s\n", ok ? "PASS" : "FAIL", stage);
+        if(!ok) ++failures;
+    };
+    auto* scene = manager->CreateSceneGraph(ISceneGraph::SCENEGRAPH_3D);
+    auto* map = scene ? scene->GetMap() : nullptr;
+    check(map != nullptr, "default 3D engineering window fixture");
+    if(!map) { if(scene) manager->DeleteSceneGraph(scene); return failures; }
+    const auto cleanup = qScopeGuard([&] { manager->DeleteSceneGraph(scene); });
+    map->UpdateDate(61119.17); // Keep survey lighting independent of the local clock.
+    constexpr double longitude = 121.125, latitude = 31.25;
+    VMapTerrain::Grid grid;
+    grid.metadata = {"world-check-civil-survey", 1, "EPSG:4326", "WGS84_ELLIPSOID_METRE", "world-check-civil-project"};
+    grid.columns = grid.rows = 161;
+    grid.longitudeStep = grid.latitudeStep = 0.000025; // Approximately 2.4 x 2.8 m.
+    grid.westCenter = longitude - 80 * grid.longitudeStep;
+    grid.southCenter = latitude - 80 * grid.latitudeStep;
+    grid.noData = -9999.0;
+    grid.elevations.assign(std::size_t(grid.columns) * grid.rows, -25.0);
+    QTemporaryDir resources;
+    const auto path = resources.filePath("civil-survey.asc");
+    QFile raster(path);
+    QByteArray ascii = "ncols 161\nnrows 161\nxllcenter " + QByteArray::number(grid.westCenter, 'f', 10) +
+        "\nyllcenter " + QByteArray::number(grid.southCenter, 'f', 10) +
+        "\ncellsize 0.000025\nNODATA_value -9999\n";
+    for(unsigned row = 0; row < grid.rows; ++row)
+    {
+        for(unsigned col = 0; col < grid.columns; ++col) ascii += "-25 ";
+        ascii += '\n';
+    }
+    const bool written = resources.isValid() && raster.open(QIODevice::WriteOnly) && raster.write(ascii) == ascii.size();
+    raster.close();
+    std::string error;
+    const bool loaded = written && VMapTerrain::LoadAsciiGrid(map, path.toStdString(), grid.metadata, &error);
+    check(loaded, "load a temporary signed civil ASCII survey through the public importer");
+    if(!loaded) { std::fprintf(stderr, "Map project terrain source error: %s\n", error.c_str()); return failures; }
+    const auto layers = map->GetMapLayers();
+    SceneViewPoint home;
+    home.stPos = {longitude, latitude, -25.0};
+    home.fDistance = 300.0f;
+    home.fElev = 90.0f;
+    auto* view = scene->GetMainWindow()->GetMainViewPoint();
+    auto* window = scene->GetMainWindow()->ToWidget();
+    view->SetViewPoint(home, 0);
+    window->setFixedSize(720, 520);
+    window->setWindowTitle("VMapWorldCheck civil engineering terrain");
+    window->show();
+    Images images;
+    view->SubMessage(&images);
+    view->BeginCapture();
+    const auto stopCapture = qScopeGuard([&] { view->EndCapture(); view->UnSubMessage(&images); });
+    scene->Run();
+    const auto snapshot = [&]
+    {
+        std::lock_guard lock(images.imageMutex);
+        return images.image.copy();
+    };
+    const auto difference = [](const QImage& a, const QImage& b, bool center)
+    {
+        if(a.isNull() || a.size() != b.size()) return -1.0;
+        const int x0 = center ? a.width() / 2 : a.width() / 4;
+        const int y0 = a.height() / 2;
+        double sum = 0;
+        for(int y = y0 - 12; y < y0 + 12; ++y)
+            for(int x = x0 - 12; x < x0 + 12; ++x)
+            {
+                const auto ca = a.pixelColor(x, y), cb = b.pixelColor(x, y);
+                sum += std::abs(ca.red() - cb.red()) + std::abs(ca.green() - cb.green()) + std::abs(ca.blue() - cb.blue());
+            }
+        return sum / (24 * 24 * 3);
+    };
+    const auto pick = [&](ScenePos& position)
+    {
+        int x = int(window->width() * window->devicePixelRatioF() / 2);
+        int y = int(window->height() * window->devicePixelRatioF() / 2);
+        return map->ConvertCoord(x, y, position, 0);
+    };
+    const auto validPick = [&](double height, std::uint64_t version)
+    {
+        ScenePos position;
+        if(!pick(position)) return false;
+        const auto sample = VMapTerrain::Query(map, position.dX, position.dY);
+        return sample.status == VMapTerrain::Status::Valid && sample.metadata.sourceId == grid.metadata.sourceId &&
+            sample.metadata.version == version && std::abs(sample.height - height) < 0.02 &&
+            std::abs(position.dZ - sample.height) < 0.02 && std::abs(position.dX - longitude) < 0.00001 &&
+            std::abs(position.dY - latitude) < 0.00001;
+    };
+    const auto holePick = [&]
+    {
+        ScenePos position;
+        return VMapTerrain::Query(map, longitude, latitude).status == VMapTerrain::Status::NoData && !pick(position);
+    };
+    // Require several distinct presented frames after every mutation. This
+    // prevents a single transitional false pick from passing a hole assertion.
+    const auto frameCheck = [&](const char* stage, const std::function<bool()>& expected)
+    {
+        const int initial = images.frames.load();
+        int observed = initial, stable = 0;
+        const bool passed = Wait([&]
+        {
+            const int frame = images.frames.load();
+            if(frame <= initial + 3 || frame == observed) return false;
+            observed = frame;
+            stable = expected() ? stable + 1 : 0;
+            return stable >= 3;
+        });
+        images.Report(stage, passed);
+        check(passed, stage);
+        return passed;
+    };
+    const auto replace = [&](double height, bool hole)
+    {
+        ++grid.metadata.version;
+        std::fill(grid.elevations.begin(), grid.elevations.end(), height);
+        if(hole)
+            for(unsigned row = 68; row <= 92; ++row)
+                for(unsigned col = 68; col <= 92; ++col)
+                    grid.elevations[std::size_t(row) * grid.columns + col] = *grid.noData;
+        const bool accepted = VMapTerrain::SetGrid(map, grid, &error);
+        check(accepted, "replace authoritative source without modifying map layers or camera");
+        if(!accepted) std::fprintf(stderr, "Map project terrain source error: %s\n", error.c_str());
+        check(map->GetMapLayers() == layers, "engineering source replacement preserves map layers");
+    };
+    frameCheck("civil-3d-negative-height", [&] { return validPick(-25.0, 1); });
+    frameCheck("civil-3d-negative-height-projects-to-center", [&]
+    {
+        ScenePos position{longitude, latitude, -25.0};
+        int x = -123, y = -456;
+        return map->ConvertCoord(x, y, position, 1) &&
+            std::abs(x - window->width() * window->devicePixelRatioF() / 2) < 3.0 &&
+            std::abs(y - window->height() * window->devicePixelRatioF() / 2) < 3.0;
+    });
+    replace(0.0, false);
+    frameCheck("civil-3d-real-zero", [&] { return validPick(0.0, grid.metadata.version); });
+    const auto solid = snapshot();
+    replace(0.0, true);
+    frameCheck("civil-3d-nodata-hole", holePick);
+    frameCheck("civil-nodata-height-rejected-with-screen-output-preserved", [&]
+    {
+        const auto sample = VMapTerrain::Query(map, longitude, latitude);
+        ScenePos position{longitude, latitude, sample.height};
+        int x = -123, y = -456;
+        return sample.status == VMapTerrain::Status::NoData && std::isnan(sample.height) &&
+            !map->ConvertCoord(x, y, position, 1) && x == -123 && y == -456;
+    });
+    frameCheck("civil-3d-hole-visible-neighbor-unchanged", [&]
+    {
+        const auto current = snapshot();
+        const double center = difference(solid, current, true), neighbor = difference(solid, current, false);
+        return center > 8.0 && neighbor >= 0 && center > neighbor * 3 + 2;
+    });
+    const auto bareHole = snapshot();
+    replace(0.0, false);
+    frameCheck("civil-3d-solid-restored", [&]
+    {
+        return validPick(0.0, grid.metadata.version) && difference(solid, snapshot(), true) < 3.0;
+    });
+
+    auto* cover = dynamic_cast<IMapCoverImage*>(scene->GetPlot()->CreateSceneNode("IMapCoverImage"));
+    check(cover != nullptr, "public engineering thematic grid fixture");
+    if(cover)
+    {
+        CoverInfo info;
+        info.nXNum = int(grid.columns); info.nYNum = int(grid.rows);
+        info.dMin = 0.0; info.dMax = 1.0;
+        for(unsigned row = 0; row < grid.rows; ++row)
+            for(unsigned col = 0; col < grid.columns; ++col)
+                info.vPosInfo.push_back({grid.westCenter + col * grid.longitudeStep,
+                    grid.southCenter + (grid.rows - 1 - row) * grid.latitudeStep, 1.0});
+        cover->SetMinValueColor({0.0f, 1.0f, 1.0f, 1.0f});
+        cover->SetMaxValueColor({1.0f, 0.0f, 1.0f, 1.0f});
+        cover->SetCoverInfo(info);
+        check(scene->GetRoot()->AddSceneNode(cover), "attach a co-registered north-first thematic survey");
+        frameCheck("civil-cover-visible", [&] { return difference(solid, snapshot(), true) > 8.0; });
+        const auto firstCover = snapshot();
+        for(auto& point : info.vPosInfo) point.dValue = 0.0;
+        cover->SetCoverInfo(info);
+        frameCheck("civil-cover-value-update", [&] { return difference(firstCover, snapshot(), true) > 8.0; });
+        const auto fullCover = snapshot();
+        replace(0.0, true); // No cover setters: source revision must invalidate its mesh.
+        frameCheck("civil-cover-source-hole-update", [&]
+        {
+            const auto current = snapshot();
+            return holePick() && difference(bareHole, current, true) < 3.0 &&
+                difference(fullCover, current, true) > 8.0 && difference(fullCover, current, false) < 3.0;
+        });
+        const auto coveredHole = snapshot();
+        cover->SetVisible(false);
+        frameCheck("civil-cover-hidden-with-hole", [&]
+        {
+            const auto current = snapshot();
+            return holePick() && difference(bareHole, current, true) < 3.0 &&
+                difference(coveredHole, current, false) > 8.0;
+        });
+        cover->SetVisible(true);
+        frameCheck("civil-cover-shown-with-hole", [&]
+        {
+            const auto current = snapshot();
+            return holePick() && difference(coveredHole, current, true) < 3.0 && difference(coveredHole, current, false) < 3.0;
+        });
+        // Change only coordinates, preserving dimensions, values, visibility
+        // and the source: a half-cell shift must omit the whole cover mesh.
+        for(auto& point : info.vPosInfo) point.dX += grid.longitudeStep / 2;
+        cover->SetCoverInfo(info);
+        frameCheck("civil-cover-misaligned-grid-omitted-with-hole", [&]
+        {
+            const auto current = snapshot();
+            return holePick() && difference(bareHole, current, true) < 3.0 &&
+                difference(bareHole, current, false) < 3.0 && difference(coveredHole, current, false) > 8.0;
+        });
+        // Restore alignment using the other supported row order. No visibility
+        // toggle or source update may hide a missing cover-coordinate refresh.
+        for(unsigned row = 0; row < grid.rows; ++row)
+            for(unsigned col = 0; col < grid.columns; ++col)
+            {
+                auto& point = info.vPosInfo[std::size_t(row) * grid.columns + col];
+                point.dX = grid.westCenter + col * grid.longitudeStep;
+                point.dY = grid.southCenter + row * grid.latitudeStep;
+            }
+        cover->SetCoverInfo(info);
+        frameCheck("civil-cover-south-first-alignment-restored-with-hole", [&]
+        {
+            const auto current = snapshot();
+            return holePick() && difference(coveredHole, current, true) < 3.0 && difference(coveredHole, current, false) < 3.0;
+        });
+    }
+    else replace(0.0, true);
+
+    // Establish the bare 3D hole before switching projection. Business map
+    // state and picking may advance before the capture has presented 2D.
+    if(cover) cover->SetVisible(false);
+    frameCheck("civil-3d-bare-hole-before-2d", [&]
+    {
+        const auto current = snapshot();
+        return holePick() && difference(bareHole, current, true) < 3.0 && difference(bareHole, current, false) < 3.0;
+    });
+    const auto globeHole = snapshot();
+    auto blackBackground = globeHole.copy();
+    blackBackground.fill(Qt::black);
+    map->ChangeMapType(MAP_2D);
+    frameCheck("civil-2d-keeps-source-and-hole", [&]
+    {
+        const auto source = VMapTerrain::Source(map);
+        const auto current = snapshot();
+        return map->GetMapType() == MAP_2D && source && source->version == grid.metadata.version && holePick() &&
+            difference(blackBackground, current, true) < 3.0 && difference(globeHole, current, false) > 8.0;
+    });
+    const auto flatHole = snapshot();
+    replace(0.0, false);
+    frameCheck("civil-2d-zero-and-visible-face", [&]
+    {
+        const auto current = snapshot();
+        return validPick(0.0, grid.metadata.version) && difference(flatHole, current, true) > 8.0 &&
+            difference(flatHole, current, false) < 3.0;
+    });
+    const auto flatSolid = snapshot();
+    if(cover) cover->SetVisible(false);
+
+    // Synthetic horizontal triangle areas are supplied independently of this
+    // display grid. These 3/6 m2 values do not assert survey area accuracy or
+    // convert degree spacing into metres; they make the public adapter's
+    // integration, masking and source ownership independently checkable.
+    frameCheck("civil-water-bare-terrain", [&]
+    {
+        const auto current = snapshot();
+        return map->GetMapType() == MAP_2D && validPick(0.0, grid.metadata.version) &&
+            difference(flatSolid, current, true) < 3.0 && difference(flatSolid, current, false) < 3.0;
+    });
+    const auto waterBare = snapshot();
+    Hydrology::Domain domain;
+    domain.projectId = grid.metadata.projectId;
+    domain.boundaryId = "synthetic-civil-mask";
+    domain.boundaryVersion = 1;
+    domain.areaSourceId = "synthetic-test-areas";
+    domain.areaVersion = 1;
+    domain.areaUnit = "m2";
+    domain.layout = {grid.columns, grid.rows, grid.westCenter, grid.southCenter,
+        grid.longitudeStep, grid.latitudeStep, grid.metadata.horizontalCrs};
+    for(unsigned row = 0; row + 1 < grid.rows; ++row)
+        for(unsigned col = 0; col + 1 < grid.columns; ++col)
+            domain.cells.push_back({!(row >= 68 && row < 92 && col >= 68 && col < 92), 3.0, 6.0});
+    constexpr double maskedArea = (160 * 160 - 24 * 24) * 9.0;
+    Hydrology::Levels levels;
+    levels.projectId = grid.metadata.projectId;
+    levels.sourceId = "synthetic-civil-levels";
+    levels.version = 1;
+    levels.verticalDatum = grid.metadata.verticalDatum;
+    levels.unit = "m";
+    levels.values = {1.0, 2.0};
+    const auto storage = VMapWater::Storage(map, domain, levels);
+    check(storage.status == Hydrology::Status::Complete && storage.points.size() == 2 &&
+        storage.current.projectId == grid.metadata.projectId && storage.current.sourceId == grid.metadata.sourceId &&
+        storage.current.version == grid.metadata.version && std::abs(storage.coverage.boundaryAreaM2 - maskedArea) < 1e-6 &&
+        std::abs(storage.coverage.validAreaM2 - maskedArea) < 1e-6 && storage.coverage.missingAreaM2 == 0.0 &&
+        storage.coverage.coverageFraction == 1.0 &&
+        std::abs(storage.points[0].levelM - 1.0) < 1e-9 && std::abs(storage.points[1].levelM - 2.0) < 1e-9 &&
+        std::abs(storage.points[0].waterAreaM2 - maskedArea) < 1e-6 &&
+        std::abs(storage.points[1].waterAreaM2 - maskedArea) < 1e-6 &&
+        std::abs(storage.points[0].volumeM3 - maskedArea) < 1e-6 &&
+        std::abs(storage.points[1].volumeM3 - 2 * maskedArea) < 1e-6,
+        "public storage uses explicit masked triangle areas and signed terrain at supplied water levels");
+    auto previous = grid;
+    previous.metadata.sourceId = "synthetic-previous-civil-survey";
+    previous.metadata.version = 1;
+    std::fill(previous.elevations.begin(), previous.elevations.end(), -2.0);
+    auto* changeCover = dynamic_cast<IMapCoverImage*>(scene->GetPlot()->CreateSceneNode("IMapCoverImage"));
+    check(changeCover && scene->GetRoot()->AddSceneNode(changeCover), "attach independent public civil change cover");
+    if(changeCover)
+    {
+        const auto deposition = VMapWater::Compare(map, previous, domain, changeCover);
+        check(deposition.status == Hydrology::Status::Complete && deposition.covered &&
+            deposition.previous.projectId == previous.metadata.projectId && deposition.current.projectId == grid.metadata.projectId &&
+            deposition.previous.sourceId == previous.metadata.sourceId && deposition.previous.version == previous.metadata.version &&
+            deposition.current.sourceId == grid.metadata.sourceId && deposition.current.version == grid.metadata.version &&
+            std::abs(deposition.coverage.validAreaM2 - maskedArea) < 1e-6 &&
+            std::abs(deposition.covered->depositionM3 - 2 * maskedArea) < 1e-6 &&
+            std::abs(deposition.covered->erosionM3) < 1e-6 &&
+            std::abs(deposition.covered->netM3 - 2 * maskedArea) < 1e-6,
+            "public comparison reports deposition for a uniform two-metre rise");
+        frameCheck("civil-water-deposition-visible-with-mask", [&]
+        {
+            const auto current = snapshot();
+            return validPick(0.0, grid.metadata.version) && difference(waterBare, current, true) < 3.0 &&
+                difference(waterBare, current, false) > 8.0;
+        });
+        const auto depositionImage = snapshot();
+        replace(-4.0, false); // No change-cover setter: the old result is stale.
+        frameCheck("civil-water-new-source-hides-old-result", [&]
+        {
+            const auto current = snapshot();
+            return validPick(-4.0, grid.metadata.version) && difference(waterBare, current, true) < 3.0 &&
+                difference(waterBare, current, false) < 3.0 && difference(depositionImage, current, false) > 8.0;
+        });
+        const auto erosionBare = snapshot();
+        const auto erosion = VMapWater::Compare(map, previous, domain, changeCover);
+        check(erosion.status == Hydrology::Status::Complete && erosion.covered &&
+            erosion.previous.sourceId == previous.metadata.sourceId && erosion.previous.version == previous.metadata.version &&
+            erosion.current.sourceId == grid.metadata.sourceId && erosion.current.version == grid.metadata.version &&
+            std::abs(erosion.coverage.validAreaM2 - maskedArea) < 1e-6 &&
+            std::abs(erosion.covered->depositionM3) < 1e-6 &&
+            std::abs(erosion.covered->erosionM3 - 2 * maskedArea) < 1e-6 &&
+            std::abs(erosion.covered->netM3 + 2 * maskedArea) < 1e-6,
+            "public comparison reports erosion and negative net change after the new survey");
+        frameCheck("civil-water-erosion-color-flips-with-mask", [&]
+        {
+            const auto current = snapshot();
+            return difference(erosionBare, current, true) < 3.0 && difference(erosionBare, current, false) > 8.0 &&
+                difference(depositionImage, current, false) > 8.0;
+        });
+        const auto erosionImage = snapshot();
+
+        // Keep the exact same calculated result and layer across projections;
+        // only visibility changes provide same-projection bare references.
+        changeCover->SetVisible(false);
+        frameCheck("civil-water-2d-bare-before-3d", [&]
+        {
+            const auto current = snapshot();
+            return difference(erosionBare, current, true) < 3.0 && difference(erosionBare, current, false) < 3.0;
+        });
+        map->ChangeMapType(MAP_3D);
+        frameCheck("civil-water-3d-bare-arrived", [&]
+        {
+            const auto source = VMapTerrain::Source(map);
+            return map->GetMapType() == MAP_3D && source && source->version == erosion.current.version &&
+                validPick(-4.0, grid.metadata.version) && difference(erosionBare, snapshot(), false) > 8.0;
+        });
+        const auto globeWaterBare = snapshot();
+        changeCover->SetVisible(true);
+        frameCheck("civil-water-3d-same-result-visible-with-mask", [&]
+        {
+            const auto current = snapshot();
+            return validPick(-4.0, grid.metadata.version) && difference(globeWaterBare, current, true) < 3.0 &&
+                difference(globeWaterBare, current, false) > 8.0;
+        });
+        changeCover->SetVisible(false);
+        frameCheck("civil-water-3d-same-result-hidden", [&]
+        {
+            const auto current = snapshot();
+            return difference(globeWaterBare, current, true) < 3.0 && difference(globeWaterBare, current, false) < 3.0;
+        });
+        map->ChangeMapType(MAP_2D);
+        frameCheck("civil-water-2d-bare-returned", [&]
+        {
+            const auto current = snapshot();
+            return map->GetMapType() == MAP_2D && validPick(-4.0, grid.metadata.version) &&
+                difference(erosionBare, current, true) < 3.0 && difference(erosionBare, current, false) < 3.0;
+        });
+        changeCover->SetVisible(true);
+        frameCheck("civil-water-2d-same-result-restored", [&]
+        {
+            const auto current = snapshot();
+            return difference(erosionImage, current, true) < 3.0 && difference(erosionImage, current, false) < 3.0;
+        });
+        auto incompatible = previous;
+        incompatible.metadata.projectId = "another-civil-project";
+        const auto rejected = VMapWater::Compare(map, incompatible, domain, changeCover);
+        check(rejected.status == Hydrology::Status::Incompatible && !rejected.covered,
+            "public comparison rejects different project provenance without a volume result");
+        frameCheck("civil-water-error-clears-old-cover", [&]
+        {
+            const auto current = snapshot();
+            return difference(erosionBare, current, true) < 3.0 && difference(erosionBare, current, false) < 3.0 &&
+                difference(erosionImage, current, false) > 8.0;
+        });
+        check(VMapWater::Compare(map, previous, domain, changeCover).status == Hydrology::Status::Complete,
+            "valid comparison recovers after rejected provenance");
+        frameCheck("civil-water-valid-result-restored", [&]
+        {
+            return difference(erosionImage, snapshot(), true) < 3.0 && difference(erosionImage, snapshot(), false) < 3.0;
+        });
+        auto missing = previous;
+        std::fill(missing.elevations.begin(), missing.elevations.end(), *missing.noData);
+        const auto uncovered = VMapWater::Compare(map, missing, domain, changeCover);
+        check(uncovered.status == Hydrology::Status::NoCoverage && !uncovered.covered,
+            "all-missing previous survey produces explicit no coverage without invented zero volumes");
+        frameCheck("civil-water-no-coverage-clears-old-cover", [&]
+        {
+            const auto current = snapshot();
+            return validPick(-4.0, grid.metadata.version) && difference(erosionBare, current, true) < 3.0 &&
+                difference(erosionBare, current, false) < 3.0 && difference(erosionImage, current, false) > 8.0;
+        });
+    }
+    check(VMapTerrain::Clear(map), "clear engineering source");
+    frameCheck("civil-clear-restores-reference-ellipsoid", [&]
+    {
+        ScenePos position;
+        return !VMapTerrain::Source(map) && VMapTerrain::Query(map, longitude, latitude).status == VMapTerrain::Status::NotConfigured &&
+            pick(position) && std::abs(position.dZ) < 0.02;
+    });
+    std::fprintf(stderr, "Map project terrain window regression: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures;
+}
 }
 
 int main(int argc, char** argv)
@@ -417,6 +859,13 @@ int main(int argc, char** argv)
     {
         if(!ok) { ++failures; std::fprintf(stderr, "FAIL: %s\n", message); }
     };
+    failures += ProjectTerrainWindowCheck(manager);
+    if(qEnvironmentVariableIntValue("VMAP_TEST_PROJECT_TERRAIN_ONLY") == 1)
+    {
+        CloseSceneCore();
+        std::printf("Map world regression: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+        return failures ? 1 : 0;
+    }
 
     // This scene has no IMap or Cesium world. The real render path must still
     // match plots, inherited on-top, node abilities and screen labels.

@@ -12,6 +12,7 @@
 #include "LocalTerrain.h"
 #include "TerrainView.h"
 #include "TerrainShaderPrepare.h"
+#include "ProjectTerrain.h"
 #include <Cesium3DTilesSelection/RasterOverlayCollection.h>
 #include <CesiumRasterOverlays/RasterOverlay.h>
 #include <vsgCs/CesiumGltfBuilder.h>
@@ -261,6 +262,51 @@ vsg::ref_ptr<vsg::Node> CreateTexturedGlobe(vsg::ref_ptr<vsg::Data> image = {})
     ApplyPbrMaterial(group, SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.0f, 0.92f, false);
     return group;
 }
+
+vsg::ref_ptr<vsg::Node> CreateProjectSurface(const ProjectTerrain& terrain)
+{
+    // All subtraction was performed in double precision by ProjectTerrain.
+    // VSG composes this double origin with the view before uploading matrices.
+    auto transform = vsg::MatrixTransform::create(vsg::translate(terrain.Origin()));
+    const auto& source = terrain.Vertices();
+    const auto& triangles = terrain.Indices();
+    if(triangles.empty()) return transform;
+    auto vertices = vsg::vec3Array::create(source.size());
+    auto normals = vsg::vec3Array::create(source.size());
+    auto texcoords = vsg::vec2Array::create(source.size());
+    auto colors = vsg::vec4Array::create(source.size());
+    for(std::size_t i = 0; i < source.size(); ++i)
+    {
+        (*vertices)[i] = source[i];
+        (*normals)[i] = vsg::vec3(0.0f, 0.0f, 0.0f);
+        (*texcoords)[i] = vsg::vec2(0.0f, 0.0f);
+        (*colors)[i] = vsg::vec4(0.52f, 0.57f, 0.44f, 1.0f);
+    }
+    auto indices = vsg::uintArray::create(triangles.size());
+    for(std::size_t i = 0; i < triangles.size(); ++i) (*indices)[i] = triangles[i];
+    for(std::size_t i = 0; i < triangles.size(); i += 3)
+    {
+        const auto a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+        const auto normal = vsg::cross(source[b] - source[a], source[c] - source[a]);
+        (*normals)[a] += normal; (*normals)[b] += normal; (*normals)[c] += normal;
+    }
+    for(auto& normal : *normals)
+        if(vsg::length2(normal) > 0.0f) normal = vsg::normalize(normal);
+    auto builder = CreatePbrBuilder();
+    vsg::StateInfo state;
+    InitPbrState(state);
+    auto group = CreatePbrStateGroup(builder, state);
+    if(!group) return transform;
+    ApplyPbrMaterial(group, SceneColor(1.0f, 1.0f, 1.0f, 1.0f), 0.0f, 0.92f, false);
+    auto draw = vsg::VertexIndexDraw::create();
+    draw->assignArrays({vertices, normals, texcoords, colors});
+    draw->assignIndices(indices);
+    draw->indexCount = static_cast<uint32_t>(indices->size());
+    draw->instanceCount = 1;
+    group->addChild(draw);
+    transform->addChild(group);
+    return transform;
+}
 }
 
 using namespace MapRendererDetail;
@@ -313,14 +359,15 @@ bool WorldRenderer::Match(const MapBusinessState& state, ModelLoader* models, un
         m_completedRequestRevision == state.worldRevision && bool(m_candidate);
     const auto& imageryDir = state.imageryDir.empty() ? ResourcePaths::ImageryTemplate() : state.imageryDir;
     const bool defaultImageryChanged = state.source == MapSource::Default && imageryDir != m_defaultImageryDir;
-    if((!m_worldReady || state.worldRevision != m_appliedWorldRevision ||
-        (state.source == MapSource::Default && (imagery != m_appliedImagery || defaultImageryChanged))) &&
+    const bool projectChanged = state.projectTerrain != m_projectTerrain;
+    if((!m_worldReady || projectChanged || state.worldRevision != m_appliedWorldRevision ||
+        (!state.projectTerrain && state.source == MapSource::Default && (imagery != m_appliedImagery || defaultImageryChanged))) &&
         (state.source != MapSource::User || candidateReady))
     {
         // A dimension-only default-map request changes camera/projection, not
         // resources. Keep ready tiles and the local-terrain switch; 2D selects
         // its global child, and 3D can restore the retained local mesh.
-        const bool reuseDefault = m_worldReady && m_defaultEarthContent && state.source == MapSource::Default &&
+        const bool reuseDefault = !projectChanged && !state.projectTerrain && m_worldReady && m_defaultEarthContent && state.source == MapSource::Default &&
             imagery == m_appliedImagery && !defaultImageryChanged;
         if(!reuseDefault) RebuildWorld(state, imagery, modelBudget);
         else if(m_candidateRevision == state.worldRevision) DiscardCandidate();
@@ -428,6 +475,7 @@ void WorldRenderer::RebuildWorld(const MapBusinessState& state, bool imagery, un
     m_worldGroup->children.clear();
     m_worldNode = {};
     m_defaultEarthContent = false;
+    m_projectTerrain = state.projectTerrain;
     m_fallbackWorld = false;
     m_fallbackImageTicket = {};
     m_fallbackImageStatus = ModelLoader::Status::Queued;
@@ -460,12 +508,19 @@ void WorldRenderer::RebuildWorld(const MapBusinessState& state, bool imagery, un
         ) == 0);
 
     vsg::ref_ptr<vsg::Node> content;
-    if(state.source == MapSource::User)
+    if(m_projectTerrain)
+    {
+        // Local engineering mode deliberately has no ellipsoid, sea surface,
+        // background DEM or fallback behind its NoData holes.
+        content = CreateProjectSurface(*m_projectTerrain);
+        m_tiandituEnabled = false;
+    }
+    else if(state.source == MapSource::User)
     {
         content = m_candidate;
         m_worldNode = content.cast<vsgCs::WorldNode>();
     }
-    if(state.source == MapSource::Default)
+    else if(state.source == MapSource::Default)
     {
         m_defaultImageryDir = state.imageryDir.empty() ? ResourcePaths::ImageryTemplate() : state.imageryDir;
         content = BuildDefaultWorld(m_defaultImageryDir, imagery);

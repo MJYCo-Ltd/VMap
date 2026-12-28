@@ -88,7 +88,8 @@ void ApplyPlotTint(vsg::Node* node, const SceneColor& color, float metallic, flo
 bool RestorePlotTint(vsg::Node* node);
 
 vsg::ref_ptr<vsg::Node> CreateTexturedEllipsoid(double equator, double polar, vsg::ref_ptr<vsg::Data> texture, const SceneColor& color);
-vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor);
+vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor,
+                                     const ProjectTerrain* terrain = nullptr, const std::vector<uint32_t>* coverIndices = nullptr);
 vsg::dvec3 ToEcef(const ScenePos& pos);
 vsg::vec4 ToColor(const SceneColor& color);
 vsg::ref_ptr<vsg::Node> CreateColorSphere(const vsg::dvec3& center, float radius, const SceneColor& color);

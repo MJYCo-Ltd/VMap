@@ -3,6 +3,7 @@
 #include "RenderView.h"
 #include "SceneTraversal.h"
 #include <cstdio>
+#include <limits>
 
 using namespace MapRendererDetail;
 
@@ -110,8 +111,10 @@ bool CameraController::ConstrainCamera(ISceneNode* root, vsg::Viewer* viewer, bo
     }
     bool constrained = false;
     auto perspective = m_view.camera->projectionMatrix.cast<vsg::Perspective>();
-    const bool groundEnabled = perspective && defaultEarthVisible && m_view.type == MAP_3D;
-    double longitude = 0.0, latitude = 0.0, rawHeight = 0.0, ground = 0.0, eyeHeight = 0.0;
+    const bool project = m_world.projectTerrainContent();
+    const bool groundEnabled = perspective && (defaultEarthVisible || project) && m_view.type == MAP_3D;
+    double longitude = 0.0, latitude = 0.0, rawHeight = 0.0,
+           ground = project ? std::numeric_limits<double>::quiet_NaN() : 0.0, eyeHeight = 0.0;
     if(groundEnabled)
     {
         auto lookAt = m_view.camera->viewMatrix.cast<vsg::LookAt>();
@@ -156,12 +159,12 @@ bool CameraController::ConstrainCamera(ISceneNode* root, vsg::Viewer* viewer, bo
         }
         // Above the whole terrain envelope, the original 100 m near plane is
         // already safe. Avoid sampling or preparing terrain for distant views.
-        if(rawHeight < 35000.0)
+        if(project || rawHeight < 35000.0)
         {
             ground = m_world.GroundHeightAt(longitude, latitude);
         }
         eyeHeight = rawHeight;
-        if(rawHeight < ground + 2.0)
+        if(std::isfinite(ground) && rawHeight < ground + 2.0)
         {
             const auto lifted = GeoMath::GeodeticToEcef(longitude, latitude, ground + 2.0001);
             const auto displacement = lifted - lookAt->eye;
@@ -172,7 +175,9 @@ bool CameraController::ConstrainCamera(ISceneNode* root, vsg::Viewer* viewer, bo
             constrained = true;
             GeoMath::EcefToGeodetic(lookAt->eye, longitude, latitude, eyeHeight);
         }
-        perspective->nearDistance = std::clamp((eyeHeight - ground) * 0.25, 0.1, 100.0);
+        perspective->nearDistance = std::isfinite(ground)
+            ? std::clamp((eyeHeight - ground) * 0.25, 0.1, 100.0)
+            : (project ? 0.1 : 100.0);
         m_lastCameraEye = lookAt->eye;
         m_lastCameraCenter = lookAt->center;
         m_lastCameraUp = lookAt->up;

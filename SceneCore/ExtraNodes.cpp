@@ -34,6 +34,8 @@ void CMapCoverImageImpl::SetCoverInfo(const CoverInfo& info)
     {
         std::lock_guard<std::mutex> lock(m_plotMutex);
         m_cover = info;
+        m_waterCover.reset();
+        ++m_coverGeneration;
     }
     Touch();
 }
@@ -43,6 +45,7 @@ void CMapCoverImageImpl::SetCeDian(const std::vector<CeDian>& points)
     {
         std::lock_guard<std::mutex> lock(m_plotMutex);
         m_points = points;
+        ++m_coverGeneration;
     }
     Touch();
 }
@@ -72,14 +75,53 @@ void CMapCoverImageImpl::SetBound(const ScenePos& leftUp, const ScenePos& rightD
         m_leftUp = leftUp;
         m_rightDown = rightDown;
         m_boundImage = image;
+        if(m_waterCover) m_cover = {};
+        m_waterCover.reset();
+        ++m_coverGeneration;
     }
     Touch();
 }
 
-CoverInfo CMapCoverImageImpl::Cover() const
+CoverRenderState CMapCoverImageImpl::CoverState() const
 {
     std::lock_guard<std::mutex> lock(m_plotMutex);
-    return m_cover;
+    return {m_cover, m_waterCover};
+}
+
+WaterCoverInput CMapCoverImageImpl::WaterInput() const
+{
+    std::lock_guard<std::mutex> lock(m_plotMutex);
+    const bool blank = m_cover.vPosInfo.empty() && m_points.empty() && m_boundImage.empty() &&
+        m_leftUp.dX == 0.0 && m_leftUp.dY == 0.0 && m_leftUp.dZ == 0.0 &&
+        m_rightDown.dX == 0.0 && m_rightDown.dY == 0.0 && m_rightDown.dZ == 0.0;
+    return {m_coverGeneration, bool(m_waterCover) || blank};
+}
+
+bool CMapCoverImageImpl::SetWaterCover(CoverInfo info, std::shared_ptr<const WaterCoverData> water, std::uint64_t generation)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(m_coverGeneration != generation) return false;
+        m_cover = std::move(info);
+        m_waterCover = std::move(water);
+        ++m_coverGeneration;
+    }
+    Touch();
+    return true;
+}
+
+void CMapCoverImageImpl::DisableWaterCover(std::uint64_t generation)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_plotMutex);
+        if(!m_waterCover || m_coverGeneration != generation) return;
+        // Keep an explicit water marker: an invalid/expired layer must never
+        // fall back to an ordinary coloured rectangle or background terrain.
+        m_cover = {};
+        m_waterCover = std::make_shared<const WaterCoverData>();
+        ++m_coverGeneration;
+    }
+    Touch();
 }
 
 std::vector<CeDian> CMapCoverImageImpl::Points() const

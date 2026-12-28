@@ -1,6 +1,7 @@
 #ifndef VMAP_TERRAIN_VIEW_MATH_H
 #define VMAP_TERRAIN_VIEW_MATH_H
 #include "SceneConstants.h"
+#include <Math/TriangleMesh.h>
 #include <algorithm>
 #include <cmath>
 namespace TerrainViewMath
@@ -13,13 +14,14 @@ template<class Vector>
 inline void IntersectTriangle(const Vector& eye,const Vector& ray,
     const Vector& a,const Vector& b,const Vector& c,double& nearest)
 {
-    const auto e1=b-a,e2=c-a,p=cross(ray,e2);
-    const double determinant=dot(e1,p);
-    if(std::abs(determinant)<1.0e-10) return;
-    const auto offset=eye-a,q=cross(offset,e1);
-    const double u=dot(offset,p)/determinant,v=dot(ray,q)/determinant;
-    const double distance=dot(e2,q)/determinant;
-    if(u>=-1.0e-7 && v>=-1.0e-7 && u+v<=1.0000001 && distance>0.01) nearest=std::min(nearest,distance);
+    Math::RayTriangleTolerance tolerance;
+    tolerance.determinant=1.0e-10;
+    tolerance.relativeDeterminant=false;
+    tolerance.inclusiveDeterminantThreshold=false;
+    tolerance.minimumDistance=0.01;
+    tolerance.includeMinimumDistance=false;
+    Math::IntersectRayTriangle(std::array<double,3>{double(eye[0]),double(eye[1]),double(eye[2])},
+        std::array<double,3>{double(ray[0]),double(ray[1]),double(ray[2])},a,b,c,nearest,tolerance);
 }
 }
 #endif

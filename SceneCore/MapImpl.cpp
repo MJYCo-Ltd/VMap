@@ -9,6 +9,7 @@
 #include "GeoMath.h"
 #include "SatelliteNodes.h"
 #include "TerrainHeight.h"
+#include "ProjectTerrain.h"
 #include <ISceneCore.h>
 #include <Plot/Map/IMapObserver.h>
 #include <Plot/SatelliteShow/ISatellite.h>
@@ -17,6 +18,8 @@
 #include <QDebug>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <unordered_set>
 
 CMapLayerImpl::CMapLayerImpl(std::string name, CMapImpl* map):
@@ -68,12 +71,51 @@ CMapImpl::CMapImpl(ISceneGraph* scene, QtSceneGraph* owner, MapType type):
 
 float CMapImpl::GetHeight(float lon, float lat)
 {
+    const auto terrain = ProjectTerrainSnapshot();
+    if(terrain) return static_cast<float>(terrain->LegacyHeight(lon, lat));
     return static_cast<float>(SampleTerrainHeight(lon, lat));
 }
 
 double CMapImpl::getEvelation(double lon, double lat)
 {
+    const auto terrain = ProjectTerrainSnapshot();
+    if(terrain) return terrain->Height(lon, lat);
     return SampleTerrainHeight(lon, lat);
+}
+
+std::shared_ptr<const ProjectTerrain> CMapImpl::ProjectTerrainSnapshot() const
+{
+    std::lock_guard<std::mutex> lock(m_stateMutex);
+    return m_state.projectTerrain;
+}
+
+bool CMapImpl::SetProjectTerrain(std::shared_ptr<const ProjectTerrain> terrain, std::string& error)
+{
+    error.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(terrain)
+        {
+            if(m_state.source != MapSource::Default ||
+               (m_state.pendingWorld && m_state.pendingWorld->source != MapSource::Default))
+            { error = "Engineering terrain requires a default map with no pending user map"; return false; }
+            const auto& previous = m_state.projectTerrain;
+            if(previous && previous->Metadata().sourceId == terrain->Metadata().sourceId)
+            {
+                if(terrain->Metadata().version < previous->Metadata().version)
+                { error = "Source version cannot decrease"; return false; }
+                if(terrain->Metadata().version == previous->Metadata().version)
+                {
+                    if(previous->Equals(*terrain)) return true;
+                    error = "Different data cannot reuse a source version"; return false;
+                }
+            }
+        }
+        if(!terrain && !m_state.projectTerrain) return true;
+        m_state.projectTerrain = std::move(terrain);
+    }
+    RequestRender();
+    return true;
 }
 
 void CMapImpl::SetNightColor(const SceneColor& color)
@@ -242,6 +284,7 @@ bool CMapImpl::LoadUserMap(const std::string& sFileName, bool bRef, bool refresh
     const auto resolved = info.absoluteFilePath().toStdString();
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
+        if(m_state.projectTerrain) return false;
         if(!refresh)
         {
             if(m_state.pendingWorld && m_state.pendingWorld->source == MapSource::User &&
@@ -319,7 +362,9 @@ bool CMapImpl::ScreenToGeo(int x, int y, ScenePos& pos)
         return false;
     }
     const auto snapshot = m_owner->render()->cameraSnapshot();
-    if(!snapshot.valid)
+    if(!snapshot.valid || snapshot.projectTerrain != ProjectTerrainSnapshot() ||
+       !std::isfinite(snapshot.width) || !std::isfinite(snapshot.height) ||
+       x < 0 || y < 0 || x >= snapshot.width || y >= snapshot.height)
     {
         return false;
     }
@@ -331,35 +376,61 @@ bool CMapImpl::ScreenToGeo(int x, int y, ScenePos& pos)
     const auto invView = vsg::inverse(snapshot.view);
     vsg::dvec4 nearP = invProj * vsg::dvec4(ndcX, ndcY, 1.0, 1.0);
     vsg::dvec4 farP = invProj * vsg::dvec4(ndcX, ndcY, 0.0, 1.0);
+    if(!std::isfinite(nearP.w) || !std::isfinite(farP.w) || nearP.w == 0.0 || farP.w == 0.0) return false;
     nearP /= nearP.w;
     farP /= farP.w;
     const auto origin4 = invView * vsg::dvec4(nearP.x, nearP.y, nearP.z, 1.0);
     const auto far4 = invView * vsg::dvec4(farP.x, farP.y, farP.z, 1.0);
     const vsg::dvec3 origin(origin4.x, origin4.y, origin4.z);
     const vsg::dvec3 direction = vsg::dvec3(far4.x, far4.y, far4.z) - origin;
+    // Use the exact immutable source presented with this camera, including
+    // during a source replacement/clear. Never combine a new source with an
+    // older rendered frame or fall through a project NoData hole to the globe.
+    if(snapshot.projectTerrain)
+    {
+        vsg::dvec3 projectHit;
+        if(!snapshot.projectTerrain->Intersect(origin, direction, projectHit)) return false;
+        ScenePos candidate;
+        GeoMath::EcefToGeodetic(projectHit, candidate.dX, candidate.dY, candidate.dZ);
+        candidate.dZ = snapshot.projectTerrain->Height(candidate.dX, candidate.dY);
+        if(!std::isfinite(candidate.dX) || !std::isfinite(candidate.dY) || !std::isfinite(candidate.dZ)) return false;
+        pos = candidate;
+        return true;
+    }
     auto hit = GeoMath::IntersectEllipsoid(origin, direction);
     if(!hit)
     {
         return false;
     }
-    GeoMath::EcefToGeodetic(*hit, pos.dX, pos.dY, pos.dZ);
+    ScenePos candidate;
+    GeoMath::EcefToGeodetic(*hit, candidate.dX, candidate.dY, candidate.dZ);
+    if(!std::isfinite(candidate.dX) || !std::isfinite(candidate.dY) || !std::isfinite(candidate.dZ)) return false;
+    pos = candidate;
     return true;
 }
 
 bool CMapImpl::GeoToScreen(const ScenePos& pos, int& x, int& y)
 {
-    if(!m_owner || !m_owner->render())
+    if(!std::isfinite(pos.dX) || !std::isfinite(pos.dY) || !std::isfinite(pos.dZ) ||
+       !m_owner || !m_owner->render())
     {
         return false;
     }
     const auto snapshot = m_owner->render()->cameraSnapshot();
-    if(!snapshot.valid) return false;
+    if(!snapshot.valid || snapshot.projectTerrain != ProjectTerrainSnapshot() ||
+       !std::isfinite(snapshot.width) || !std::isfinite(snapshot.height)) return false;
     const auto ecef = GeoMath::GeodeticToEcef(pos.dX, pos.dY, pos.dZ);
     const auto clip = snapshot.projection * snapshot.view * vsg::dvec4(ecef.x, ecef.y, ecef.z, 1.0);
-    if(clip.w == 0.0) return false;
+    if(!std::isfinite(clip.x) || !std::isfinite(clip.y) || !std::isfinite(clip.z) ||
+       !std::isfinite(clip.w) || clip.w == 0.0) return false;
     const auto ndc = clip / clip.w;
-    x = static_cast<int>((ndc.x * 0.5 + 0.5) * snapshot.width);
-    y = static_cast<int>((ndc.y * 0.5 + 0.5) * snapshot.height);
+    const double screenX = (ndc.x * 0.5 + 0.5) * snapshot.width;
+    const double screenY = (ndc.y * 0.5 + 0.5) * snapshot.height;
+    if(!std::isfinite(screenX) || !std::isfinite(screenY) ||
+       screenX < std::numeric_limits<int>::min() || screenX > std::numeric_limits<int>::max() ||
+       screenY < std::numeric_limits<int>::min() || screenY > std::numeric_limits<int>::max()) return false;
+    x = static_cast<int>(screenX);
+    y = static_cast<int>(screenY);
     return true;
 }
 

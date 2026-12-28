@@ -128,6 +128,7 @@ void MapRenderer::Match(const RenderFrameState& frame)
     m_defaultEarthVisible = false;
     MatchScene();
     const auto& map = frame.map;
+    m_view.projectTerrain = frame.hasMap ? map.projectTerrain : nullptr;
     m_skySnapshot = frame.sky;
     const CSpaceBackGroundImpl* background = nullptr;
     if(frame.hasMap)
@@ -187,7 +188,7 @@ void MapRenderer::Match(const RenderFrameState& frame)
             if(auto* candidate = env->BackgroundImpl(); candidate && m_plots.LocalVisible(candidate)) background = candidate;
         const bool mapVisible = visible && map.source != MapSource::None && map.dimension != MAP_2D;
         m_sunVisible = mapVisible && background;
-        m_atmosphereEnabled = mapVisible && map.atmosphere;
+        m_atmosphereEnabled = mapVisible && map.atmosphere && !m_world.projectTerrainContent();
     }
     if(m_sky.Match(background, m_sunVisible, m_skySnapshot, m_models.Resources())) UpdateViewDependent(0.0);
     if(root) m_visibility.MatchAbilities(root, m_frameMonotonicSeconds);

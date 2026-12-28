@@ -70,6 +70,8 @@ public:
     void SetViewPos(const ScenePos& pos) override;
     double getSimulationTime() override;
     double getEvelation(double lon, double lat) override;
+    bool SetProjectTerrain(std::shared_ptr<const ProjectTerrain>, std::string& error);
+    std::shared_ptr<const ProjectTerrain> ProjectTerrainSnapshot() const;
     void SnapshotFrame(MapBusinessState& map, CSpaceEnvImpl::SkySnapshot& sky);
     // Explicit renderer completion handoff; never called from matching code.
     bool ApplyWorldResult(const MapWorldResult& result);

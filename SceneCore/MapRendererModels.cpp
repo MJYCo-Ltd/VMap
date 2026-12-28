@@ -283,7 +283,9 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
     {
         ScenePos left = cover->LeftUp();
         ScenePos right = cover->RightDown();
-        const auto info = cover->Cover();
+        const auto state = cover->CoverState();
+        const auto& info = state.info;
+        if(state.water && (!m_view.projectTerrain || state.water->terrain.lock() != m_view.projectTerrain)) return;
         if((left.dX == 0.0 && left.dY == 0.0 && right.dX == 0.0 && right.dY == 0.0) && !info.vPosInfo.empty())
         {
             left.dX = right.dX = info.vPosInfo.front().dX;
@@ -296,11 +298,15 @@ void PlotRenderer::RebuildPlot(CPlotNodeBase* node)
                 right.dY = std::min(right.dY, sample.dY);
             }
         }
-        if(auto mesh = CreateCoverMesh(info, cover->MinColor(), cover->MaxColor()))
+        if(auto mesh = CreateCoverMesh(info, cover->MinColor(), cover->MaxColor(), m_view.projectTerrain.get(),
+            state.water ? &state.water->indices : nullptr))
         {
             group->addChild(mesh);
             return;
         }
+        // Engineering NoData (or a non-grid cover) must remain absent rather
+        // than silently becoming a flat patch at a different height source.
+        if(state.water || m_view.projectTerrain) return;
         ScenePos rightUp = right; rightUp.dX = right.dX; rightUp.dY = left.dY; rightUp.dZ = left.dZ;
         ScenePos leftDown = left; leftDown.dX = left.dX; leftDown.dY = right.dY; leftDown.dZ = right.dZ;
         const auto origin = ToEcef(left);

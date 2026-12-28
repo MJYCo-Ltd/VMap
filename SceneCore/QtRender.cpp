@@ -802,6 +802,7 @@ void QtRender::PublishCameraSnapshot()
         return;
     }
     CameraSnapshot snapshot;
+    if(m_frame) snapshot.projectTerrain = m_frame->map.projectTerrain;
     snapshot.projection = camera->projectionMatrix->transform();
     snapshot.view = camera->viewMatrix->transform();
     const auto viewport = camera->getViewport();

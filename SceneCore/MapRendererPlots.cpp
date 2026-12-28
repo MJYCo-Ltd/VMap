@@ -61,6 +61,14 @@ void PlotRenderer::Match(ISceneNode* root, double frameSeconds, const SceneTree:
 {
     m_frameMonotonicSeconds = frameSeconds;
     ++m_frames;
+    if(m_appliedProjectTerrain != m_view.projectTerrain)
+    {
+        // Cover data may be unchanged while its authoritative surface changes.
+        // Invalidate only draped consumers, including a transition back to Earth.
+        for(const auto& [node, entry] : topology.Entries())
+            if(auto* cover = dynamic_cast<CMapCoverImageImpl*>(node)) Invalidate(cover);
+        m_appliedProjectTerrain = m_view.projectTerrain;
+    }
     const auto localVisible = [this](ISceneNode* node)
     {
         bool visible = node->IsVisible();

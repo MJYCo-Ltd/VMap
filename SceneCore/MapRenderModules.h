@@ -45,6 +45,7 @@ class SceneTileset;
 struct LocalTerrainResult;
 struct LocalTerrainRenderState;
 struct TerrainViewState;
+class ProjectTerrain;
 
 namespace MapRendererDetail
 {
@@ -72,6 +73,8 @@ struct RenderViewport
     int width{0};
     int height{0};
     bool diagnostics{false};
+    // The immutable terrain snapshot accepted for this frame by the map owner.
+    std::shared_ptr<const ProjectTerrain> projectTerrain;
     // Cleared once per frame; every satellite consumer borrows the same state.
     mutable SatelliteFrameSnapshots satellites;
     const SatelliteSnapshot& SatelliteState(const CSatelliteImpl* node) const
@@ -131,6 +134,7 @@ public:
     double GroundHeightAt(double longitude, double latitude) const;
     bool TakeWorldInitRequest();
     bool defaultEarthContent() const { return m_defaultEarthContent; }
+    bool projectTerrainContent() const { return bool(m_projectTerrain); }
     vsg::Group* root() const { return m_worldGroup.get(); }
     vsg::Switch* draw() const { return m_worldDraw.get(); }
     vsg::ref_ptr<vsgCs::WorldNode> worldNode() const { return m_worldNode; }
@@ -155,6 +159,7 @@ private:
     bool m_appliedImagery{true};
     bool m_worldInitNeeded{false};
     bool m_defaultEarthContent{false};
+    std::shared_ptr<const ProjectTerrain> m_projectTerrain;
     vsg::ref_ptr<vsg::Group> m_worldGroup;
     vsg::ref_ptr<vsg::Switch> m_worldDraw;
     vsg::ref_ptr<vsg::Switch> m_terrainSwitch;
@@ -417,6 +422,7 @@ private:
     int m_screenWidth{}, m_screenHeight{};
     bool m_screenViewValid{}, m_screenLookAt{}, m_screenOrthographic{};
     std::unordered_map<CPlotNodeBase*, std::uint64_t> m_appliedPlotRevision;
+    std::shared_ptr<const ProjectTerrain> m_appliedProjectTerrain;
     std::unordered_map<ISceneNode*, int> m_appliedGroupState;
     SceneTree::PlotMatchPlan m_matchPlan;
     std::unordered_map<const void*, ISceneNode*> m_plotNodes;

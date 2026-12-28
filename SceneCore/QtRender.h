@@ -25,10 +25,12 @@ class QtSceneGraph;
 class MapRenderer;
 struct RenderFrameState;
 class HdrPass;
+class ProjectTerrain;
 namespace vsgCs { class WorldNode; }
 
 struct CameraSnapshot
 {
+    std::shared_ptr<const ProjectTerrain> projectTerrain;
     vsg::dmat4 projection;
     vsg::dmat4 view;
     double width{1280.0};

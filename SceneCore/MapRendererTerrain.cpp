@@ -1,4 +1,5 @@
 #include "MapRendererInternal.h"
+#include "ProjectTerrain.h"
 #include "SharedGpuBudget.h"
 #include "RenderPipeline.h"
 #include "RenderData.h"
@@ -541,6 +542,7 @@ void WorldRenderer::ApplyTerrainResult(TerrainFrame& context)
 
 void WorldRenderer::UpdateLocalTerrain(vsg::Viewer* viewer, bool defaultEarthVisible, double frameSeconds)
 {
+    if(m_projectTerrain) return;
     const auto frame=viewer?viewer->getFrameStamp():nullptr;
     if(m_localTerrainRender && frame && !viewer->recordAndSubmitTasks.empty())
         MaintainTerrainBudget(*m_localTerrainRender,viewer->recordAndSubmitTasks.front()->device,frame->frameCount,
@@ -815,6 +817,7 @@ void WorldRenderer::SetLocalTerrainActive(bool active)
 
 double WorldRenderer::GroundHeightAt(double longitude, double latitude) const
 {
+    if(m_projectTerrain) return m_projectTerrain->Height(longitude, latitude);
     if(m_localTerrainActive && m_terrainSurface)
     {
         const double height = m_terrainSurface->HeightAt(longitude, latitude);

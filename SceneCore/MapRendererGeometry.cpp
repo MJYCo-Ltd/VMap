@@ -1,6 +1,8 @@
 #include "MapRendererInternal.h"
 #include "SceneTraversal.h"
 #include "RenderData.h"
+#include "ProjectTerrain.h"
+#include "LocalGeometry.h"
 
 namespace MapRendererDetail
 {
@@ -82,12 +84,36 @@ vsg::ref_ptr<vsg::Node> CreateTexturedEllipsoid(double equator, double polar, vs
     return group;
 }
 
-vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor)
+vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor& minColor, const SceneColor& maxColor,
+                                     const ProjectTerrain* terrain, const std::vector<uint32_t>* coverIndices)
 {
     if(info.nXNum < 2 || info.nYNum < 2 ||
        static_cast<std::size_t>(info.nXNum) * static_cast<std::size_t>(info.nYNum) != info.vPosInfo.size())
     {
         return {};
+    }
+    bool northFirst = true;
+    if(terrain)
+    {
+        const auto& grid = terrain->Grid();
+        const auto reject = []
+        {
+            qWarning() << "Engineering cover requires a grid aligned to the engineering terrain; cover omitted";
+            return vsg::ref_ptr<vsg::Node>{};
+        };
+        if(info.nXNum != grid.columns || info.nYNum != grid.rows) return reject();
+        const double north = grid.southCenter + (grid.rows - 1) * grid.latitudeStep;
+        const double tolerance = std::min(grid.longitudeStep, grid.latitudeStep) * 1e-6;
+        northFirst = std::abs(info.vPosInfo.front().dY - north) <= tolerance;
+        for(std::uint32_t row = 0; row < grid.rows; ++row)
+            for(std::uint32_t col = 0; col < grid.columns; ++col)
+            {
+                const auto& sample = info.vPosInfo[std::size_t(row) * grid.columns + col];
+                const double lat = northFirst ? north - row * grid.latitudeStep : grid.southCenter + row * grid.latitudeStep;
+                if(!std::isfinite(sample.dX) || !std::isfinite(sample.dY) ||
+                   std::abs(sample.dX - (grid.westCenter + col * grid.longitudeStep)) > tolerance ||
+                   std::abs(sample.dY - lat) > tolerance) return reject();
+            }
     }
     const bool interpolate = std::isfinite(info.dMin) && std::isfinite(info.dMax) && info.dMax > info.dMin;
     const uint32_t vertexCount = static_cast<uint32_t>(info.vPosInfo.size());
@@ -95,13 +121,29 @@ vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor&
     auto normals = vsg::vec3Array::create(vertexCount);
     auto texcoords = vsg::vec2Array::create(vertexCount);
     auto colors = vsg::vec4Array::create(vertexCount);
+    std::vector<bool> valid(vertexCount, true);
+    const auto origin = terrain ? terrain->Origin() : vsg::dvec3(0.0, 0.0, 0.0);
     for(uint32_t i = 0; i < vertexCount; ++i)
     {
-        const auto& sample = info.vPosInfo[i];
-        const double height = SampleTerrainHeight(sample.dX, sample.dY);
-        const auto ecef = GeoMath::GeodeticToEcef(sample.dX, sample.dY, height);
-        (*vertices)[i] = vsg::vec3(static_cast<float>(ecef.x), static_cast<float>(ecef.y), static_cast<float>(ecef.z));
+        const auto sampleIndex = terrain && !northFirst
+            ? (static_cast<uint32_t>(info.nYNum) - 1 - i / info.nXNum) * info.nXNum + i % info.nXNum : i;
+        const auto& sample = info.vPosInfo[sampleIndex];
+        const double height = terrain ? terrain->Grid().elevations[i] : SampleTerrainHeight(sample.dX, sample.dY);
+        valid[i] = std::isfinite(height) && std::isfinite(sample.dValue);
+        if(!valid[i])
+        {
+            (*vertices)[i] = vsg::vec3(0.0f, 0.0f, 0.0f);
+            (*normals)[i] = vsg::vec3(0.0f, 0.0f, 1.0f);
+            (*texcoords)[i] = vsg::vec2(0.0f, 0.0f);
+            (*colors)[i] = vsg::vec4(0.0f, 0.0f, 0.0f, 0.0f);
+            continue;
+        }
+        // A display-only 2 cm offset avoids coincident triangles; samples and
+        // engineering calculations retain the unmodified signed source height.
+        const auto ecef = terrain ? origin + vsg::dvec3(terrain->Vertices()[i]) : GeoMath::GeodeticToEcef(sample.dX, sample.dY, height);
         const auto n = vsg::normalize(ecef);
+        const auto local = ecef - origin + n * (terrain ? 0.02 : 0.0);
+        (*vertices)[i] = vsg::vec3(static_cast<float>(local.x), static_cast<float>(local.y), static_cast<float>(local.z));
         (*normals)[i] = vsg::vec3(static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z));
         (*texcoords)[i] = vsg::vec2(0.0f, 0.0f);
         SceneColor color = maxColor;
@@ -125,9 +167,23 @@ vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor&
     }
     const uint32_t cols = static_cast<uint32_t>(info.nXNum);
     const uint32_t rows = static_cast<uint32_t>(info.nYNum);
-    auto indices = vsg::uintArray::create((cols - 1) * (rows - 1) * 6);
-    uint32_t cursor = 0;
-    for(uint32_t r = 0; r + 1 < rows; ++r)
+    std::vector<uint32_t> triangles;
+    triangles.reserve((cols - 1) * (rows - 1) * 6);
+    const auto append = [&](uint32_t a, uint32_t b, uint32_t c)
+    {
+        if(!valid[a] || !valid[b] || !valid[c]) return;
+        if(terrain && vsg::dot(vsg::cross((*vertices)[b] - (*vertices)[a], (*vertices)[c] - (*vertices)[a]), (*normals)[a]) < 0.0f)
+            std::swap(b, c);
+        triangles.insert(triangles.end(), {a, b, c});
+    };
+    if(terrain)
+    {
+        // Use the exact authoritative topology, including its diagonal and
+        // NoData holes. A different cover grid never invents new terrain faces.
+        const auto& source = coverIndices ? *coverIndices : terrain->Indices();
+        for(std::size_t i = 0; i < source.size(); i += 3) append(source[i], source[i + 1], source[i + 2]);
+    }
+    else for(uint32_t r = 0; r + 1 < rows; ++r)
     {
         for(uint32_t c = 0; c + 1 < cols; ++c)
         {
@@ -135,14 +191,13 @@ vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor&
             const uint32_t b = a + 1;
             const uint32_t d = a + cols;
             const uint32_t e = d + 1;
-            (*indices)[cursor++] = a;
-            (*indices)[cursor++] = b;
-            (*indices)[cursor++] = d;
-            (*indices)[cursor++] = b;
-            (*indices)[cursor++] = e;
-            (*indices)[cursor++] = d;
+            append(a, b, d);
+            append(b, e, d);
         }
     }
+    if(triangles.empty()) return {};
+    auto indices = vsg::uintArray::create(triangles.size());
+    std::copy(triangles.begin(), triangles.end(), indices->begin());
     auto builder = CreatePbrBuilder();
     vsg::StateInfo state;
     InitPbrState(state);
@@ -160,6 +215,35 @@ vsg::ref_ptr<vsg::Node> CreateCoverMesh(const CoverInfo& info, const SceneColor&
     draw->indexCount = static_cast<uint32_t>(indices->size());
     draw->instanceCount = 1;
     group->addChild(draw);
+    if(terrain)
+    {
+        for(auto& command : group->stateCommands)
+        {
+            if(auto binding = command.cast<vsg::BindGraphicsPipeline>())
+            {
+                const auto& pipeline = binding->pipeline;
+                auto states = pipeline->pipelineStates;
+                for(auto& pipelineState : states)
+                {
+                    if(auto depth = pipelineState.cast<vsg::DepthStencilState>())
+                    {
+                        auto localDepth = vsg::DepthStencilState::create(*depth);
+                        // A globe-scale orthographic clip range rounds the
+                        // 2 cm lift to its terrain face's exact depth. Equality
+                        // is valid for a draped layer; nearer opaque geometry
+                        // must still occlude it. Never mutate the shared state.
+                        localDepth->depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+                        pipelineState = localDepth;
+                    }
+                }
+                command = vsg::BindGraphicsPipeline::create(vsg::GraphicsPipeline::create(
+                    pipeline->layout, pipeline->stages, states, pipeline->subpass));
+            }
+        }
+        auto transform = vsg::MatrixTransform::create(vsg::translate(origin));
+        transform->addChild(group);
+        return transform;
+    }
     return group;
 }
 
@@ -175,24 +259,31 @@ vsg::vec4 ToColor(const SceneColor& color)
 
 vsg::ref_ptr<vsg::Node> CreateColorSphere(const vsg::dvec3& center, float radius, const SceneColor& color)
 {
+    if(!LocalGeometry::Finite(center) || !std::isfinite(radius) || radius <= 0.0f) return {};
     auto builder = CreatePbrBuilder();
     vsg::StateInfo state;
     InitPbrState(state);
     state.blending = color.fA < 0.999f;
     vsg::GeometryInfo geom;
-    geom.position = vsg::vec3(static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z));
+    geom.position = vsg::vec3(0.0f, 0.0f, 0.0f);
     geom.dx.set(radius * 2.0f, 0.0f, 0.0f);
     geom.dy.set(0.0f, radius * 2.0f, 0.0f);
     geom.dz.set(0.0f, 0.0f, radius * 2.0f);
     geom.color = ToColor(color);
     auto sphere = builder->createSphere(geom, state);
+    if(!sphere) return {};
     ApplyPbrMaterial(sphere, color, 0.10f, 0.42f, false);
-    return sphere;
+    // Screen-sized points already supply a double billboard transform.
+    if(center.x == 0.0 && center.y == 0.0 && center.z == 0.0) return sphere;
+    auto transform = vsg::MatrixTransform::create();
+    transform->matrix = vsg::translate(center);
+    transform->addChild(sphere);
+    return transform;
 }
 
 template<class Position>
 vsg::ref_ptr<vsg::Node> BuildRibbon(size_t count, Position position, float width, const SceneColor& color,
-                                    float metallic, float roughness, bool emissive)
+                                    float metallic, float roughness, bool emissive, bool localCoordinates = false)
 {
     if(count < 2)
     {
@@ -212,6 +303,26 @@ vsg::ref_ptr<vsg::Node> BuildRibbon(size_t count, Position position, float width
     {
         const auto a = position(i);
         const auto b = position(i + 1);
+        if(localCoordinates)
+        {
+            LocalGeometry::Segment segment;
+            if(!LocalGeometry::MakeSegment(a, b, width, segment)) continue;
+            vsg::GeometryInfo geom;
+            geom.position = vsg::vec3(0.0f, 0.0f, 0.0f);
+            geom.dx = segment.across;
+            geom.dy = segment.up;
+            geom.dz = segment.delta;
+            geom.color = ToColor(color);
+            if(auto cylinder = builder->createCylinder(geom, state))
+            {
+                auto transform = vsg::MatrixTransform::create();
+                transform->matrix = vsg::translate(segment.origin);
+                // Strip only the Builder material; preserve our double transform.
+                transform->addChild(TakeGeometry(cylinder));
+                group->addChild(transform);
+            }
+            continue;
+        }
         const auto delta = b - a;
         const double length = vsg::length(delta);
         if(length < 1.0)
@@ -246,7 +357,7 @@ vsg::ref_ptr<vsg::Node> CreateEcefRibbon(const std::vector<vsg::dvec3>& points, 
 
 vsg::ref_ptr<vsg::Node> CreateRibbon(const std::vector<ScenePos>& points, float width, const SceneColor& color)
 {
-    return BuildRibbon(points.size(), [&](size_t i) { return ToEcef(points[i]); }, width, color, 0.08f, 0.46f, false);
+    return BuildRibbon(points.size(), [&](size_t i) { return ToEcef(points[i]); }, width, color, 0.08f, 0.46f, false, true);
 }
 
 vsg::ref_ptr<vsg::Data> CreateRgbaTexture(const QImage& picture)
@@ -291,10 +402,11 @@ vsg::ref_ptr<vsg::Node> CreatePbrTexturedQuad(const vsg::dvec3& origin,
 
 vsg::ref_ptr<vsg::Node> CreateFill(const std::vector<ScenePos>& points, const SceneColor& color)
 {
-    if(points.size() < 3)
-    {
-        return {};
-    }
+    std::vector<vsg::dvec3> ecef;
+    ecef.reserve(points.size());
+    for(const auto& point : points) ecef.push_back(ToEcef(point));
+    LocalGeometry::Polygon polygon;
+    if(!LocalGeometry::Triangulate(ecef, polygon)) return {};
     auto builder = CreatePbrBuilder();
     vsg::StateInfo state;
     InitPbrState(state);
@@ -307,14 +419,8 @@ vsg::ref_ptr<vsg::Node> CreateFill(const std::vector<ScenePos>& points, const Sc
     }
     ApplyPbrMaterial(group, color, 0.02f, 0.70f, false);
 
-    std::vector<vsg::dvec3> ecef;
-    ecef.reserve(points.size());
-    for(const auto& point : points)
-    {
-        ecef.push_back(ToEcef(point));
-    }
-    const auto origin = ecef.front();
-    const uint32_t vertexCount = static_cast<uint32_t>(ecef.size());
+    const auto origin = polygon.origin;
+    const uint32_t vertexCount = static_cast<uint32_t>(polygon.vertices.size());
     auto vertices = vsg::vec3Array::create(vertexCount);
     auto normals = vsg::vec3Array::create(vertexCount);
     auto texcoords = vsg::vec2Array::create(vertexCount);
@@ -322,21 +428,14 @@ vsg::ref_ptr<vsg::Node> CreateFill(const std::vector<ScenePos>& points, const Sc
     const auto fill = ToColor(color);
     for(uint32_t i = 0; i < vertexCount; ++i)
     {
-        const auto local = ecef[i] - origin;
-        (*vertices)[i] = vsg::vec3(static_cast<float>(local.x), static_cast<float>(local.y), static_cast<float>(local.z));
-        const auto n = vsg::normalize(ecef[i]);
+        (*vertices)[i] = polygon.vertices[i];
+        const auto n = vsg::normalize(origin + vsg::dvec3(polygon.vertices[i]));
         (*normals)[i] = vsg::vec3(static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z));
         (*texcoords)[i] = vsg::vec2(0.0f, 0.0f);
         (*colors)[i] = fill;
     }
-    auto indices = vsg::uintArray::create((vertexCount - 2) * 3);
-    uint32_t cursor = 0;
-    for(uint32_t i = 1; i + 1 < vertexCount; ++i)
-    {
-        (*indices)[cursor++] = 0;
-        (*indices)[cursor++] = i;
-        (*indices)[cursor++] = i + 1;
-    }
+    auto indices = vsg::uintArray::create(polygon.indices.size());
+    std::copy(polygon.indices.begin(), polygon.indices.end(), indices->begin());
     auto draw = vsg::VertexIndexDraw::create();
     draw->assignArrays({vertices, normals, texcoords, colors});
     draw->assignIndices(indices);

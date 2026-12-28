@@ -6,11 +6,13 @@
 #include <SceneGraph/ViewType.h>
 #include <cstdint>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 class ISceneNode;
+class ProjectTerrain;
 
 struct MapLayerState
 {
@@ -38,6 +40,7 @@ struct MapWorldResult
 
 struct MapBusinessState
 {
+    std::shared_ptr<const ProjectTerrain> projectTerrain;
     MapType type{MAP_3D};
     MapSource source{MapSource::Default};
     MapType dimension{MAP_3D};
