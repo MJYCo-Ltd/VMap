@@ -20,6 +20,10 @@ MapRenderer::~MapRenderer()
 {
     m_plots.Report();
     m_models.Stop();
+    // TilesetNode::updateViews stores a RefObjectPath containing the view in
+    // "vsgCsViewData", creating a strong reference cycle. Rendering and world
+    // updates have stopped; remove the metadata to break that cycle.
+    if(const auto& view = m_lighting.view()) view->removeObject("vsgCsViewData");
 }
 
 bool MapRenderer::Setup(vsg::ref_ptr<vsg::Window> window)

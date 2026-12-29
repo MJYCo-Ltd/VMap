@@ -4,7 +4,8 @@
 #include <SceneGraph/SceneType.h>
 #include <vsg/all.h>
 
-// Immutable baked textures are shared; each renderer owns its camera/light UBO.
+// Baked CPU bytes are process-shared; each renderer owns its GPU textures and
+// camera/light UBO, shared by all model instances within that renderer.
 class ModelEnvironment
 {
 public:

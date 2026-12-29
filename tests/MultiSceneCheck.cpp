@@ -1,4 +1,5 @@
 #include <ISceneCore.h>
+#include <vsg/io/ObjectFactory.h>
 #include <Plot/Map/IMap.h>
 #include <Plot/NodeCreate.h>
 #include <Plot/SceneShape/IPoint.h>
@@ -90,8 +91,15 @@ struct ReleaseProbe
     std::chrono::milliseconds largestGap{0};
 } releaseProbe;
 
+std::atomic<int> sceneViewReleasedCount{0};
+std::atomic<int> sceneViewAliveCount{0};
+
 void ObserveTile(QtMsgType, const QMessageLogContext&, const QString& message)
 {
+    if(message == QStringLiteral("VMap scene view: released"))
+        sceneViewReleasedCount.fetch_add(1, std::memory_order_relaxed);
+    else if(message == QStringLiteral("VMap scene view: alive"))
+        sceneViewAliveCount.fetch_add(1, std::memory_order_relaxed);
     if(budgetProbe.enabled && message.startsWith("Tianditu terrain apply:"))
         terrainPrepared = message.section("vertices ", 1).toULongLong() > 0;
     if(budgetProbe.enabled && message.startsWith("Scene GPU budget:"))
@@ -334,6 +342,9 @@ int main(int argc, char** argv)
     if(!CheckPC(argv)) return 2;
     auto previous = qInstallMessageHandler(ObserveTile);
     auto& manager = *GetSceneCore()->GetSceneGraphManager();
+    auto& factoryMap = vsg::ObjectFactory::instance()->getCreateMap();
+    const auto registeredBefore = factoryMap.count("vsgXchange::all") != 0;
+    const auto factorySizeBefore = factoryMap.size();
     MapWindow first, second, replacement;
     const bool passed = [&] {
         if(!first.Open(manager, 20, 90, budgetProbe.enabled) ||
@@ -365,6 +376,21 @@ int main(int argc, char** argv)
     }();
     CloseSceneCore();
     qInstallMessageHandler(previous);
-    std::fprintf(stderr, "Multi-scene behavior checks: %s\n", passed ? "PASS" : "FAIL");
-    return passed ? 0 : 1;
+    const auto& factoryMapAfter = vsg::ObjectFactory::instance()->getCreateMap();
+    const auto registeredAfter = factoryMapAfter.count("vsgXchange::all") != 0;
+    const auto factorySizeAfter = factoryMapAfter.size();
+    const bool registrationBeforeThreads =
+        registeredBefore && registeredAfter && factorySizeBefore == factorySizeAfter;
+    std::fprintf(stderr,
+                 "ObjectFactory vsgXchange::all: before=%d size=%zu after=%d size=%zu; "
+                 "stable-before-threads=%s\n",
+                 registeredBefore ? 1 : 0, factorySizeBefore,
+                 registeredAfter ? 1 : 0, factorySizeAfter,
+                 registrationBeforeThreads ? "PASS" : "FAIL");
+    const int releasedViews = sceneViewReleasedCount.load(std::memory_order_relaxed);
+    const int aliveViews = sceneViewAliveCount.load(std::memory_order_relaxed);
+    std::fprintf(stderr, "Multi-scene view destruction: released=%d, alive=%d (expected 3, 0)\n", releasedViews, aliveViews);
+    const bool checksPassed = passed && registrationBeforeThreads && releasedViews == 3 && aliveViews == 0;
+    std::fprintf(stderr, "Multi-scene behavior checks: %s\n", checksPassed ? "PASS" : "FAIL");
+    return checksPassed ? 0 : 1;
 }

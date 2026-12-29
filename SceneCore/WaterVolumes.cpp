@@ -68,6 +68,9 @@ Hydrology::ChangeResult Compare(IMap* map, const VMapTerrain::Grid& previous,
     };
     const auto terrain = impl ? impl->ProjectTerrainSnapshot() : nullptr;
     if(!terrain) return fail(Hydrology::Status::InvalidInput, "No verified engineering terrain is configured for this map");
+    std::string validationError;
+    if(!ProjectTerrain::ValidateSampleLimits(previous, validationError))
+        return fail(Hydrology::Status::InvalidInput, validationError.c_str());
     result = Hydrology::Compare(Survey(previous), Survey(terrain->Grid()), domain);
     if(impl->ProjectTerrainSnapshot() != terrain)
         return fail(Hydrology::Status::StaleSource, "Engineering terrain changed during change calculation");

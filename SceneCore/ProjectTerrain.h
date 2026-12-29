@@ -13,6 +13,7 @@ public:
     ProjectTerrain& operator=(const ProjectTerrain&) = delete;
     ProjectTerrain(ProjectTerrain&&) = delete;
     ProjectTerrain& operator=(ProjectTerrain&&) = delete;
+    static bool ValidateSampleLimits(const VMapTerrain::Grid&, std::string& error);
     static std::shared_ptr<const ProjectTerrain> Create(const VMapTerrain::Grid&, std::string& error);
     static bool ReadAscii(const std::string&, const VMapTerrain::Metadata&, VMapTerrain::Grid&, std::string&);
     const vsg::dvec3& Origin() const { return m_origin; }

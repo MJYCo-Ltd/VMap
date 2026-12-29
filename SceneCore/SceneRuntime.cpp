@@ -217,13 +217,26 @@ vsg::ref_ptr<vsg::CommandGraph> SceneRuntime::Initialize(const vsg::ref_ptr<vsg:
             features = env->prepareFeaturesAndExtensions(window);
             device = window->getOrCreateDevice();
         }
+        const auto gpu = window->getDevice();
+#ifdef _WIN32
+        constexpr uint32_t nvidiaVendorId = 0x10de;
+        const auto& properties = gpu->getPhysicalDevice()->getProperties();
+        auto& presentMode = window->traits()->swapchainPreferences.presentMode;
+        if(properties.vendorID == nvidiaVendorId &&
+           properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+           presentMode == VK_PRESENT_MODE_FIFO_KHR)
+        {
+            // FIFO showed long frame gaps on this machine. Keep application frame
+            // limiting; VSG falls back to FIFO when MAILBOX is unsupported.
+            presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+#endif
         // Create the swapchain while native device idle and queue access are
         // excluded. Scene construction and shader preparation follow unlocked.
         window->getOrCreateSwapchain();
         graph = vsg::CommandGraph::create(window);
         // RecordAndSubmitTask temporarily publishes a device-wide transfer task.
         // Clear it even if task assignment throws part way through initialization.
-        const auto gpu = window->getDevice();
         auto clearTransfer = qScopeGuard([gpu] { gpu->transferTask.reset(); });
         viewer.assignRecordAndSubmitTaskAndPresentation({graph});
     }

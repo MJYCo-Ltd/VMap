@@ -450,6 +450,14 @@ void QtRender::Stop()
 
 void QtRender::ResetResources()
 {
+    vsg::observer_ptr<vsg::View> testMainView;
+    bool testMainViewCaptured = false;
+    if(m_testSceneDiagnostics && m_renderGraph && !m_renderGraph->children.empty()) {
+        if(auto* view = dynamic_cast<vsg::View*>(m_renderGraph->children.front().get())) {
+            testMainView = view;
+            testMainViewCaptured = true;
+        }
+    }
     m_ready.store(false);
     if(m_mapRenderer) TestSlowRelease("resources");
     m_hdrPass.reset();
@@ -480,6 +488,10 @@ void QtRender::ResetResources()
     {
         std::unique_lock gate(SceneRuntime::DeviceGate());
         m_viewer = {};
+    }
+    if(testMainViewCaptured) {
+        const bool stillAlive = bool(testMainView.ref_ptr());
+        qInfo("VMap scene view: %s", stillAlive ? "alive" : "released");
     }
 }
 

@@ -29,9 +29,7 @@ std::shared_ptr<const ProjectTerrain> ProjectTerrain::Create(const VMapTerrain::
     if(meta.sourceId.empty() || meta.version == 0 || meta.horizontalCrs != "EPSG:4326" ||
        meta.verticalDatum != "WGS84_ELLIPSOID_METRE")
     { error = "Explicit source, positive version, EPSG:4326 and WGS84_ELLIPSOID_METRE required"; return {}; }
-    const auto count = std::uint64_t(grid.columns) * grid.rows;
-    if(count > MaxVertices || grid.elevations.size() > MaxVertices)
-    { error = "VMap local terrain supports at most 262144 samples"; return {}; }
+    if(!ValidateSampleLimits(grid, error)) return {};
     auto terrain = std::shared_ptr<ProjectTerrain>(new ProjectTerrain);
     terrain->m_grid = grid;
     terrain->m_sampler = GisMath::TerrainGrid(GisMath::TerrainGridView{
@@ -47,11 +45,8 @@ std::shared_ptr<const ProjectTerrain> ProjectTerrain::Create(const VMapTerrain::
        grid.longitudeStep > 0.002 || grid.latitudeStep > 0.002 || dx > 0.5 || dy > 0.5 ||
        grid.southCenter < -85.0 || north > 85.0)
     { error = "Only local grids (span <=0.5 degree per axis, latitude within +/-85, step 1e-9..0.002 degree) supported"; return {}; }
-    for(double value : grid.elevations)
-        if(!GisMath::TerrainGrid::IsMissing(value, grid.noData) && std::abs(value) > 20000.0)
-        { error = "Elevation must be finite within +/-20000 metres or explicitly NoData"; return {}; }
     terrain->m_origin = GeoMath::GeodeticToEcef(grid.westCenter + dx / 2, grid.southCenter + dy / 2, 0.0);
-    terrain->m_vertices.reserve(count);
+    terrain->m_vertices.reserve(std::uint64_t(grid.columns) * grid.rows);
     for(std::uint32_t row = 0; row < grid.rows; ++row)
         for(std::uint32_t col = 0; col < grid.columns; ++col)
         {
@@ -64,6 +59,18 @@ std::shared_ptr<const ProjectTerrain> ProjectTerrain::Create(const VMapTerrain::
     terrain->m_indices = terrain->m_sampler.BuildIndices();
     terrain->m_meshIndex.Build(terrain->m_vertices, terrain->m_indices);
     return terrain;
+}
+
+bool ProjectTerrain::ValidateSampleLimits(const VMapTerrain::Grid& grid, std::string& error)
+{
+    const auto count = std::uint64_t(grid.columns) * grid.rows;
+    if(count > MaxVertices || grid.elevations.size() > MaxVertices)
+    { error = "VMap local terrain supports at most 262144 samples"; return false; }
+    for(double value : grid.elevations)
+        if(!GisMath::TerrainGrid::IsMissing(value, grid.noData) && std::abs(value) > 20000.0)
+        { error = "Elevation must be finite within +/-20000 metres or explicitly NoData"; return false; }
+    error.clear();
+    return true;
 }
 
 bool ProjectTerrain::Intersect(const vsg::dvec3& worldOrigin, const vsg::dvec3& direction, vsg::dvec3& hit) const

@@ -802,17 +802,40 @@ int ProjectTerrainWindowCheck(ISceneGraphManager* manager)
         const auto rejected = VMapWater::Compare(map, incompatible, domain, changeCover);
         check(rejected.status == Hydrology::Status::Incompatible && !rejected.covered,
             "public comparison rejects different project provenance without a volume result");
-        frameCheck("civil-water-error-clears-old-cover", [&]
+        const auto waterCoverCleared = [&]
         {
             const auto current = snapshot();
             return difference(erosionBare, current, true) < 3.0 && difference(erosionBare, current, false) < 3.0 &&
                 difference(erosionImage, current, false) > 8.0;
-        });
+        };
+        frameCheck("civil-water-error-clears-old-cover", waterCoverCleared);
         check(VMapWater::Compare(map, previous, domain, changeCover).status == Hydrology::Status::Complete,
             "valid comparison recovers after rejected provenance");
-        frameCheck("civil-water-valid-result-restored", [&]
+        const auto waterResultRestored = [&]
         {
             return difference(erosionImage, snapshot(), true) < 3.0 && difference(erosionImage, snapshot(), false) < 3.0;
+        };
+        frameCheck("civil-water-valid-result-restored", waterResultRestored);
+        const auto waterSourceUnchanged = [&]
+        {
+            const auto source = VMapTerrain::Source(map);
+            return source && source->projectId == grid.metadata.projectId && source->sourceId == grid.metadata.sourceId &&
+                source->version == grid.metadata.version && validPick(-4.0, grid.metadata.version);
+        };
+        auto outOfRange = previous;
+        outOfRange.elevations.front() = -32768.0; // Not the declared -9999 NoData marker.
+        const auto rejectedHeight = VMapWater::Compare(map, outOfRange, domain, changeCover);
+        check(rejectedHeight.status == Hydrology::Status::InvalidInput && !rejectedHeight.covered && rejectedHeight.indices.empty(),
+            "undeclared out-of-range previous height is rejected without volume or triangle results");
+        frameCheck("civil-water-out-of-range-height-clears-old-cover", [&]
+        {
+            return waterSourceUnchanged() && waterCoverCleared();
+        });
+        check(VMapWater::Compare(map, previous, domain, changeCover).status == Hydrology::Status::Complete,
+            "valid comparison recovers after rejected out-of-range previous height");
+        frameCheck("civil-water-out-of-range-height-valid-retry-restored", [&]
+        {
+            return waterSourceUnchanged() && waterResultRestored();
         });
         auto missing = previous;
         std::fill(missing.elevations.begin(), missing.elevations.end(), *missing.noData);

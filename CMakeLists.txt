@@ -167,7 +167,7 @@ vmap_add_check(VMapWorldCheck
 vmap_add_check(VMapMultiSceneCheck
     SOURCES tests/MultiSceneCheck.cpp
     INCLUDES Private
-    LIBRARIES SceneCore)
+    LIBRARIES SceneCore vsg::vsg)
 vmap_add_check(VMapShapeCheck
     SOURCES tests/ShapeCheck.cpp
     INCLUDES Private

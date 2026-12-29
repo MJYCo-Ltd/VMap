@@ -25,7 +25,7 @@ uint32_t CubeBytes(uint32_t size, uint32_t levels)
 
 using EnvironmentImages = std::array<vsg::ref_ptr<vsg::DescriptorImage>, 5>;
 
-EnvironmentImages LoadImages()
+vsg::ref_ptr<vsg::ubyteArray> LoadStorage()
 {
     QFile file(QStringLiteral(":/vmap/ibl.bin"));
     if(!file.open(QIODevice::ReadOnly))
@@ -55,7 +55,14 @@ EnvironmentImages LoadImages()
     }
     auto storage = vsg::ubyteArray::create(payloadBytes);
     std::memcpy(storage->dataPointer(), bytes.constData() + headerBytes, payloadBytes);
+    qInfo() << "Model IBL resource: :/vmap/ibl.bin" << bytes.size() << "bytes; RGBA16F diffuse"
+            << IblFormat::DiffuseSize << "specular" << IblFormat::SpecularSize << "baked levels" << IblFormat::Levels
+            << "; RG16F BRDF" << IblFormat::BrdfSize << "; process-shared CPU bytes";
+    return storage;
+}
 
+EnvironmentImages CreateImages(const vsg::ref_ptr<vsg::ubyteArray>& storage)
+{
     auto diffuseSampler = vsg::Sampler::create();
     diffuseSampler->minFilter = diffuseSampler->magFilter = VK_FILTER_LINEAR;
     diffuseSampler->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -99,9 +106,6 @@ EnvironmentImages LoadImages()
     lutProperties.mipLevels = 1;
     auto lut = vsg::usvec2Array2D::create(storage, offset, 4, IblFormat::BrdfSize, IblFormat::BrdfSize, lutProperties);
     images[4] = vsg::DescriptorImage::create(diffuseSampler, lut, 4);
-    qInfo() << "Model IBL resource: :/vmap/ibl.bin" << bytes.size() << "bytes; RGBA16F diffuse"
-            << IblFormat::DiffuseSize << "specular" << IblFormat::SpecularSize << "baked levels" << IblFormat::Levels
-            << "; RG16F BRDF" << IblFormat::BrdfSize;
     return images;
 }
 
@@ -137,7 +141,11 @@ bool ModelEnvironment::Ensure(vsg::Device* device)
         qWarning() << "Model IBL unavailable: sampled linear half-float cube/LUT unsupported; retaining legacy environment fill";
         return false;
     }
-    static const EnvironmentImages images = LoadImages();
+    // Cache only CPU bytes: Sampler::compile mutates implementation slots.
+    // GPU samplers/descriptors belong to this renderer and its model instances.
+    static const vsg::ref_ptr<vsg::ubyteArray> storage = LoadStorage();
+    if(!storage) return false;
+    const auto images = CreateImages(storage);
     if(!images[0]) return false;
     m_parameters = vsg::vec4Array::create(4);
     m_parameters->properties.dataVariance = vsg::DYNAMIC_DATA;
@@ -167,7 +175,7 @@ bool ModelEnvironment::Bind(vsg::Node& instance, vsg::Device* device)
         return false;
     }
     m_bound = true;
-    qInfo() << "Model IBL bound: shared baked textures, renderer-local vec4[4], set=2, maxLod=" << IblFormat::Levels - 1;
+    qInfo() << "Model IBL bound: renderer-shared GPU textures, renderer-local vec4[4], set=2, maxLod=" << IblFormat::Levels - 1;
     return true;
 }
 

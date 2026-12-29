@@ -1,5 +1,6 @@
 #include "SceneCore.h"
 #include "SceneGraphManager.h"
+#include <vsgXchange/all.h>
 
 #include <QCoreApplication>
 #include <QThread>
@@ -24,6 +25,8 @@ static std::string s_strData("./Data/");
 CSceneCore::CSceneCore():
     m_pSceneGraphManger(new CSceneGraphManager)
 {
+    // Register VSG exchange types before scene workers can access the shared ObjectFactory.
+    vsgXchange::init();
 }
 
 CSceneCore::~CSceneCore()

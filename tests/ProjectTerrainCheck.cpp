@@ -266,7 +266,55 @@ int main(int argc, char** argv)
     auto* waterCover = dynamic_cast<IMapCoverImage*>(scene->GetPlot()->CreateSceneNode("IMapCoverImage"));
     auto* foreignCover = dynamic_cast<IMapCoverImage*>(other->GetPlot()->CreateSceneNode("IMapCoverImage"));
     check(waterCover && foreignCover, "create independent water layers through public factory");
-    auto change = VMapWater::Compare(map, previousWater, domain, waterCover);
+    auto snapshotBeforeRangeImport = currentWater;
+    check(VMapTerrain::SnapshotGrid(map, snapshotBeforeRangeImport), "capture current survey before range imports");
+    for(const double elevation : {-32768.0, 20001.0})
+    {
+        auto outsideRange = previousWater;
+        outsideRange.metadata.sourceId = elevation < 0 ? "range-negative" : "range-positive";
+        outsideRange.metadata.version = 3;
+        outsideRange.elevations.assign(4, elevation);
+        const bool imported = VMapTerrain::SetGrid(map, outsideRange);
+        check(!imported, "terrain import rejects undeclared out-of-range elevations");
+        auto after = Fixture();
+        check(VMapTerrain::SnapshotGrid(map, after) && after.metadata.sourceId == snapshotBeforeRangeImport.metadata.sourceId &&
+              after.metadata.version == snapshotBeforeRangeImport.metadata.version &&
+              after.elevations == snapshotBeforeRangeImport.elevations, "rejected import preserves current snapshot");
+        auto rejected = VMapWater::Compare(map, outsideRange, domain, waterCover);
+        if(rejected.status != Hydrology::Status::InvalidInput || rejected.covered ||
+           !rejected.indices.empty() || !rejected.vertexChangeM.empty())
+            std::fprintf(stderr, "out-of-range compare status=%d netM3=%g\n", static_cast<int>(rejected.status),
+                         rejected.covered ? rejected.covered->netM3 : std::numeric_limits<double>::quiet_NaN());
+        check(rejected.status == Hydrology::Status::InvalidInput && !rejected.covered &&
+              rejected.indices.empty() && rejected.vertexChangeM.empty(),
+              "comparison rejects undeclared out-of-range elevations without results");
+    }
+    auto allNoData = previousWater;
+    allNoData.noData = -32768.0;
+    allNoData.elevations.assign(4, -32768.0);
+    auto change = VMapWater::Compare(map, allNoData, domain, waterCover);
+    check(change.status == Hydrology::Status::NoCoverage && !change.covered &&
+          change.indices.empty() && change.vertexChangeM.empty(), "all declared no-data has no coverage");
+    auto localNoData = previousWater;
+    localNoData.noData = -32768.0;
+    localNoData.elevations = {-2.0, -32768.0, -2.0, -2.0};
+    change = VMapWater::Compare(map, localNoData, domain, waterCover);
+    check(change.status == Hydrology::Status::Partial && change.covered && change.covered->depositionM3 == 6 &&
+          change.coverage.validAreaM2 == 3 && change.coverage.missingAreaM2 == 6 && change.indices.size() == 3 &&
+          change.vertexChangeM.size() == 4 && change.vertexChangeM[0] == 2 &&
+          std::isnan(change.vertexChangeM[1]) && change.vertexChangeM[2] == 2 && change.vertexChangeM[3] == 2,
+          "local declared no-data retains aligned vertex results and covered subtotal");
+    for(const double elevation : {-20000.0, 20000.0})
+    {
+        auto limit = previousWater;
+        limit.elevations.assign(4, elevation);
+        change = VMapWater::Compare(map, limit, domain, waterCover);
+        check(change.status == Hydrology::Status::Complete && change.covered && change.indices.size() == 6 &&
+              change.vertexChangeM == std::vector<double>({-elevation, -elevation, -elevation, -elevation}) &&
+              (elevation < 0 ? change.covered->depositionM3 : change.covered->erosionM3) == 180000,
+              "both legal elevation limits remain calculable");
+    }
+    change = VMapWater::Compare(map, previousWater, domain, waterCover);
     check(change.status == Hydrology::Status::Complete && change.previous.version == 1 && change.current.version == 2 &&
           change.covered && change.covered->depositionM3 == 18 && change.covered->erosionM3 == 0 &&
           change.vertexChangeM == std::vector<double>({2,2,2,2}) && change.indices.size() == 6,
