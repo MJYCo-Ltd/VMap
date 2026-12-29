@@ -299,6 +299,7 @@ void QtWindow::EnsureVsgWindow()
     }
     m_window->create();
     auto traits = vsg::WindowTraits::create();
+    traits->dragAndDrop = false; // Qt owns the HWND and OLE drag-and-drop registration.
     traits->windowTitle = "VMap";
     traits->width = static_cast<uint32_t>(std::max(1, m_window->width()));
     traits->height = static_cast<uint32_t>(std::max(1, m_window->height()));

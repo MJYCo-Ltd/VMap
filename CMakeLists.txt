@@ -165,6 +165,9 @@ if(WIN32)
         SOURCES tests/WinCaptureCheck.cpp
         INCLUDES SceneCore
         LIBRARIES user32 gdi32)
+    vmap_add_check(VMapHostOleCheck
+        SOURCES tests/HostOleCheck.cpp
+        LIBRARIES SceneCore ole32 user32)
 endif()
 vmap_add_check(VMapSceneTreeCheck
     SOURCES tests/SceneTreeCheck.cpp
