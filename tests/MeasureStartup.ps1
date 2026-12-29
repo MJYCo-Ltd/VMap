@@ -37,7 +37,10 @@ param(
     [double]$ProfileLongitude = -150.0,
     [double]$ProfileLatitude = -25.0,
     [switch]$CheckLiveOrbit,
-    [ValidateRange(0,36000)][int]$WeatherFrame = 0
+    [ValidateRange(0,36000)][int]$WeatherFrame = 0,
+    [switch]$CheckProductImports,
+    [string]$ProductBin = "$PSScriptRoot\..\Bin",
+    [string]$Dumpbin = 'dumpbin.exe'
 )
 
 function Get-Rec709([double]$Red, [double]$Green, [double]$Blue) {
@@ -51,6 +54,58 @@ function Assert-VMapVulkanLog([string[]]$paths) {
 }
 
 $ErrorActionPreference = 'Stop'
+if ($CheckProductImports -or $PSBoundParameters.ContainsKey('ProductBin') -or $PSBoundParameters.ContainsKey('Dumpbin')) {
+    if (!$CheckProductImports) { throw '-ProductBin and -Dumpbin require -CheckProductImports' }
+    if (!$IsWindows) { throw '-CheckProductImports requires Windows' }
+    $otherParameters = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'CheckProductImports', 'ProductBin', 'Dumpbin' })
+    if ($otherParameters.Count -or $args.Count) {
+        throw "-CheckProductImports cannot be combined with other arguments: $($otherParameters -join ', ') $($args -join ' ')"
+    }
+    if ([string]::IsNullOrWhiteSpace($Dumpbin) -or [IO.Path]::GetFileName($Dumpbin) -ine 'dumpbin.exe' -or $Dumpbin.Contains('*') -or $Dumpbin.Contains('?')) {
+        throw '-Dumpbin must identify dumpbin.exe'
+    }
+    if ($PSBoundParameters.ContainsKey('Dumpbin')) {
+        $Dumpbin = (Resolve-Path -LiteralPath $Dumpbin -ErrorAction Stop).Path
+        if (!(Test-Path -LiteralPath $Dumpbin -PathType Leaf)) { throw "dumpbin.exe not found: $Dumpbin" }
+    }
+    $dumpbinCommand = Get-Command -CommandType Application -Name $Dumpbin -ErrorAction Stop | Select-Object -First 1
+    if (!$dumpbinCommand) { throw "dumpbin.exe not found: $Dumpbin" }
+    $productBinPath = (Resolve-Path -LiteralPath $ProductBin -ErrorAction Stop).Path
+    $productFiles = 'SceneCore.dll', 'ExternShape.dll', 'LoadMap.exe', 'LoadQmlMap.exe'
+    $comModulePattern = '^(?:ole32|oleaut32|combase|oleacc|api-ms-win-core-com-[a-z0-9-]+|api-ms-win-downlevel-ole32-[a-z0-9-]+|api-ms-win-core-winrt-l[0-9]+-[0-9]+-[0-9]+)\.dll$'
+    $comFunctionPattern = '^(?:CoInitialize|CoInitializeEx|CoUninitialize|CoGetApartmentType|CoCreateInstance|CoCreateInstanceEx|CoTaskMemAlloc|CoTaskMemFree|OleInitialize|OleUninitialize|RegisterDragDrop|RevokeDragDrop|DoDragDrop|RoInitialize|RoUninitialize)$'
+    $dllPattern = '^\s+([A-Za-z0-9][A-Za-z0-9._-]*\.dll)\s*$'
+    $symbolPattern = '^\s+(?:[0-9a-f]{8,16}\s+)?[0-9a-f]+\s+([A-Za-z_]\w*)\s*$'
+    foreach ($fileName in $productFiles) {
+        $filePath = Join-Path $productBinPath $fileName
+        if (!(Test-Path -LiteralPath $filePath -PathType Leaf)) { throw "ProductBin is missing $fileName" }
+        $output = & $dumpbinCommand.Source /nologo /imports $filePath 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for ${fileName} (exit $LASTEXITCODE)" }
+        $matchesFound = @()
+        $dllCount = 0
+        $symbolCount = 0
+        foreach ($line in $output) {
+            if ($line -match $dllPattern) {
+                $dll = $Matches[1]
+                $dllCount++
+                if ($dll -match $comModulePattern) { $matchesFound += $dll }
+            } elseif ($line -match $symbolPattern) {
+                $symbol = $Matches[1]
+                $symbolCount++
+                if ($symbol -match $comFunctionPattern) { $matchesFound += $symbol }
+            }
+        }
+        if ($matchesFound.Count) {
+            $details = @($matchesFound | Sort-Object -Unique)
+            throw "${fileName} imports COM/OLE boundaries: $($details -join ', ')"
+        }
+        if (!$dllCount -or !$symbolCount) { throw "dumpbin output was unrecognized or contained no imports for $fileName" }
+        Write-Output "${fileName} PASS"
+    }
+    Write-Output "Product COM/OLE import check: PASS ($($productFiles.Count) files)"
+    return
+}
+
 $bin = (Resolve-Path -LiteralPath "$PSScriptRoot\..\Bin").Path
 $build = (Resolve-Path -LiteralPath $BuildDir).Path
 if ($ValidateVulkan -and !(Test-Path -LiteralPath "$LayerDir\VkLayer_khronos_validation.json")) {
