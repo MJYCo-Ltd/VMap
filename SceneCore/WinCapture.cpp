@@ -62,7 +62,18 @@ bool CaptureWindowRgba(void* windowHandle, std::vector<unsigned char>& rgba, int
         return false;
     }
     HGDIOBJ previous = SelectObject(memoryDc, bitmap);
+    if(!previous || previous == HGDI_ERROR)
+    {
+        DeleteDC(memoryDc);
+        DeleteObject(bitmap);
+        ReleaseDC(hwnd, windowDc);
+        width = 0;
+        height = 0;
+        return false;
+    }
     const BOOL printed = PrintWindow(hwnd, memoryDc, PW_RENDERFULLCONTENT);
+    HGDIOBJ selected = SelectObject(memoryDc, previous);
+    const bool restored = selected == bitmap;
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = width;
@@ -71,12 +82,12 @@ bool CaptureWindowRgba(void* windowHandle, std::vector<unsigned char>& rgba, int
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
     std::vector<unsigned char> bgra(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
-    const int lines = GetDIBits(memoryDc, bitmap, 0, static_cast<UINT>(height), bgra.data(), &info, DIB_RGB_COLORS);
-    SelectObject(memoryDc, previous);
-    DeleteObject(bitmap);
+    const int lines = printed && restored ?
+        GetDIBits(memoryDc, bitmap, 0, static_cast<UINT>(height), bgra.data(), &info, DIB_RGB_COLORS) : 0;
     DeleteDC(memoryDc);
+    DeleteObject(bitmap);
     ReleaseDC(hwnd, windowDc);
-    if(!printed || lines <= 0)
+    if(!printed || !restored || lines != height)
     {
         width = 0;
         height = 0;

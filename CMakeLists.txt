@@ -157,6 +157,15 @@ vmap_add_check(VMapHostInputCheck
     SOURCES tests/HostInputCheck.cpp
     INCLUDES SceneCore Private
     LIBRARIES SceneCore vsg::vsg ${VMAP_VERSIONMATH_ROOT}/Lib/Math.lib $<$<PLATFORM_ID:Windows>:user32>)
+if(WIN32)
+    # The check compiles the capture implementation with local Win32 test wrappers.
+    set_property(SOURCE tests/WinCaptureCheck.cpp APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/SceneCore/WinCapture.cpp")
+    vmap_add_check(VMapWinCaptureCheck
+        SOURCES tests/WinCaptureCheck.cpp
+        INCLUDES SceneCore
+        LIBRARIES user32 gdi32)
+endif()
 vmap_add_check(VMapSceneTreeCheck
     SOURCES tests/SceneTreeCheck.cpp
     INCLUDES Private
